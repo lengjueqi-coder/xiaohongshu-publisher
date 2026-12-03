@@ -56,7 +56,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_IMPORT_IMAGE_BYTES = 100 * 1024 * 1024
 MAX_NOTE_IMAGES = 18
-APP_VERSION = "2026.12.04.1"
+APP_VERSION = "2026.12.04.2"
 
 
 COPY_STYLES = {
@@ -1393,6 +1393,7 @@ def resolve_planned_schedule_time(
     profile_dir: str | None = None,
     now_ref: datetime | None = None,
     min_lead_minutes: int = 6,
+    enforce_daily_limit: bool = True,
 ) -> str:
     """Choose a future slot while respecting queued slots and the daily account limit."""
     now_ref = now_ref or datetime.now()
@@ -1417,7 +1418,7 @@ def resolve_planned_schedule_time(
             candidate = candidate_dt.isoformat(timespec="minutes")
             candidate_day = candidate_dt.date()
             reserved_for_day = sum(1 for value in reserved_list if value[:10] == candidate_day.isoformat())
-            if usage_count_for_day(candidate_day, profile_dir) + reserved_for_day >= daily_limit:
+            if enforce_daily_limit and usage_count_for_day(candidate_day, profile_dir) + reserved_for_day >= daily_limit:
                 continue
             if candidate not in reserved:
                 return candidate
@@ -1429,6 +1430,7 @@ def validate_explicit_schedule_time(
     profile_dir: str | None = None,
     reserved_times: list[str] | None = None,
     now_ref: datetime | None = None,
+    enforce_daily_limit: bool = True,
 ) -> str:
     """Validate a user-selected slot without silently changing it."""
     normalized = normalize_schedule_time(raw_time)
@@ -1443,7 +1445,7 @@ def validate_explicit_schedule_time(
         raise ValueError("这个账号的该发布时间已被队列占用，请换一个时间")
     daily_limit = max(1, int(account_setting("daily_limit", 3, profile)))
     same_day = sum(1 for value in reserved_list if normalize_schedule_time(value)[:10] == normalized[:10])
-    if usage_count_for_day(selected.date(), profile) + same_day >= daily_limit:
+    if enforce_daily_limit and usage_count_for_day(selected.date(), profile) + same_day >= daily_limit:
         raise ValueError(f"计划日已达到发布上限：{selected.date().isoformat()} {daily_limit}/{daily_limit}")
     return normalized
 
@@ -2787,6 +2789,9 @@ def pace_environment() -> dict[str, str]:
 def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = None) -> dict[str, Any]:
     """Fill the XHS page and persist a prefilled history row, without clicking submit."""
     profile_dir = str(payload.get("profile_dir") or active_profile_dir())
+    # 每日发布上限只约束全自动托管；人工单条和人工确认后的批量队列由用户
+    # 自己决定发多少条，软件不额外拦截，最终由小红书官方定时发布执行。
+    manual = not payload.get("automation") or bool(payload.get("manual_review"))
     if manual_pending(profile_dir):
         raise PublishError("当前账号还有待人工确认的发布页面，请先确认已发布或放弃待确认记录，避免覆盖")
     if not payload.get("frozen_images"):
@@ -2813,6 +2818,7 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
                 str(payload.get("schedule_window") or ""),
                 reserved_times=reserved,
                 profile_dir=profile_dir,
+                enforce_daily_limit=not manual,
             )
         except ValueError as exc:
             raise PublishError(str(exc)) from exc
@@ -2823,6 +2829,7 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
                 schedule_time,
                 profile_dir=profile_dir,
                 reserved_times=reserved,
+                enforce_daily_limit=not manual,
             )
         except ValueError as exc:
             # A suggested slot may be replanned, but a manually entered slot
@@ -2833,6 +2840,7 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
                         str(payload.get("schedule_window") or ""),
                         reserved_times=reserved,
                         profile_dir=profile_dir,
+                        enforce_daily_limit=not manual,
                     )
                 except ValueError as replanning_exc:
                     raise PublishError(str(replanning_exc)) from replanning_exc
@@ -2851,7 +2859,7 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
         scheduled_day = date.today()
     usage = usage_count_for_day(scheduled_day, profile_dir)
     reserved_for_day = sum(1 for value in reserved if value[:10] == scheduled_day.isoformat())
-    if usage + reserved_for_day >= daily_limit:
+    if not manual and usage + reserved_for_day >= daily_limit:
         raise PublishError(f"计划日已达到发布上限：{scheduled_day.isoformat()} {usage}/{daily_limit}")
 
     if payload.get("frozen_images"):

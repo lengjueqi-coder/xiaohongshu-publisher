@@ -351,6 +351,26 @@ class AssistantTests(unittest.TestCase):
         )
         self.assertEqual(planned, "2026-05-16T10:00")
 
+    def test_manual_explicit_schedule_ignores_auto_daily_limit(self) -> None:
+        server.db_set_setting("daily_limit", 1)
+        server.enqueue_job(
+            {
+                "folder_path": "/tmp/A",
+                "folder_name": "A",
+                "images": ["/tmp/A/01.jpg"],
+                "title": "第一条",
+                "content": "正文",
+                "profile_dir": "Default",
+            },
+            "2099-05-15T10:00",
+        )
+        with self.assertRaisesRegex(ValueError, "发布上限"):
+            server.validate_explicit_schedule_time("2099-05-15T11:00", "Default")
+        planned = server.validate_explicit_schedule_time(
+            "2099-05-15T11:00", "Default", enforce_daily_limit=False
+        )
+        self.assertEqual(planned, "2099-05-15T11:00")
+
     def test_planned_schedule_isolated_by_profile(self) -> None:
         server.db_set_setting("daily_limit", 1)
         server.enqueue_job(

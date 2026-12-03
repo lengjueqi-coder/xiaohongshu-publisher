@@ -120,6 +120,11 @@ class ContinuousPublishingTests(unittest.TestCase):
                 "SELECT schedule_time FROM publish_jobs WHERE profile_dir='Default' AND status='draft'"
             ).fetchall()
         self.assertEqual(len({row[0][:10] for row in rows}), 15)
+        with server.db_connection() as db:
+            reviewed = db.execute(
+                "SELECT json_extract(payload,'$.manual_review') FROM publish_jobs WHERE profile_dir='Default' AND status='draft' LIMIT 1"
+            ).fetchone()[0]
+        self.assertEqual(reviewed, 1)
 
     def test_automatic_mode_requires_binding_and_queues_only_after_enable(self):
         self.save(mode="automatic")

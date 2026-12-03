@@ -505,6 +505,7 @@ class AutomationEngine:
                     payload = self.make_payload(profile, config, folder, slot)
                     payload["reviewed"] = False
                     payload["automation"] = 1
+                    payload["manual_review"] = True
                     job = self.app.enqueue_job(payload, payload["schedule_time"], status="draft")
                 except Exception as exc:
                     skipped.append(f"{folder.relative_path or folder.name}：{exc}")
