@@ -203,6 +203,19 @@ class AssistantTests(unittest.TestCase):
         self.assertIn("已存在", server.archive_history(history))
         self.assertTrue(image.exists())
 
+    def test_scan_publish_units_keyword_retouched_ignores_pending_folder(self) -> None:
+        root = Path(self.tmp.name) / "keyword精修"
+        for relative, count in {
+            "9.24齐音/Capture/待精修": 3,
+            "9.27董奕萱/Output/9.27董奕萱精修": 2,
+        }.items():
+            folder = root / relative
+            folder.mkdir(parents=True, exist_ok=True)
+            for index in range(count):
+                (folder / f"{index:02d}.jpg").write_bytes(b"image")
+        units = {item.name for item in server.scan_publish_units(str(root), "精修")}
+        self.assertEqual(units, {"9.27董奕萱"})
+
     def test_scan_publish_units_groups_clients_and_filters_by_keyword(self) -> None:
         root = Path(self.tmp.name) / "9月"
 

@@ -56,7 +56,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_IMPORT_IMAGE_BYTES = 100 * 1024 * 1024
 MAX_NOTE_IMAGES = 18
-APP_VERSION = "2026.12.03.1"
+APP_VERSION = "2026.12.03.2"
 
 
 COPY_STYLES = {
@@ -1651,6 +1651,16 @@ def scan_publish_units(root_path: str, keyword: str = "") -> list[FolderCandidat
         raise ValueError(f"素材根目录不存在或不是文件夹: {root}")
     query = str(keyword or "").strip().lower()
     video_query = any(word in query for word in ("成片", "视频", "video", "vid"))
+
+    def matches(text: str) -> bool:
+        low = str(text or "").lower()
+        if query not in low:
+            return False
+        # “精修”不应命中“待精修/未精修”，否则会把还没修完的图当成成片。
+        if "精修" in query and ("待精修" in low or "未精修" in low):
+            return False
+        return True
+
     units: dict[Path, list[dict[str, Any]]] = {}
     for current, dirs, _files in os.walk(root, followlinks=False):
         dirs[:] = sorted(
@@ -1706,10 +1716,10 @@ def scan_publish_units(root_path: str, keyword: str = "") -> list[FolderCandidat
             if video_query:
                 selected = [
                     c for c in contents
-                    if c["role"] == "video" and query in (c["relative"] or c["folder"].name).lower()
+                    if c["role"] == "video" and matches(c["relative"] or c["folder"].name)
                 ]
             else:
-                selected = [c for c in contents if query in c["relative"].lower() or (not c["relative"] and query in c["folder"].name.lower())]
+                selected = [c for c in contents if matches(c["relative"]) or (not c["relative"] and matches(c["folder"].name))]
         else:
             selected = pick_default(contents)
         seen: set[tuple[str, int]] = set()
