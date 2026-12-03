@@ -4,9 +4,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>小红书发布助手</title>
-    <link rel="stylesheet" href="/static/platforms.css?v=2026.12.03.2" />
-    <link rel="stylesheet" href="/static/styles.css?v=2026.12.03.2" />
-    <link rel="stylesheet" href="/static/automation.css?v=2026.12.03.2-common-windows" />
+    <link rel="stylesheet" href="/static/platforms.css?v=2026.12.04.1" />
+    <link rel="stylesheet" href="/static/styles.css?v=2026.12.04.1" />
+    <link rel="stylesheet" href="/static/automation.css?v=2026.12.04.1-common-windows" />
   </head>
   <body>
     <header class="workspace-header">
@@ -899,52 +899,12 @@
       </div>
     </dialog>
 
-    <dialog id="publishWizard" class="publish-wizard">
-      <div class="publish-wizard-head">
-        <h2>发布方式</h2>
-        <button id="publishWizardClose" class="icon-tool ghost" type="button" title="关闭" aria-label="关闭">
-          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-        </button>
-      </div>
-      <div class="wizard-steps" aria-hidden="true">
-        <span class="wizard-step active" data-wizard-step="1">1 图文 / 视频</span>
-        <span class="wizard-step" data-wizard-step="2">2 文案方式</span>
-      </div>
+    <div id="runLog" class="run-log">等待操作（版本 2026.12.04.1）。</div>
 
-      <div class="wizard-pane" data-wizard-pane="media">
-        <p class="muted">这条笔记要发布什么内容？</p>
-        <div class="wizard-options">
-          <button type="button" class="wizard-card" data-wizard-media="image">
-            <strong>图文笔记</strong>
-            <span>图片 + 标题正文，可拼图、加水印和 LOGO</span>
-          </button>
-          <button type="button" class="wizard-card" data-wizard-media="video">
-            <strong>视频笔记</strong>
-            <span>发布已有视频，可同步到抖音 / 视频号</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="wizard-pane" data-wizard-pane="single" hidden>
-        <p class="muted">当前这条的文案方式（生成后仍可修改，提交以界面最新内容为准）：</p>
-        <label class="wizard-check"><input type="checkbox" id="wizardAiCopy" checked /><span><b>AI 写文案</b><em>关闭则使用界面里已有的标题和正文</em></span></label>
-        <label class="wizard-check"><input type="checkbox" id="wizardAiVision" /><span><b>AI 识图辅助写文案</b><em>会读取当前素材图片辅助生成</em></span></label>
-      </div>
-
-      <div class="publish-wizard-actions">
-        <button id="wizardBackBtn" class="ghost" type="button" hidden>上一步</button>
-        <span class="wizard-spacer"></span>
-        <button id="wizardCancelBtn" class="ghost" type="button">取消</button>
-        <button id="wizardStartBtn" class="primary" type="button" hidden>开始</button>
-      </div>
-    </dialog>
-
-    <div id="runLog" class="run-log">等待操作（版本 2026.12.03.2）。</div>
-
-    <script src="/static/app.js?v=2026.12.03.2-distribution"></script>
-    <script src="/static/platforms.js?v=2026.12.03.2"></script>
-    <script src="/static/automation.js?v=2026.12.03.2"></script>
-    <link rel="stylesheet" href="/static/distribution.css?v=2026.12.03.2" />
-    <script src="/static/distribution.js?v=2026.12.03.2"></script>
+    <script src="/static/app.js?v=2026.12.04.1-distribution"></script>
+    <script src="/static/platforms.js?v=2026.12.04.1"></script>
+    <script src="/static/automation.js?v=2026.12.04.1"></script>
+    <link rel="stylesheet" href="/static/distribution.css?v=2026.12.04.1" />
+    <script src="/static/distribution.js?v=2026.12.04.1"></script>
   </body>
 </html>

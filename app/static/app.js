@@ -3643,47 +3643,6 @@ function switchRightTab(tab) {
   }
 }
 
-const publishWizardState = { media: "image", step: 1 };
-
-function updatePublishWizard() {
-  const { step } = publishWizardState;
-  const paneName = step === 1 ? "media" : "single";
-  document.querySelectorAll("#publishWizard [data-wizard-pane]").forEach((pane) => {
-    pane.hidden = pane.dataset.wizardPane !== paneName;
-  });
-  document.querySelectorAll("#publishWizard [data-wizard-step]").forEach((el) => {
-    el.classList.toggle("active", Number(el.dataset.wizardStep) === step);
-  });
-  $("wizardBackBtn").hidden = step === 1;
-  $("wizardStartBtn").hidden = step !== 2;
-  $("wizardStartBtn").textContent = "开始发布";
-  const vision = $("wizardAiVision");
-  if (vision) {
-    vision.disabled = !$("wizardAiCopy")?.checked;
-    if (vision.disabled) vision.checked = false;
-  }
-}
-
-function openPublishWizard() {
-  if (state.queuePreview) {
-    log("当前是队列回看状态，不能从这里发布；请切换到单次发布并选择新素材。");
-    return;
-  }
-  publishWizardState.media = $("mediaTabVideo").classList.contains("active") ? "video" : "image";
-  publishWizardState.step = 1;
-  $("wizardAiCopy").checked = aiCopyEnabled();
-  const visionToggle = document.querySelector('#xhsVision [data-vision-use]');
-  $("wizardAiVision").checked = Boolean(visionToggle?.checked);
-  updatePublishWizard();
-  const dialog = $("publishWizard");
-  if (!dialog.open) dialog.showModal();
-}
-
-function closePublishWizard() {
-  const dialog = $("publishWizard");
-  if (dialog?.open) dialog.close();
-}
-
 function setPublishScope(scope) {
   state.publishScope = scope === "batch" ? "batch" : "single";
   $("publishScopeSingle")?.classList.toggle("active", state.publishScope === "single");
@@ -3742,13 +3701,6 @@ async function handleBatchPublishButton() {
   }
 }
 
-function applyVisionChoice(enabled) {
-  const toggle = document.querySelector('#xhsVision [data-vision-use]');
-  if (!toggle) return;
-  toggle.checked = Boolean(enabled);
-  toggle.dispatchEvent(new Event("change", { bubbles: true }));
-}
-
 async function performPublishAction(skipConfirm = false) {
   const targets = [
     ...(document.getElementById("syncDouyin")?.checked ? ["douyin"] : []),
@@ -3762,25 +3714,6 @@ async function performPublishAction(skipConfirm = false) {
   }
   const task = $("publishMode").value === "scheduled" ? publishScheduled(skipConfirm) : publishNow(skipConfirm);
   await task;
-}
-
-async function runPublishWizard() {
-  const { media } = publishWizardState;
-  const copyOn = $("wizardAiCopy").checked;
-  const visionOn = $("wizardAiVision").checked;
-  closePublishWizard();
-  showMedia(media);
-  applyAiCopyMode(copyOn);
-  applyVisionChoice(copyOn && visionOn);
-  if (copyOn && media === "image" && !$("titleInput").value.trim() && !$("contentInput").value.trim()) {
-    if (!state.current) {
-      log("请先推荐一组素材，再让 AI 写文案。");
-      return;
-    }
-    log(visionOn ? "正在识图并生成文案…" : "正在生成 AI 文案…");
-    await generateCopy(state.style, { apply: true, randomize: false });
-  }
-  await performPublishAction(true);
 }
 
 function bindEvents() {
@@ -3928,39 +3861,25 @@ function bindEvents() {
     $("contentCount").textContent = $("contentInput").value.length;
   });
 
-  // 底栏：单次发布走向导；批量发布走队列
+  // 底栏：单次发布直接按当前界面设置执行；批量发布走队列
   $("publishBtn").addEventListener("click", () => {
     if (state.publishScope === "batch") {
       handleBatchPublishButton().catch((e) => log(e.message));
       return;
     }
-    openPublishWizard();
-  });
-  document.querySelectorAll("#publishWizard [data-wizard-media]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      publishWizardState.media = btn.dataset.wizardMedia;
-      publishWizardState.step = 2;
-      updatePublishWizard();
+    performPublishAction(false).catch((e) => {
+      log(e.message);
+      window.alert(e.message);
     });
   });
-  $("wizardBackBtn").addEventListener("click", () => {
-    if (publishWizardState.step > 1) {
-      publishWizardState.step -= 1;
-      updatePublishWizard();
-    }
-  });
-  $("wizardCancelBtn").addEventListener("click", closePublishWizard);
-  $("publishWizardClose").addEventListener("click", closePublishWizard);
-  $("publishWizard").addEventListener("click", (event) => {
-    if (event.target === $("publishWizard")) closePublishWizard();
-  });
-  $("wizardAiCopy").addEventListener("change", updatePublishWizard);
-  $("wizardStartBtn").addEventListener("click", () => runPublishWizard().catch((e) => log(e.message)));
   $("prefillPublishBtn").addEventListener("click", () => {
     const video = $("mediaTabVideo").classList.contains("active");
     const targets = ["douyin","channels"].filter((name,i)=>$(["syncDouyin","syncChannels"][i]).checked);
     if (video || targets.length) window.platformWorkspace.fromXhs(targets,currentPayload(),video,true).catch(e=>{log(e.message);window.alert(e.message);});
-    else fillPublish().catch((e) => log(e.message));
+    else fillPublish().catch((e) => {
+      log(e.message);
+      window.alert(e.message);
+    });
   });
   $("confirmManualPublishBtn").addEventListener("click", () => {
     const pending = state.manualPublish;
@@ -4083,7 +4002,7 @@ function bindEvents() {
     setCollectionEdit(false);
   });
   $("syncAlbumsBtn").addEventListener("click", () => {
-    syncAccountAlbums().catch(() => {});
+    syncAccountAlbums().catch((e) => window.alert(`同步账号合集失败：${e.message}`));
   });
   $("defaultLocation").addEventListener("change", () => {
     renderXhsUiSettings();
