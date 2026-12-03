@@ -27,6 +27,7 @@ APP_ROOT = Path(__file__).resolve().parents[1]
 ASSETS_DIR = APP_ROOT / "data" / "assets"
 BACKUP_DIR = APP_ROOT / "data" / "backup"
 PREVIEW_MAX = 1600
+THUMB_MAX = 420  # 缩略图网格用，避免浏览器解码整张原图
 COLLAGE_MAX_SIDE = 1242  # 小红书 3:4 竖版宽度基准
 
 # 九宫格位置
@@ -260,6 +261,27 @@ def compose_one(src: Path, params: dict[str, Any], max_dim: int | None = None) -
     if max_dim:
         base = ImageOps.contain(base, (max_dim, max_dim))
     return base
+
+
+def render_thumb(src: str | Path, max_dim: int = THUMB_MAX) -> bytes | None:
+    """生成网格缩略图（最长边 max_dim），按源文件修改时间缓存。"""
+    if not HAS_PIL:
+        return None
+    path = Path(src)
+    stat = path.stat()
+    return _cached_thumb(str(path), stat.st_mtime_ns, stat.st_size, max(120, min(640, int(max_dim))))
+
+
+@lru_cache(maxsize=600)
+def _cached_thumb(src: str, mtime_ns: int, size: int, max_dim: int) -> bytes:
+    with Image.open(src) as image:
+        img = ImageOps.exif_transpose(image)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img.thumbnail((max_dim, max_dim), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=80, optimize=True)
+        return buf.getvalue()
 
 
 def render_preview(src: str | Path, params: dict[str, Any]) -> bytes:

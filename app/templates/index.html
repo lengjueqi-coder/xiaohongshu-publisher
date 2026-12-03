@@ -4,9 +4,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>小红书发布助手</title>
-    <link rel="stylesheet" href="/static/platforms.css?v=2026.11.25" />
-    <link rel="stylesheet" href="/static/styles.css?v=2026.11.25" />
-    <link rel="stylesheet" href="/static/automation.css?v=2026.11.25-common-windows" />
+    <link rel="stylesheet" href="/static/platforms.css?v=2026.12.03.1" />
+    <link rel="stylesheet" href="/static/styles.css?v=2026.12.03.1" />
+    <link rel="stylesheet" href="/static/automation.css?v=2026.12.03.1-common-windows" />
   </head>
   <body>
     <header class="workspace-header">
@@ -108,7 +108,7 @@
             <div id="queueList" class="queue-list">
               <span class="queue-num current">1</span>
             </div>
-            <span class="queue-label">后台任务队列</span>
+            <span class="queue-label">后台任务队列 <span id="queuePositionLabel" class="queue-position"></span></span>
             <span id="bridgeStatus" class="bridge-pill">Bridge 未检测</span>
             <div class="queue-actions">
               <button id="clearCurrentQueueBtn" class="mini-text ghost" type="button" disabled title="先点队列编号回看要清除的那一条">清除当前队列</button>
@@ -119,31 +119,50 @@
             </div>
           </div>
 
-          <!-- 图文 / 视频 -->
-          <div class="media-switch">
-            <button id="mediaTabImage" class="media-btn active" type="button">图文</button>
-            <button id="mediaTabVideo" class="media-btn" type="button">视频</button>
+          <!-- 发布方式：单次 / 批量（与图文/视频并列） -->
+          <div class="publish-switch-row">
+            <div class="media-switch">
+              <button id="mediaTabImage" class="media-btn active" type="button">图文</button>
+              <button id="mediaTabVideo" class="media-btn" type="button">视频</button>
+            </div>
+            <div class="media-switch scope-switch" role="group" aria-label="发布方式">
+              <button id="publishScopeSingle" class="media-btn active" type="button">单次发布</button>
+              <button id="publishScopeBatch" class="media-btn" type="button">批量发布</button>
+            </div>
           </div>
 
-          <!-- 批量计划条（默认收起） -->
-          <div class="plan-bar">
-            <button id="planToggleBtn" class="plan-title ghost" type="button" aria-expanded="false">批量计划 <span class="plan-caret">▾</span></button>
-            <div id="planPanel" class="plan-panel" hidden>
-              <label class="plan-item">本次发布
-                <input id="planTotal" type="number" min="1" max="30" value="15" /> 条
+          <!-- 批量发布设置（选择批量发布后展开） -->
+          <div id="planBar" class="plan-bar" hidden>
+            <div class="plan-folder-row">
+              <span class="plan-folder-label">素材文件夹</span>
+              <input id="batchFolderPath" class="batch-folder-input" readonly placeholder="点击右侧选择批量素材文件夹" />
+              <button id="batchChooseFolderBtn" class="ghost" type="button">选择文件夹</button>
+              <input id="batchKeyword" class="batch-keyword-input" placeholder="文件名检索：花絮 / 精修（可留空）" title="输入文件夹名关键词，例如“花絮”只加载每组的花絮文件夹；“精修”只加载精修图。" />
+            </div>
+            <div id="planPanel" class="plan-panel">
+              <label class="plan-item plan-count">本次发布
+                <input id="planTotal" type="number" min="1" max="45" value="15" /> 条
               </label>
-              <i class="plan-sep"></i>
-              <label class="plan-item">每天
+              <label class="plan-item plan-count">每天
                 <input id="dailyLimit" type="number" min="1" max="5" value="3" /> 条
               </label>
-              <i class="plan-sep"></i>
-              <span class="plan-calc">预计 <b id="planDays">5</b> 天 · 队列 <b id="planProgress">0</b>/<b id="planTotalView">15</b> 条</span>
-              <button id="planGenerateBtn" class="primary" type="button">从素材文件夹生成队列</button>
-              <button id="planSaveCurrentBtn" class="ghost" type="button" disabled>保存修改到本条</button>
-              <button id="planConfirmCurrentBtn" class="ghost" type="button" disabled>确认当前队列</button>
-              <button id="planConfirmAllBtn" class="ghost" type="button">批量确认</button>
-              <button id="planRunBtn" class="primary" type="button">开始按队列发布</button>
+              <label class="plan-item plan-ai-copy"><input type="checkbox" id="batchAiCopyChk" checked /> AI 文案</label>
+              <span class="plan-calc">预计 <b id="planDays">5</b> 天 · 已确认 <b id="planProgress">0</b>/<b id="planTotalView">15</b> 条</span>
+              <div class="plan-actions">
+                <button id="planGenerateBtn" class="primary" type="button">生成 15 条队列</button>
+                <button id="planConfirmCurrentBtn" class="ghost" type="button" disabled>确认本条，下一条</button>
+                <button id="planConfirmAllBtn" class="ghost" type="button">批量确认</button>
+                <button id="planRunBtn" class="primary" type="button">开始按队列发布</button>
+              </div>
             </div>
+            <div class="batch-queue-row">
+              <div class="batch-queue-head">
+                <span class="plan-title">队列编号</span>
+                <span id="batchQueuePosition" class="queue-position"></span>
+              </div>
+              <div id="batchQueueStrip" class="batch-queue-strip"><span class="muted">尚未生成队列</span></div>
+            </div>
+            <div class="plan-legend"><i class="legend-dot confirmed"></i>已确认 <i class="legend-dot pending"></i><span id="planPendingView">待确认 0 条</span> · 点击编号跳转</div>
           </div>
 
           <div id="videoPanel" style="display:none" class="video-box">
@@ -197,11 +216,13 @@
               </div>
 
               <div class="card-foot-line">
-                <button id="editorPathBtn" class="editor-link" type="button" title="选择用于编辑图片的本地软件（如 Photoshop）">
-                  <svg viewBox="0 0 24 24"><path d="M4 17l-1 4 4-1L20 7l-3-3L4 17z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
-                  编辑软件：<b id="editorPathName">未设置，点击选择</b>
-                </button>
-                <input type="hidden" id="editorAppPath" />
+                <div class="foot-left">
+                  <button id="editorPathBtn" class="editor-link" type="button" title="选择用于编辑图片的本地软件（如 Photoshop）">
+                    <svg viewBox="0 0 24 24"><path d="M4 17l-1 4 4-1L20 7l-3-3L4 17z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+                    编辑软件：<b id="editorPathName">未设置，点击选择</b>
+                  </button>
+                  <input type="hidden" id="editorAppPath" />
+                </div>
                 <button id="collapseImagesBtn" class="collapse-btn" type="button">收起图片
                   <svg viewBox="0 0 24 24"><path d="M6 14l6-6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </button>
@@ -209,7 +230,12 @@
             </section>
 
             <!-- 文案卡 -->
-            <section class="card">
+            <section class="card" id="copyCard">
+              <div class="copy-mode-line">
+                <label class="copy-mode-toggle"><input type="checkbox" id="aiCopyChk" checked /> AI 文案</label>
+                <span class="copy-mode-hint">关闭后只做图片处理，标题和正文由自己填写</span>
+                <span id="aiCopyStatus" class="ai-copy-status" role="status" aria-live="polite"></span>
+              </div>
               <div class="copy-styles">
                 <div class="style-tabs" id="styleTabs">
                   <button class="style-tab" data-style="praise" type="button">夸赞型</button>
@@ -760,8 +786,18 @@
           <label class="drop-zone" id="logoDrop">
             <input type="file" id="logoFile" accept="image/png,image/jpeg" hidden />
             <b>拖入或点击上传 LOGO PNG</b>
-            <span>固定叠加在每张图的指定位置</span>
+            <span>上传后保存到 LOGO 素材库，最多 10 个</span>
           </label>
+          <div class="logo-library">
+            <div class="logo-library-head">
+              <span>LOGO 素材库</span>
+              <span id="logoLibraryCount" class="muted">0/10</span>
+            </div>
+            <div id="logoLibraryGrid" class="logo-library-grid">
+              <span class="muted">暂无保存的 LOGO</span>
+            </div>
+            <p class="muted logo-library-hint">点缩略图切换当前账号使用的 LOGO；存满 10 个后需先删除再上传。</p>
+          </div>
           <label class="mini-field">
             <span>大小 <b id="logoScaleVal">18%</b></span>
             <input type="range" id="logoScale" min="2" max="100" value="18" />
@@ -863,12 +899,52 @@
       </div>
     </dialog>
 
-    <div id="runLog" class="run-log">等待操作（版本 2026.11.25）。</div>
+    <dialog id="publishWizard" class="publish-wizard">
+      <div class="publish-wizard-head">
+        <h2>发布方式</h2>
+        <button id="publishWizardClose" class="icon-tool ghost" type="button" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="wizard-steps" aria-hidden="true">
+        <span class="wizard-step active" data-wizard-step="1">1 图文 / 视频</span>
+        <span class="wizard-step" data-wizard-step="2">2 文案方式</span>
+      </div>
 
-    <script src="/static/app.js?v=2026.11.25-distribution"></script>
-    <script src="/static/platforms.js?v=2026.11.25"></script>
-    <script src="/static/automation.js?v=2026.11.25"></script>
-    <link rel="stylesheet" href="/static/distribution.css?v=2026.11.25" />
-    <script src="/static/distribution.js?v=2026.11.25"></script>
+      <div class="wizard-pane" data-wizard-pane="media">
+        <p class="muted">这条笔记要发布什么内容？</p>
+        <div class="wizard-options">
+          <button type="button" class="wizard-card" data-wizard-media="image">
+            <strong>图文笔记</strong>
+            <span>图片 + 标题正文，可拼图、加水印和 LOGO</span>
+          </button>
+          <button type="button" class="wizard-card" data-wizard-media="video">
+            <strong>视频笔记</strong>
+            <span>发布已有视频，可同步到抖音 / 视频号</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="wizard-pane" data-wizard-pane="single" hidden>
+        <p class="muted">当前这条的文案方式（生成后仍可修改，提交以界面最新内容为准）：</p>
+        <label class="wizard-check"><input type="checkbox" id="wizardAiCopy" checked /><span><b>AI 写文案</b><em>关闭则使用界面里已有的标题和正文</em></span></label>
+        <label class="wizard-check"><input type="checkbox" id="wizardAiVision" /><span><b>AI 识图辅助写文案</b><em>会读取当前素材图片辅助生成</em></span></label>
+      </div>
+
+      <div class="publish-wizard-actions">
+        <button id="wizardBackBtn" class="ghost" type="button" hidden>上一步</button>
+        <span class="wizard-spacer"></span>
+        <button id="wizardCancelBtn" class="ghost" type="button">取消</button>
+        <button id="wizardStartBtn" class="primary" type="button" hidden>开始</button>
+      </div>
+    </dialog>
+
+    <div id="runLog" class="run-log">等待操作（版本 2026.12.03.1）。</div>
+
+    <script src="/static/app.js?v=2026.12.03.1-distribution"></script>
+    <script src="/static/platforms.js?v=2026.12.03.1"></script>
+    <script src="/static/automation.js?v=2026.12.03.1"></script>
+    <link rel="stylesheet" href="/static/distribution.css?v=2026.12.03.1" />
+    <script src="/static/distribution.js?v=2026.12.03.1"></script>
   </body>
 </html>

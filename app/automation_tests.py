@@ -105,6 +105,22 @@ class ContinuousPublishingTests(unittest.TestCase):
         self.assertEqual(len(paths),len(set(paths)))
         self.assertLessEqual(len(more),1)
 
+    def test_review_batch_spreads_requested_total_across_days(self):
+        for index in range(12):
+            folder = self.materials / "2026" / "12月" / f"G{index:02d}"
+            folder.mkdir(parents=True)
+            for photo in range(4):
+                Image.new("RGB", (30, 40), (index * 10, 100, 150)).save(folder / f"{photo:02d}.jpg")
+        self.save(copy_mode="manual", windows=["22:00-23:00"], ahead_days=3)
+        self.bind()
+        ids = self.engine.build_review_batch("Default", 15, 1, str(self.materials), copy_mode="manual")
+        self.assertEqual(len(ids), 15)
+        with server.db_connection() as db:
+            rows = db.execute(
+                "SELECT schedule_time FROM publish_jobs WHERE profile_dir='Default' AND status='draft'"
+            ).fetchall()
+        self.assertEqual(len({row[0][:10] for row in rows}), 15)
+
     def test_automatic_mode_requires_binding_and_queues_only_after_enable(self):
         self.save(mode="automatic")
         with self.assertRaisesRegex(ValueError,"绑定"):

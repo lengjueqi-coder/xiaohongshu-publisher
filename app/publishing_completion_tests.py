@@ -162,7 +162,9 @@ class PublishingCompletionTests(unittest.TestCase):
             result = server.verify_history_published(history_id)
         self.assertEqual(result["status"], "published")
         self.assertFalse(folder.exists())
-        self.assertTrue((materials / "已发布" / "组一" / "01.jpg").exists())
+        renamed = list(materials.glob("组一-已发布*"))
+        self.assertEqual(len(renamed), 1)
+        self.assertTrue((renamed[0] / "01.jpg").exists())
 
     def test_queue_submission_does_not_archive_before_receipt(self) -> None:
         job = server.enqueue_job(
@@ -232,11 +234,13 @@ class PublishingCompletionTests(unittest.TestCase):
         ):
             engine.reconcile_due()
         self.assertFalse(folder.exists())
-        self.assertTrue((materials / "已发布" / "组一" / "01.jpg").exists())
+        renamed = list(materials.glob("组一-已发布*"))
+        self.assertEqual(len(renamed), 1)
+        self.assertTrue((renamed[0] / "01.jpg").exists())
         queued = server.queue_rows()[0]
         self.assertEqual(queued["status"], "submitted")
         self.assertEqual(queued["history_status"], "published")
-        self.assertTrue(str(queued["archive_result"]).startswith("已归档："))
+        self.assertTrue(str(queued["archive_result"]).startswith("已标记已发布："))
 
     def test_reconcile_published_receipt_keeps_changed_materials_and_alerts(self) -> None:
         history_id, folder, _materials = self.make_history()

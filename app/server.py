@@ -56,7 +56,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_IMPORT_IMAGE_BYTES = 100 * 1024 * 1024
 MAX_NOTE_IMAGES = 18
-APP_VERSION = "2026.12.03"
+APP_VERSION = "2026.12.03.1"
 
 
 COPY_STYLES = {
@@ -760,6 +760,106 @@ def get_fx_params(overrides: dict[str, Any] | None = None, profile_dir: str | No
     return merged
 
 
+# ---------- LOGO 素材库（全局最多 10 个，保存在 data/assets/logo-library） ----------
+
+LOGO_LIBRARY_KEY = "logo_library"
+LOGO_LIBRARY_LIMIT = 10
+LOGO_LIBRARY_DIR = imagefx.ASSETS_DIR / "logo-library"
+
+
+def logo_library_items() -> list[dict[str, Any]]:
+    raw = db_get_setting(LOGO_LIBRARY_KEY, [])
+    if not isinstance(raw, list):
+        return []
+    items: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("path") or "")
+        if not path or not Path(path).is_file():
+            continue
+        items.append({
+            "id": str(entry.get("id") or ""),
+            "name": str(entry.get("name") or Path(path).name),
+            "path": path,
+            "hash": str(entry.get("hash") or ""),
+            "created_at": str(entry.get("created_at") or ""),
+        })
+    return items[:LOGO_LIBRARY_LIMIT]
+
+
+def save_logo_library(items: list[dict[str, Any]]) -> None:
+    db_set_setting(LOGO_LIBRARY_KEY, items[:LOGO_LIBRARY_LIMIT])
+
+
+def set_account_logo_path(profile_dir: str, path: str) -> None:
+    with db_connection() as db:
+        rows = [(f"account_defaults:{profile_dir}:logo_path", json.dumps(path, ensure_ascii=False))]
+        if path:
+            rows.append((f"account_defaults:{profile_dir}:logo_enabled", json.dumps(True)))
+        for key, value in rows:
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+        db.commit()
+
+
+def forget_logo_path(path: str) -> None:
+    """删除素材库 LOGO 时，清理所有账号对它的引用。"""
+    with db_connection() as db:
+        rows = db.execute("SELECT key FROM settings WHERE key LIKE '%:logo_path' OR key='logo_path'").fetchall()
+        for (key,) in rows:
+            row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if not row:
+                continue
+            try:
+                value = json.loads(row[0])
+            except (TypeError, json.JSONDecodeError):
+                value = row[0]
+            if value != path:
+                continue
+            db.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(""), key))
+            enabled_key = f"{key[:-len(':logo_path')]}:logo_enabled" if key.endswith(":logo_path") else "logo_enabled"
+            db.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(False), enabled_key))
+        db.commit()
+
+
+def adopt_current_logo() -> list[dict[str, Any]]:
+    """把旧版本已上传的单个 LOGO 自动纳入素材库，避免升级后丢失。"""
+    items = logo_library_items()
+    path = str(account_setting("logo_path", "", active_profile_dir()) or "")
+    if path and Path(path).is_file() and all(item["path"] != path for item in items) and len(items) < LOGO_LIBRARY_LIMIT:
+        items.append({
+            "id": uuid.uuid4().hex[:12],
+            "name": f"已有 LOGO · {Path(path).name}",
+            "path": path,
+            "hash": "",
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        })
+        save_logo_library(items)
+    return items
+
+
+def save_overlay_png(target: Path, raw: bytes) -> None:
+    # 自动裁掉透明边缘：用户 PNG 画布可能远大于实际图形，
+    # 不裁剪会导致叠加时可见内容极小（看起来像"没显示"）
+    try:
+        from PIL import Image as PILImage
+
+        im = PILImage.open(io.BytesIO(raw))
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            bbox = im.getchannel("A").getbbox()
+            if bbox:
+                im = im.crop(bbox)
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+        im.save(target, "PNG")
+    except Exception:
+        target.write_bytes(raw)  # 解析失败存原始字节
+
+
 def read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     length = int(handler.headers.get("Content-Length", "0"))
     if length < 0 or length > 2 * 1024 * 1024:
@@ -912,9 +1012,20 @@ def freeze_payload(payload: dict[str, Any], task_dir: Path | None = None) -> dic
         source = Path(raw)
         if not source.is_file() or source.suffix.lower() not in IMAGE_EXTENSIONS:
             raise PublishError(f"图片不存在或格式不支持：{source.name}")
-        target = task_dir / f"source-{index:02d}{source.suffix.lower()}"
-        if source.resolve() != target.resolve():
-            shutil.copy2(source, target)
+        if source.suffix.lower() in {".heic", ".heif"}:
+            target = task_dir / f"source-{index:02d}.jpg"
+            result = subprocess.run(
+                ["sips", "-s", "format", "jpeg", "-Z", "2600", str(source), "--out", str(target)],
+                text=True,
+                capture_output=True,
+                timeout=60,
+            )
+            if result.returncode != 0 or not target.is_file():
+                raise PublishError(f"HEIC 图片转换失败：{source.name}")
+        else:
+            target = task_dir / f"source-{index:02d}{source.suffix.lower()}"
+            if source.resolve() != target.resolve():
+                shutil.copy2(source, target)
         copied.append(str(target))
     outputs, notes = imagefx.apply_for_publish(copied, fx, task_dir / "rendered")
     if notes:
@@ -962,6 +1073,8 @@ def make_archive_info(payload: dict[str, Any]) -> dict[str, Any]:
         relative = folder.relative_to(root)
         if not relative.parts or "已发布" in relative.parts or root == Path(root.anchor):
             raise ValueError("素材组不能是根目录或已发布目录")
+        if "已发布" in folder.name:
+            raise ValueError("素材组已标注已发布")
         for path in [raw_folder, *raw_folder.parents]:
             if path.is_symlink():
                 raise ValueError("素材路径包含符号链接")
@@ -984,7 +1097,7 @@ def archive_history(history_id: int) -> str:
             row = db.execute("SELECT archive_info, archive_result FROM publish_history WHERE id=?", (history_id,)).fetchone()
         if not row:
             return "记录不存在"
-        if row[1] and str(row[1]).startswith("已归档："):
+        if row[1] and str(row[1]).startswith(("已归档：", "已标记已发布：")):
             return row[1]
         info = json.loads(row[0] or "{}")
         if info.get("skip"):
@@ -998,24 +1111,15 @@ def archive_history(history_id: int) -> str:
                 raise ValueError("素材路径已变化")
             if archive_manifest(folder) != info.get("manifest"):
                 raise ValueError("素材文件夹内容已变化")
-            target = root / "已发布" / relative
-            if target.exists() or target.is_symlink():
-                raise ValueError("归档目标已存在")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.parent.resolve() != target.parent:
-                raise ValueError("归档路径包含符号链接")
-            # macOS renamex_np atomically refuses an existing destination.
-            # CI and non-macOS development environments do not expose that
-            # API; the destination existence check above still prevents the
-            # normal overwrite case, so use the platform rename primitive.
-            if sys.platform == "darwin":
-                import ctypes
-                libc = ctypes.CDLL(None, use_errno=True)
-                if libc.renamex_np(os.fsencode(folder), os.fsencode(target), 0x00000004) != 0:
-                    raise OSError(ctypes.get_errno(), "归档移动失败")
+            if "已发布" in folder.name:
+                result = f"已标记已发布：{folder}"
             else:
+                today = datetime.now()
+                target = folder.with_name(f"{folder.name}-已发布{today.year % 100}.{today.month}.{today.day}")
+                if target.exists() or target.is_symlink():
+                    raise ValueError("目标文件夹已存在")
                 os.rename(folder, target)
-            result = f"已归档：{target}"
+                result = f"已标记已发布：{target}"
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         result = f"未自动归档：{exc}"
     with db_connection() as db:
@@ -1450,7 +1554,7 @@ def scan_folders(root_path: str) -> list[FolderCandidate]:
     # Walking recursively supports both a flat root and year/month/archive roots.
     folders: list[Path] = [root]
     for current, dirs, _files in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in {"AI封面", "prepared", "自动发布产物", "已发布", "__MACOSX"})
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in {"AI封面", "prepared", "自动发布产物", "已发布", "__MACOSX"} and "已发布" not in d)
         current_path = Path(current)
         if current_path != root:
             folders.append(current_path)
@@ -1486,6 +1590,180 @@ def scan_folders(root_path: str) -> list[FolderCandidate]:
 
     candidates.sort(key=lambda c: (-c.latest_mtime, c.relative_path))
     return candidates
+
+
+MATERIAL_TYPE_KEYWORDS = (
+    "capture", "captureone", "output", "selects", "trash", "已发布", "ai封面",
+    "prepared", "自动发布产物", "精修", "简修", "待精修", "检修", "导出", "原图",
+    "花絮", "成片", "视频", "修图", "调色", "选片", "输出", "第一次", "第二次",
+    "多出的图", "用所选项目新建", "待选", "备份",
+)
+
+
+def _is_material_type_dir(name: str) -> bool:
+    text = str(name or "").strip()
+    if not text:
+        return True
+    if re.fullmatch(r"\d+\s*星?", text):
+        return True
+    low = text.lower()
+    return any(keyword in low for keyword in MATERIAL_TYPE_KEYWORDS)
+
+
+def _material_unit_folder(root: Path, folder: Path) -> Path:
+    """把精修/花絮/导出等技术子目录归并回所属的客户（或当天）目录。"""
+    current = folder
+    while current != root:
+        if _is_material_type_dir(current.name):
+            current = current.parent
+            continue
+        parent = current.parent
+        while parent != root and _is_material_type_dir(parent.name):
+            parent = parent.parent
+        if parent != root and parent.name == current.name:
+            current = parent
+            continue
+        break
+    return current
+
+
+def _material_content_role(name: str) -> str:
+    low = str(name or "").lower()
+    if "花絮" in low:
+        return "behind"
+    if any(keyword in low for keyword in ("成片", "视频")):
+        return "video"
+    if any(keyword in low for keyword in ("精修", "简修", "修图", "调色")):
+        return "retouched"
+    if any(keyword in low for keyword in ("导出", "原图", "输出")):
+        return "export"
+    return "other"
+
+
+def scan_publish_units(root_path: str, keyword: str = "") -> list[FolderCandidate]:
+    """按“客户/当天”归组素材，而不是把每个技术子目录都当成一条笔记。
+
+    默认优先取精修图，其次导出图，再次客户目录里的直接图片；花絮图只在
+    关键词检索命中时才使用。keyword 会匹配客户目录到素材目录之间的所有层级名称。
+    """
+    root = Path(os.path.expanduser(root_path)).resolve()
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f"素材根目录不存在或不是文件夹: {root}")
+    query = str(keyword or "").strip().lower()
+    video_query = any(word in query for word in ("成片", "视频", "video", "vid"))
+    units: dict[Path, list[dict[str, Any]]] = {}
+    for current, dirs, _files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(
+            d for d in dirs
+            if not d.startswith(".") and d not in {"AI封面", "prepared", "自动发布产物", "已发布", "__MACOSX"} and "已发布" not in d
+        )
+        folder = Path(current)
+        images = image_files(folder)
+        videos = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS]
+        if not images and not videos:
+            continue
+        unit = _material_unit_folder(root, folder)
+        if unit == root:
+            continue
+        relative = folder.relative_to(unit).as_posix() if folder != unit else ""
+        role = _material_content_role(folder.name)
+        if role == "other":
+            for parent in folder.parents:
+                if parent == root or parent == unit.parent:
+                    break
+                inherited = _material_content_role(parent.name)
+                if inherited != "other":
+                    role = inherited
+                    break
+                if parent == unit:
+                    break
+        units.setdefault(unit, []).append(
+            {
+                "folder": folder,
+                "relative": relative,
+                "role": role,
+                "images": [str(p) for p in images],
+                "videos": [str(p) for p in videos],
+            }
+        )
+
+    def pick_default(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        direct = [c for c in contents if not c["relative"]]
+        groups = [
+            [c for c in contents if c["role"] == "retouched"],
+            [c for c in contents if c["role"] == "export"],
+            direct,
+            [c for c in contents if c["role"] == "other"],
+        ]
+        for group in groups:
+            if group:
+                return [max(group, key=lambda c: (len(c["images"]), len(c["relative"].split("/")), c["relative"]))]
+        return []
+
+    result: list[FolderCandidate] = []
+    for unit, contents in units.items():
+        if query:
+            if video_query:
+                selected = [
+                    c for c in contents
+                    if c["role"] == "video" and query in (c["relative"] or c["folder"].name).lower()
+                ]
+            else:
+                selected = [c for c in contents if query in c["relative"].lower() or (not c["relative"] and query in c["folder"].name.lower())]
+        else:
+            selected = pick_default(contents)
+        seen: set[tuple[str, int]] = set()
+        images: list[Path] = []
+        videos: list[Path] = []
+        for content in selected:
+            for raw in content["images"]:
+                path = Path(raw)
+                stat = path.stat()
+                key = (path.name, stat.st_size)
+                if key not in seen:
+                    seen.add(key)
+                    images.append(path)
+            videos.extend(Path(raw) for raw in content["videos"])
+        if not images:
+            continue
+        # 实际发布/改名的是选中的素材子目录（精修、花絮等），避免动到同一客户的其他素材。
+        primary = max(selected, key=lambda c: (len(c["images"]), len(c["relative"].split("/"))))
+        images.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+        latest_mtime = max(p.stat().st_mtime for p in images)
+        relative_path, year, month, hierarchy = _calendar_context(root, unit)
+        display_parts: list[str] = []
+        for part in unit.relative_to(root).parts:
+            if _is_material_type_dir(part):
+                continue
+            if display_parts and display_parts[-1] == part:
+                continue
+            display_parts.append(part)
+        display_name = "/".join(display_parts) or unit.name
+        result.append(
+            FolderCandidate(
+                name=unit.name,
+                path=str(primary["folder"]),
+                model_name=infer_model_name(unit.name),
+                image_count=len(images),
+                video_count=len(videos),
+                latest_mtime=latest_mtime,
+                latest_mtime_label=datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M"),
+                shooting_date=infer_shooting_date_from_sources(unit.name, images),
+                published_count=0,
+                last_used_at=None,
+                score_reason="按客户/当天归组素材" if not query else f"按关键词“{keyword}”筛选素材",
+                images=[str(p) for p in images],
+                material_signature="",
+                duplicate_status="not_scored",
+                relative_path=relative_path,
+                year=year,
+                month=month,
+                hierarchy=hierarchy,
+                display_name=display_name,
+            )
+        )
+    result.sort(key=lambda c: (-c.latest_mtime, c.relative_path))
+    return result
 
 
 def choose_image_group(images: list[str], max_count: int = MAX_NOTE_IMAGES) -> list[str]:
@@ -2813,7 +3091,7 @@ def verify_history_published(history_id: int, reference_time: str | None = None)
     status = str(receipt.get("status") or "unconfirmed")
     if status in {"published", "reviewing", "scheduled", "rejected"}:
         update_history_status(history_id, status)
-    archive_result = "尚未确认平台已发布，不移动素材"
+    archive_result = "尚未确认平台已发布，不标注素材"
     if status == "published":
         with db_connection() as db:
             saved = db.execute("SELECT archive_result FROM publish_history WHERE id=?", (int(history_id),)).fetchone()
@@ -3180,6 +3458,9 @@ class Handler(BaseHTTPRequestHandler):
                         "prompts": get_copy_prompts(profile_dir)}
             json_response(self, data)
             return
+        if path == "/api/logo/library":
+            json_response(self, {"ok": True, "items": adopt_current_logo(), "max": LOGO_LIBRARY_LIMIT})
+            return
         if path == "/api/logo/settings":
             profile = urllib.parse.parse_qs(parsed.query).get("profile_dir", [active_profile_dir()])[0]
             json_response(self, {"ok": True, "settings": get_fx_params(profile_dir=profile)})
@@ -3225,6 +3506,33 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/api/image/thumb":
+            query = urllib.parse.parse_qs(parsed.query)
+            p = Path(query.get("path", [""])[0])
+            if not p.is_file() or p.suffix.lower() not in IMAGE_EXTENSIONS:
+                self.send_error(404)
+                return
+            try:
+                max_dim = int(query.get("w", [imagefx.THUMB_MAX])[0])
+            except (TypeError, ValueError):
+                max_dim = imagefx.THUMB_MAX
+            try:
+                data = imagefx.render_thumb(p, max_dim)
+            except Exception:
+                self.send_error(500, "Image thumbnail failed")
+                return
+            if data is None:
+                data = p.read_bytes()
+                content_type = mimetypes.guess_type(str(p))[0] or "image/jpeg"
+            else:
+                content_type = "image/jpeg"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "private, max-age=86400")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -3577,6 +3885,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload.get("total", 1),
                 payload.get("daily", 1),
                 str(payload.get("root_path") or ""),
+                str(payload.get("copy_mode") or "") or None,
+                str(payload.get("keyword") or ""),
             )
             json_response(self, {"ok": True, "created": created, "profile_dir": profile, "items": queue_rows(profile_dir=profile)})
             return
@@ -3832,6 +4142,33 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 error_response(self, (data.get("error") or result.get("stderr") or "朋友圈引擎执行失败")[:300], 500)
             return
+        if path == "/api/logo/library/select":
+            profile = str(payload.get("profile_dir") or active_profile_dir())
+            if profile != active_profile_dir():
+                raise PublishError("后台任务已切换浏览器账号，请稍后重新选择账号")
+            item = next((entry for entry in logo_library_items() if entry["id"] == str(payload.get("id") or "")), None)
+            if not item:
+                error_response(self, "LOGO 不存在或已被删除", 404)
+                return
+            set_account_logo_path(profile, item["path"])
+            json_response(self, {"ok": True, "path": item["path"], "items": logo_library_items()})
+            return
+        if path == "/api/logo/library/delete":
+            target_id = str(payload.get("id") or "")
+            items = logo_library_items()
+            item = next((entry for entry in items if entry["id"] == target_id), None)
+            if not item:
+                error_response(self, "LOGO 不存在或已被删除", 404)
+                return
+            remaining = [entry for entry in items if entry["id"] != target_id]
+            save_logo_library(remaining)
+            try:
+                Path(item["path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+            forget_logo_path(item["path"])
+            json_response(self, {"ok": True, "items": remaining})
+            return
         if path == "/api/logo/upload":
             if payload.get("profile_dir") and payload["profile_dir"] != active_profile_dir():
                 raise PublishError("后台任务已切换浏览器账号，请稍后重新选择账号再上传 LOGO")
@@ -3849,25 +4186,37 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 error_response(self, "图片数据解码失败", 400)
                 return
+            if kind == "logo":
+                items = logo_library_items()
+                digest = hashlib.sha256(raw).hexdigest()
+                existing = next((entry for entry in items if entry.get("hash") and entry["hash"] == digest), None)
+                if existing:
+                    set_account_logo_path(active_profile_dir(), existing["path"])
+                    json_response(self, {"ok": True, "path": existing["path"], "items": items, "selected_id": existing["id"], "reused": True})
+                    return
+                if len(items) >= LOGO_LIBRARY_LIMIT:
+                    error_response(self, f"LOGO 素材库已满（{LOGO_LIBRARY_LIMIT}/{LOGO_LIBRARY_LIMIT}），请先在右侧素材库删除一个再上传", 400)
+                    return
+                LOGO_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+                entry_id = uuid.uuid4().hex[:12]
+                target = LOGO_LIBRARY_DIR / f"{entry_id}.png"
+                save_overlay_png(target, raw)
+                name = Path(str(payload.get("name") or "")).name or f"LOGO-{entry_id}"
+                items.append({
+                    "id": entry_id,
+                    "name": name,
+                    "path": str(target),
+                    "hash": digest,
+                    "created_at": datetime.now().isoformat(timespec="seconds"),
+                })
+                save_logo_library(items)
+                set_account_logo_path(active_profile_dir(), str(target))
+                json_response(self, {"ok": True, "path": str(target), "items": logo_library_items(), "selected_id": entry_id})
+                return
             imagefx.ASSETS_DIR.mkdir(parents=True, exist_ok=True)
             account_key = hashlib.sha256(active_profile_dir().encode()).hexdigest()[:12]
             target = imagefx.ASSETS_DIR / f"{account_key}-{kind}.png"
-            # 自动裁掉透明边缘：用户 PNG 画布可能远大于实际图形，
-            # 不裁剪会导致叠加时可见内容极小（看起来像"没显示"）
-            try:
-                from PIL import Image as PILImage
-
-                im = PILImage.open(io.BytesIO(raw))
-                if im.mode in ("RGBA", "LA", "P"):
-                    im = im.convert("RGBA")
-                    bbox = im.getchannel("A").getbbox()
-                    if bbox:
-                        im = im.crop(bbox)
-                elif im.mode != "RGB":
-                    im = im.convert("RGB")
-                im.save(target, "PNG")
-            except Exception:
-                target.write_bytes(raw)  # 解析失败存原始字节
+            save_overlay_png(target, raw)
             key = f"{kind}_path"
             db_set_setting(key, str(target))
             json_response(self, {"ok": True, "path": str(target)})

@@ -156,11 +156,14 @@ class AssistantTests(unittest.TestCase):
         root = Path(self.tmp.name) / "materials"
         (root / "已发布" / "old").mkdir(parents=True)
         (root / "已发布" / "old" / "old.jpg").write_bytes(b"old")
+        renamed = root / "组零-已发布26.12.3"
+        renamed.mkdir()
+        (renamed / "done.jpg").write_bytes(b"done")
         (root / "new").mkdir()
         (root / "new" / "new.jpg").write_bytes(b"new")
         self.assertEqual([x.name for x in scan_folders(str(root))], ["new"])
 
-    def test_archive_moves_only_unchanged_group_and_preserves_hierarchy(self) -> None:
+    def test_archive_renames_only_unchanged_group_in_place(self) -> None:
         root = Path(self.tmp.name) / "materials"
         folder = root / "2026" / "09" / "组一"
         folder.mkdir(parents=True)
@@ -170,9 +173,11 @@ class AssistantTests(unittest.TestCase):
         info = server.make_archive_info(payload)
         history = server.record_history({**payload, "archive_info": info}, "accepted")
         result = server.archive_history(history)
-        self.assertIn("已归档", result)
+        self.assertIn("已标记已发布", result)
         self.assertFalse(folder.exists())
-        self.assertEqual((root / "已发布" / "2026" / "09" / "组一" / "one.jpg").read_bytes(), b"image")
+        renamed = list(folder.parent.glob("组一-已发布*"))
+        self.assertEqual(len(renamed), 1)
+        self.assertEqual((renamed[0] / "one.jpg").read_bytes(), b"image")
         self.assertEqual(server.archive_history(history), result)
 
     def test_archive_keeps_mixed_changed_and_conflicting_folders(self) -> None:
@@ -192,10 +197,33 @@ class AssistantTests(unittest.TestCase):
         (folder / "new.jpg").unlink()
         info = server.make_archive_info(payload)
         history = server.record_history({**payload, "archive_info": info}, "accepted")
-        target = root / "已发布" / "组一"
+        today = datetime.now()
+        target = root / f"组一-已发布{today.year % 100}.{today.month}.{today.day}"
         target.mkdir(parents=True)
         self.assertIn("已存在", server.archive_history(history))
         self.assertTrue(image.exists())
+
+    def test_scan_publish_units_groups_clients_and_filters_by_keyword(self) -> None:
+        root = Path(self.tmp.name) / "9月"
+
+        def make(relative: str, count: int) -> None:
+            folder = root / relative
+            folder.mkdir(parents=True, exist_ok=True)
+            for index in range(count):
+                (folder / f"{index:02d}.jpg").write_bytes(b"image")
+
+        make("9.16艺人", 2)
+        make("9.27董奕萱/Output/9.27董奕萱精修", 4)
+        make("9.27董奕萱/董奕轩花絮", 3)
+        make("9.30/Output/9.30/9.30王子轩", 2)
+        make("9.30/Output/9.30/刘羽梦", 2)
+        units = {item.name: item for item in server.scan_publish_units(str(root))}
+        self.assertEqual(set(units), {"9.16艺人", "9.27董奕萱", "9.30王子轩", "刘羽梦"})
+        self.assertEqual(units["9.27董奕萱"].image_count, 4)
+        behind = server.scan_publish_units(str(root), "花絮")
+        self.assertEqual({item.name: item.image_count for item in behind}, {"9.27董奕萱": 3})
+        polished = server.scan_publish_units(str(root), "精修")
+        self.assertEqual({item.name: item.image_count for item in polished}, {"9.27董奕萱": 4})
 
     def test_scan_folders_recurses_year_month_and_keeps_hierarchy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

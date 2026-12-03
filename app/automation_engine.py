@@ -103,8 +103,10 @@ class AutomationEngine:
             ZoneInfo(config["timezone"])
             if config["mode"] not in {"review", "automatic"} or config["layout"] not in {"original", "2x2", "3x3", "collage_only"}:
                 raise ValueError("运行模式或拼图方式无效")
-            if config["copy_mode"] not in {"local", "ai", "library"} or config["selection"] not in {"ordered", "random"}:
+            if config["copy_mode"] not in {"local", "ai", "library", "manual"} or config["selection"] not in {"ordered", "random"}:
                 raise ValueError("选图或文案方式无效")
+            if config["copy_mode"] == "manual" and config["mode"] == "automatic":
+                raise ValueError("「我自己写」只适用于先生成草稿的模式，请改为审核后发布")
             for key, lower, upper in (("daily_count", 1, 10), ("ahead_days", 1, 7), ("min_images", 1, 18), ("max_images", 1, 18), ("submission_hour_limit", 1, 10), ("submission_day_limit", 1, 50)):
                 config[key] = int(config[key])
                 if not lower <= config[key] <= upper:
@@ -350,9 +352,11 @@ class AutomationEngine:
                 collage = imagefx.make_collage(images[:needed], layout, 8, "#ffffff", task_dir / "cover.jpg")
                 images = [str(collage)] if config["layout"] == "collage_only" else [str(collage), *images[:self.app.MAX_NOTE_IMAGES - 1]]
             self.app.validate_note_image_count(images, require_one=True)
-            style = random.choice(config["styles"])
+            style = random.choice(config["styles"]) if config["styles"] else ""
             recent = copy_quality.recent_copies(self.app, profile)
-            if config["copy_mode"] == "library":
+            if config["copy_mode"] == "manual":
+                copy = {"title": "", "content": "", "engine": "manual", "ai_used": False}
+            elif config["copy_mode"] == "library":
                 copy = random.choice(config["copy_library"])
             else:
                 args = {"style": style, "folder_name": folder.name, "model_name": folder.model_name,
@@ -366,10 +370,11 @@ class AutomationEngine:
                     copy = copy or self.app.generate_template_copy(args)
                 else:
                     copy = self.app.generate_template_copy(args)
-            self.validate_copy(copy)
-            # Review drafts remain editable; unattended publishing must stop on repetition.
-            if config["mode"] == "automatic":
-                copy_quality.ensure_distinct(copy, recent)
+            if config["copy_mode"] != "manual":
+                self.validate_copy(copy)
+                # Review drafts remain editable; unattended publishing must stop on repetition.
+                if config["mode"] == "automatic":
+                    copy_quality.ensure_distinct(copy, recent)
             tags = list(dict.fromkeys(config["tags"]))[:10]
             schedule_time = slot.strftime("%Y-%m-%dT%H:%M")
             schedule_epoch = slot.timestamp()
@@ -380,6 +385,7 @@ class AutomationEngine:
                        "folder_name": folder.name, "images": images, "model_name": folder.model_name,
                        "style": style, "title": copy["title"], "content": copy["content"], "tags": tags,
                        "copy_engine": copy.get("engine", config["copy_mode"]), "ai_used": bool(copy.get("ai_used")),
+                       "ai_copy": config["copy_mode"] != "manual",
                        "publish_mode": "scheduled", "schedule_time": schedule_time,
                        "schedule_epoch": schedule_epoch, "timezone": config["timezone"],
                        "submit_after": datetime.now().isoformat(timespec="seconds"),
@@ -440,28 +446,36 @@ class AutomationEngine:
                 changed += 1
         return {"ok": True, "changed": changed}
 
-    def build_review_batch(self, profile, total, daily, root_path=""):
+    def build_review_batch(self, profile, total, daily, root_path="", copy_mode=None, keyword=""):
         """按"本次条数 / 每天条数"生成待审核队列（发布笔记页的批量计划）。"""
         total = int(total)
         daily = int(daily)
-        if not 1 <= total <= 30:
-            raise ValueError("本次发布条数需在 1–30 之间")
+        if not 1 <= total <= 45:
+            raise ValueError("本次发布条数需在 1–45 之间")
         if not 1 <= daily <= 5:
             raise ValueError("每天条数需在 1–5 之间")
         with self.lock:
             config = dict(self.get_plan(profile)["config"])
+            if copy_mode:
+                if copy_mode not in {"ai", "manual"}:
+                    raise ValueError("队列文案方式无效")
+                config["copy_mode"] = copy_mode
             folder_root = str(root_path or config.get("root_path") or "").strip()
             if not folder_root:
                 raise ValueError("请先在发布笔记页选择素材文件夹")
             folder_path = Path(folder_root).expanduser().resolve()
             if not folder_path.is_dir():
                 raise ValueError("素材文件夹不存在或不可访问")
-            if not config.get("styles"):
+            if config["copy_mode"] != "manual" and not config.get("styles"):
                 raise ValueError("请先到自动发布页保存文案风格等规则")
             if not config.get("windows"):
                 raise ValueError("请先到账号画像设置常用发布时间段，并在自动发布页保存规则")
             config["root_path"] = str(folder_path)
+            config["mode"] = "review"  # 批量队列始终由人工逐条确认，不套用全自动的去重拦截
             config["daily_count"] = daily
+            # 批量审核队列按“本次条数 ÷ 每天条数”铺满所需天数，并为已占用日期预留余量，
+            # 不受自动计划 ahead_days 限制。
+            config["ahead_days"] = max(int(config.get("ahead_days") or 1), (total + daily - 1) // daily + total + 7)
             config["submission_day_limit"] = max(int(config.get("submission_day_limit") or 1), total)
             config["submission_hour_limit"] = max(int(config.get("submission_hour_limit") or 1), min(12, total))
             if not config.get("expected_user_id"):
@@ -476,26 +490,36 @@ class AutomationEngine:
                     "SELECT json_extract(payload,'$.folder_path') FROM publish_jobs WHERE profile_dir=? AND status!='cancelled' AND json_extract(payload,'$.automation')=1",
                     (profile,),
                 ))
-            candidates = [f for f in self.app.scan_folders(config["root_path"]) if f.path not in used]
+            candidates = [f for f in self.app.scan_publish_units(config["root_path"], keyword) if f.path not in used]
+            # 批量审核队列按素材时间从早到晚处理，优先消化最早拍的文件夹。
+            candidates.sort(key=lambda c: (c.latest_mtime, c.relative_path))
             if not candidates:
                 raise ValueError("素材文件夹里没有新的子文件夹；每个直接放图片的子文件夹只会用一次")
             created = []
+            skipped = []
             for folder in candidates[:total]:
                 slot = self.slot(profile, config, now)
                 if not slot:
                     break
-                payload = self.make_payload(profile, config, folder, slot)
-                payload["reviewed"] = False
-                payload["automation"] = 1
-                job = self.app.enqueue_job(payload, payload["schedule_time"], status="draft")
+                try:
+                    payload = self.make_payload(profile, config, folder, slot)
+                    payload["reviewed"] = False
+                    payload["automation"] = 1
+                    job = self.app.enqueue_job(payload, payload["schedule_time"], status="draft")
+                except Exception as exc:
+                    skipped.append(f"{folder.relative_path or folder.name}：{exc}")
+                    continue
                 with self.app.db_connection() as db:
                     db.execute(
                         "INSERT INTO automation_materials(profile_dir,folder_path,job_id,created_at) VALUES(?,?,?,?)",
                         (profile, folder.path, job["id"], self.app.now_iso()),
                     )
                 created.append(job["id"])
+            if skipped:
+                print("批量队列跳过以下素材组：" + "；".join(skipped), flush=True)
             if not created:
-                raise ValueError("没有生成任何队列：请检查素材子文件夹数量、发布时间段和提前准备天数")
+                detail = f"：{skipped[0]}" if skipped else ""
+                raise ValueError(f"没有生成任何队列，请检查素材子文件夹、发布时间段和提前准备天数{detail}")
             return created
 
     def confirm_drafts(self, profile, ids):
@@ -521,7 +545,7 @@ class AutomationEngine:
         """在发布笔记页修改某一条草稿；修改后必须重新确认。"""
         allowed = {
             "title", "content", "tags", "visibility", "album", "location",
-            "topic_template", "original", "shooting_date", "mentions", "schedule_time",
+            "topic_template", "original", "shooting_date", "mentions", "schedule_time", "ai_copy",
         }
         with self.lock, self.app.db_connection() as db:
             row = db.execute(
@@ -533,6 +557,8 @@ class AutomationEngine:
             for key in allowed:
                 if key in fields:
                     payload[key] = fields[key]
+            if "ai_copy" in fields:
+                payload["ai_copy"] = bool(fields["ai_copy"])
             payload["reviewed"] = False
             schedule = str(fields.get("schedule_time") or "").strip()
             if "schedule_time" in fields and not schedule:

@@ -20,7 +20,7 @@
       <label>最少选几张<input id="auto_min_images" type="number" min="1" max="18"/></label>
       <label>最多选几张<input id="auto_max_images" type="number" min="1" max="18"/></label>
       <label>图片组合<select id="auto_layout"><option value="original">直接发布原图组</option><option value="2x2">四宫格封面＋原图</option><option value="3x3">九宫格封面＋原图</option><option value="collage_only">只发四宫格拼图</option></select></label>
-      <label>文案来源<select id="auto_copy_mode"><option value="local">随机选择内置文案风格</option><option value="library">从我的配套文案库随机选择</option><option value="ai">根据账号画像生成 AI 文案</option></select></label>
+      <label>文案来源<select id="auto_copy_mode"><option value="local">随机选择内置文案风格</option><option value="library">从我的配套文案库随机选择</option><option value="ai">根据账号画像生成 AI 文案</option><option value="manual">我自己写（生成空白草稿）</option></select></label>
       <div class="auto-wide"><span style="font-size:12px">参与随机的文案风格</span><div id="autoStyles" class="auto-actions">${Object.entries(styles).map(([k,v])=>`<label class="auto-check"><input type="checkbox" data-auto-style="${k}"/>${v}</label>`).join("")}</div></div>
       <label class="auto-check auto-wide"><input id="auto_allow_template_fallback" type="checkbox"/>AI 失败时允许使用内置模板；关闭时会暂停并提醒</label>
       <div class="auto-wide"><div class="auto-row"><span style="font-size:12px">我的配套文案库</span><button id="autoAddCopy">＋ 添加一组标题与正文</button></div><div id="autoLibrary"></div></div>

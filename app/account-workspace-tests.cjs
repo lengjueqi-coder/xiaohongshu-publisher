@@ -535,7 +535,7 @@ test("publish buttons submit directly and the schedule dialog is gone", () => {
   assert.doesNotMatch(source,/\/api\/xhs\/publish-now/);
   assert.doesNotMatch(source,/\/api\/queue\/enqueue/);
   assert.doesNotMatch(source,/enqueueCurrent|confirmEnqueue|schedulePayload/);
-  assert.match(source,/async function publishScheduled\(\)[\s\S]*?schedulePreview[\s\S]*?\/api\/xhs\/submit-publish/);
+  assert.match(source,/async function publishScheduled\([^)]*\)[\s\S]*?schedulePreview[\s\S]*?\/api\/xhs\/submit-publish/);
   assert.match(source,/async function fillPublish\(\)[\s\S]*?\/api\/xhs\/fill-publish/);
   const html=fs.readFileSync(path.join(__dirname,"templates/index.html"),"utf8");
   assert.doesNotMatch(html,/scheduleDialog/);

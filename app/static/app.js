@@ -17,6 +17,8 @@ const state = {
   queueIndex: 0,
   queueRunning: false,
   queueEnabled: false,
+  publishScope: "single",
+  batchRootPath: "",
   scheduleSuggestion: "",
   activeProfile: "Default",
   accounts: [],
@@ -28,6 +30,9 @@ const state = {
   profilePrompts: new Map(),
   viewedGroups: new Set(),
   logo: { enabled: false, path: "", scale: 18, opacity: 100, vpos: 92, hpos: 92 },
+  logoLibrary: [],
+  aiCopyDefault: (() => { try { return localStorage.getItem("xhs.aiCopy") !== "0"; } catch (_) { return true; } })(),
+  aiCopy: true,
   watermark: { enabled: false, path: "", scale: 120, opacity: 40, tiled: true },
   saveOverlayLocal: false,
   latestUpdate: null,
@@ -648,6 +653,11 @@ function imageUrl(path, refresh = false) {
   return `/api/image?path=${encodeURIComponent(path)}${version}`;
 }
 
+function thumbUrl(path, refresh = false) {
+  const version = refresh ? `&v=${Date.now()}` : "";
+  return `/api/image/thumb?path=${encodeURIComponent(path)}${version}`;
+}
+
 function updateImageCount(count) {
   const badge = $("imageCountTotal");
   const overLimit = count > MAX_NOTE_IMAGES;
@@ -718,7 +728,49 @@ function invalidateCopies() {
   if (button) { button.disabled = false; button.textContent = "重新生成"; }
 }
 
+function aiCopyEnabled() {
+  const box = $("aiCopyChk");
+  return box && typeof box.checked === "boolean" ? box.checked : state.aiCopy !== false;
+}
+
+function applyAiCopyMode(enabled, options = {}) {
+  const on = Boolean(enabled);
+  state.aiCopy = on;
+  if (options.persist !== false) {
+    state.aiCopyDefault = on;
+    try { localStorage.setItem("xhs.aiCopy", on ? "1" : "0"); } catch (_) {}
+  }
+  const box = $("aiCopyChk");
+  if (box) box.checked = on;
+  $("copyCard")?.classList.toggle("ai-copy-off", !on);
+  const vision = document.getElementById("xhsVision");
+  if (vision) vision.hidden = !on;
+  if ($("titleInput")) {
+    $("titleInput").placeholder = on
+      ? "填写标题会有更多赞（0-20字）"
+      : "自己填写标题（0-20字）";
+  }
+  if ($("contentInput")) {
+    $("contentInput").placeholder = on
+      ? "填写正文描述，分享你的拍摄故事…\n推荐素材后 8 种风格文案会自动生成，点上方风格名切换。"
+      : "自己填写正文，或用其他方式写好后粘贴进来…";
+  }
+  if (!on && options.clear) {
+    if ($("titleInput")) $("titleInput").value = "";
+    if ($("contentInput")) $("contentInput").value = "";
+    if ($("contentCount")) $("contentCount").textContent = "0";
+    if ($("copyEngine")) $("copyEngine").textContent = "手动填写";
+    $("titleInput")?.dispatchEvent(new Event("input", { bubbles: true }));
+    $("contentInput")?.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  if (!on && $("aiCopyStatus")) $("aiCopyStatus").textContent = "";
+  if (typeof CustomEvent === "function") {
+    document.dispatchEvent(new CustomEvent("ai-copy-change", { detail: on }));
+  }
+}
+
 function prefetchAllStyles() {
+  if (!aiCopyEnabled()) return;
   const selected = state.style;
   for (const style of [selected, ...["praise", "professional", "process", "opinion", "story", "painpoint", "knowledge", "advantage"].filter(s => s !== selected)]) {
     generateCopy(style, {apply:style === selected, randomize:false})
@@ -741,7 +793,7 @@ function renderThumbStrip(selected, forceReload = false) {
             <svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
         </div>
-        <img src="${imageUrl(path, forceReload)}" alt="" loading="lazy" data-preview="${escapeHtml(path)}" />
+        <img src="${thumbUrl(path, forceReload)}" alt="" loading="lazy" decoding="async" data-preview="${escapeHtml(path)}" />
       </div>
     `,
     )
@@ -1074,41 +1126,90 @@ function updateCoverPreview(path = null) {
 
 // ---------- 任务队列 ----------
 
+function queueDisplayItems() {
+  return state.publishScope === "batch"
+    ? state.queue.filter((q) => q.status === "draft")
+    : state.queue;
+}
+
+function queueDisplayPosition(id) {
+  return queueDisplayItems().findIndex((q) => String(q.id) === String(id));
+}
+
+function renderBatchQueueStrip() {
+  const strip = $("batchQueueStrip");
+  if (!strip) return;
+  const drafts = state.queue.filter((q) => q.status === "draft");
+  if (!drafts.length) {
+    strip.innerHTML = '<span class="muted">尚未生成队列</span>';
+  } else {
+    strip.innerHTML = drafts.map((q, index) => {
+      const active = state.queuePreview && String(state.queuePreview.id) === String(q.id);
+      return `<span class="queue-num ${q.payload?.reviewed ? "confirmed" : "pending"}${active ? " is-current" : ""}" data-batch-qid="${escapeHtml(q.id)}" title="跳到第 ${index + 1} 条">${index + 1}</span>`;
+    }).join("");
+    strip.querySelectorAll("[data-batch-qid]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const index = state.queue.findIndex((q) => String(q.id) === String(el.dataset.batchQid));
+        if (index >= 0) loadQueueItem(index);
+      });
+    });
+  }
+  const currentIndex = drafts.findIndex((q) => state.queuePreview && String(q.id) === String(state.queuePreview.id));
+  const pending = drafts.filter((q) => !q.payload?.reviewed).length;
+  if ($("batchQueuePosition")) {
+    $("batchQueuePosition").textContent = drafts.length
+      ? (currentIndex >= 0
+        ? `当前第 ${currentIndex + 1} / 共 ${drafts.length} 条 · 待确认 ${pending} 条`
+        : `共 ${drafts.length} 条 · 待确认 ${pending} 条`)
+      : "";
+  }
+}
+
 function renderQueue() {
   const list = $("queueList");
   const statusClass = (item) => {
     if (item.history_status === "published") return "done";
     if (item.history_status === "rejected") return "failed";
     if (["reviewing", "scheduled"].includes(item.history_status)) return "running";
-    if (item.status === "draft" && item.payload?.reviewed) return "confirmed";
+    if (item.status === "draft") return item.payload?.reviewed ? "confirmed" : "pending";
     return ({ submitted: "done", submitting: "running", reviewed_page: "running", unknown: "unknown", failed: "failed" }[item.status] || "ready");
   };
   const statusText = (item) => {
     const archive = String(item.archive_result || "");
     if (item.history_status === "published") {
       if (archive.startsWith("未自动归档")) return `管理页已确认发布 · ${archive}`;
-      if (archive.startsWith("已归档：")) return "管理页已确认发布 · 素材已归档";
+      if (archive.startsWith("已归档：") || archive.startsWith("已标记已发布：")) return "管理页已确认发布 · 素材文件夹已标注已发布";
       return "管理页已确认发布";
     }
     if (item.history_status === "rejected") return "管理页确认未通过";
-    if (item.history_status === "reviewing") return "管理页确认审核中，素材未归档";
-    if (item.history_status === "scheduled") return "管理页确认定时待发布，素材未归档";
+    if (item.history_status === "reviewing") return "管理页确认审核中，素材未标注";
+    if (item.history_status === "scheduled") return "管理页确认定时待发布，素材未标注";
     return ({ submitted: "平台已接收，待管理页核验", submitting: "提交中", reviewed_page: "页面已填入", unknown: "状态不明", failed: "失败", draft: item.payload?.reviewed ? "已确认，待按队列发布" : "待审核，点编号查看", paused: "已暂停", cancelled: "已取消" }[item.status] || "待提交");
   };
-  list.innerHTML = state.queue.length
-    ? state.queue
+  const displayQueue = state.queue.map((q, index) => ({ q, index }));
+  list.innerHTML = displayQueue.length
+    ? displayQueue
         .map(
-          (q, i) => {
+          ({ q, index }, displayIndex) => {
             const result = statusText(q);
             const title = [result, q.archive_result && !result.includes(q.archive_result) ? q.archive_result : ""].filter(Boolean).join(" · ");
-            return `<span class="queue-num ${statusClass(q)}" data-qidx="${i}" title="点击回看第 ${i + 1} 条（${escapeHtml(title)}）">${i + 1}</span>`;
+            const active = state.queuePreview && String(state.queuePreview.id) === String(q.id);
+            return `<span class="queue-num ${statusClass(q)}${active ? " is-current" : ""}" data-qidx="${index}" title="点击跳到第 ${displayIndex + 1} 条（${escapeHtml(title)}）">${displayIndex + 1}</span>`;
           },
         )
         .join("")
-    : `<span class="queue-num current">1</span>`;
+    : `<span class="queue-num current">${state.publishScope === "batch" ? "暂无" : "1"}</span>`;
   list.querySelectorAll("[data-qidx]").forEach((el) => {
     el.addEventListener("click", () => loadQueueItem(Number(el.dataset.qidx)));
   });
+  const currentDisplayIndex = displayQueue.findIndex(({ q }) => state.queuePreview && String(q.id) === String(state.queuePreview.id));
+  if ($("queuePositionLabel")) {
+    $("queuePositionLabel").textContent = currentDisplayIndex >= 0
+      ? `第 ${currentDisplayIndex + 1} / 共 ${displayQueue.length} 条`
+      : (displayQueue.length ? `共 ${displayQueue.length} 条` : "");
+  }
+  const activeEl = list.querySelector?.(".queue-num.is-current");
+  if (activeEl?.scrollIntoView) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
   const pending = state.queue.filter((q) => q.status === "queued").length;
   $("readyCount").textContent = pending;
   $("startQueueBtn").style.display = pending && !state.queueEnabled ? "" : "none";
@@ -1117,9 +1218,10 @@ function renderQueue() {
   $("clearCurrentQueueBtn").disabled = !state.queuePreview;
   const planItem = currentPlanItem();
   $("planConfirmCurrentBtn").disabled = !planItem;
-  $("planSaveCurrentBtn").disabled = !planItem;
-  $("planConfirmCurrentBtn").textContent = planItem?.payload?.reviewed ? "再次确认当前队列" : "确认当前队列";
+  $("planConfirmCurrentBtn").textContent = planItem?.payload?.reviewed ? "已确认，下一条" : "确认本条，下一条";
+  renderBatchQueueStrip();
   updatePlanBar();
+  updatePublishButtonLabel();
 }
 
 function updateQueuePreviewControls() {
@@ -1130,15 +1232,17 @@ function updateQueuePreviewControls() {
     const blockedByPending = !!state.manualPublishes.get(state.activeProfile);
     button.disabled = previewing || blockedByPending;
     button.title = previewing
-      ? "这是队列任务快照，不可从回看页面重复提交；选择新素材后可继续发布。"
+      ? (state.publishScope === "batch"
+        ? "请用「确认本条，下一条」逐条确认；全部确认后点「开始按队列发布」"
+        : "这是队列任务快照，不可从回看页面重复提交；选择新素材后可继续发布。")
       : blockedByPending ? "当前账号还有待确认的发布页面，请先确认或放弃该记录。" : "";
   }
   const publishPage = $("pagePublish");
   const escapeActions = new Set([
     "changeGroupBtn", "recommendBtn", "chooseMaterialFolderBtn", "nextQueueBtn",
     "clearCurrentQueueBtn", "clearAllQueueBtn",
-    "pauseQueueBtn", "startQueueBtn", "collapseImagesBtn", "planToggleBtn",
-    "mediaTabImage", "mediaTabVideo",
+    "pauseQueueBtn", "startQueueBtn", "collapseImagesBtn",
+    "mediaTabImage", "mediaTabVideo", "publishScopeSingle", "publishScopeBatch",
   ]);
   const controls = [
     ...(publishPage?.querySelectorAll("input, textarea, select, button") || []),
@@ -1146,7 +1250,7 @@ function updateQueuePreviewControls() {
     $("dailyLimit"),
   ].filter(Boolean);
   const draftEditing = previewing && !!currentPlanItem();
-  const planActions = new Set(["planSaveCurrentBtn", "planConfirmCurrentBtn"]);
+  const planActions = new Set(["planConfirmCurrentBtn", "planConfirmAllBtn", "planRunBtn"]);
   for (const control of controls) {
     if (escapeActions.has(control.id)) continue;
     const allowEdit = draftEditing && control.tagName !== "BUTTON";
@@ -1212,7 +1316,10 @@ function leaveQueuePreview() {
   renderTopicTemplateTabs();
   renderManualAlbumChips();
   renderXhsUiSettings();
+  applyAiCopyMode(state.aiCopyDefault, { persist: false });
+  if ($("aiCopyStatus")) $("aiCopyStatus").textContent = "";
   updateQueuePreviewControls();
+  renderQueue();
 }
 
 async function loadQueue(expectedProfile = state.activeProfile) {
@@ -1223,6 +1330,10 @@ async function loadQueue(expectedProfile = state.activeProfile) {
   state.queue = Array.isArray(data.items) ? data.items : [];
   state.queueEnabled = !!data.enabled;
   renderQueue();
+  const pendingDrafts = state.queue.filter((q) => q.status === "draft" && !q.payload?.reviewed).length;
+  if (pendingDrafts && state.publishScope !== "batch") {
+    log(`还有 ${pendingDrafts} 条队列未确认，切换到「批量发布」可继续处理。`);
+  }
 }
 
 // 队列串行执行：逐条填表 → 拟人停留 → 软件模拟人工点击「定时发布」→ 随机间隔 → 下一条
@@ -1323,7 +1434,7 @@ async function handleDirectSubmit(data, snapshot, options = {}) {
   log(`已填入小红书发布页，但自动提交未确认：${data.message || "平台未返回发布确认"}。\n请到小红书页面人工检查：已发出就点「到笔记管理核验」；未发出可手动点击发布后再核验，或点「放弃待确认记录」。${warnings}`);
 }
 
-async function publishScheduled() {
+async function publishScheduled(skipConfirm = false) {
   if (state.queuePreview) throw new Error("这是队列任务快照，不能从回看页面重复提交；请选择新素材后再发布。");
   if (state.manualPublishes.get(state.activeProfile)) {
     throw new Error("当前账号还有待确认的发布页面，请先确认已发布或放弃该记录，避免覆盖。");
@@ -1339,7 +1450,7 @@ async function publishScheduled() {
   if (!payload.title || !payload.content) throw new Error("请先生成或填写标题、正文");
   if (!payload.schedule_time) throw new Error("没有可用的定时发布时间，请重新选择时间段");
   const timeLabel = payload.schedule_time.replace("T", " ");
-  if (!confirm(`定时发布到当前账号？\n${payload.title}\n${payload.images.length} 张图片 · ${payload.visibility}\n发布时间 ${timeLabel}\n\n点击后软件会填入发布页并提交，由小红书到点发布。`)) return;
+  if (!skipConfirm && !confirm(`定时发布到当前账号？\n${payload.title}\n${payload.images.length} 张图片 · ${payload.visibility}\n发布时间 ${timeLabel}\n\n点击后软件会填入发布页并提交，由小红书到点发布。`)) return;
   if (JSON.stringify(currentPayload()) !== JSON.stringify(payload)) {
     throw new Error("确认期间发布内容或账号发生变化，请重新点击定时发布。");
   }
@@ -1385,6 +1496,9 @@ function loadQueueItem(idx) {
     materialMode: p.material_mode || "mixed",
   };
   state.excluded = new Set();
+  state.styleCopies = {};
+  state.styleLoading = {};
+  state.copyEpoch += 1;
   renderThumbStrip(images);
   $("titleInput").value = p.title || "";
   $("contentInput").value = p.content || "";
@@ -1406,9 +1520,14 @@ function loadQueueItem(idx) {
   $("schedulePreview").value = (q.schedule_time || "").replace("T", " ");
   state.scheduleSuggestion = "";
   updateCoverPreview();
+  const aiOn = p.ai_copy !== undefined ? Boolean(p.ai_copy) : p.copy_engine !== "manual";
+  applyAiCopyMode(aiOn, { persist: false });
+  if ($("aiCopyStatus")) $("aiCopyStatus").textContent = "";
   updateChecklist();
   updateQueuePreviewControls();
-  log(`已调回队列第 ${idx + 1} 条只读快照（${q.history_status || q.status}）。请选择新素材后再开始新的发布。`);
+  renderQueue();
+  const position = queueDisplayPosition(q.id);
+  log(`已载入队列第 ${position >= 0 ? position + 1 : idx + 1} 条（${q.history_status || q.status}）。确认标题、正文和封面后，点「确认本条，下一条」继续。`);
 }
 
 function currentTextProvider() {
@@ -1901,6 +2020,11 @@ async function loadConfig(expectedProfile = null) {
   state.manualAlbums = Array.isArray(data.config.manual_albums) ? data.config.manual_albums : [];
   state.publishingResources = data.config.publishing_resources || {};
   $("rootPath").value = data.config.root_path || "";
+  state.batchRootPath = data.config.root_path || "";
+  if ($("batchFolderPath")) {
+    $("batchFolderPath").value = data.config.root_path || "";
+    $("batchFolderPath").title = data.config.root_path || "";
+  }
   $("defaultAlbum").value = data.config.default_album || "";
   $("defaultLocation").value = data.config.default_location || "";
   const scheduleWindows = data.config.schedule_windows || [];
@@ -1948,8 +2072,34 @@ async function loadConfig(expectedProfile = null) {
 function syncPublishRadios() {
   document.querySelectorAll("input[name='visibilityRadio']").forEach(r => { r.checked = r.value === $("visibility").value; });
   document.querySelectorAll("input[name='publishRadio']").forEach(r => { r.checked = r.value === $("publishMode").value; });
-  const scheduled = $("publishMode").value === "scheduled";
+  updatePublishButtonLabel();
+}
+
+function updatePublishButtonLabel() {
   const button = $("publishBtn");
+  if (!button) return;
+  if (state.publishScope === "batch") {
+    if (state.queuePreview) {
+      button.textContent = "请用「确认本条，下一条」";
+      button.title = "队列回看时请用批量发布设置里的确认按钮";
+      return;
+    }
+    const drafts = state.queue.filter(q => q.status === "draft");
+    const reviewed = drafts.filter(q => q.payload?.reviewed).length;
+    const pending = drafts.length - reviewed;
+    if (!drafts.length) {
+      button.textContent = "生成队列";
+      button.title = "按上方批量设置生成待确认队列";
+    } else if (reviewed) {
+      button.textContent = `发布已确认的 ${reviewed} 条`;
+      button.title = pending ? `只发布已确认的 ${reviewed} 条，未确认的会保留` : "逐条提交已确认的队列";
+    } else {
+      button.textContent = `继续确认（还剩 ${pending} 条）`;
+      button.title = "跳到下一条未确认的队列";
+    }
+    return;
+  }
+  const scheduled = $("publishMode").value === "scheduled";
   button.textContent = scheduled ? "定时发布" : "立即发布";
   button.title = scheduled ? "填入发布页并提交，由小红书到点发布" : "填入发布页并立即提交";
 }
@@ -2096,6 +2246,7 @@ function currentText() {
 }
 
 async function generateCopy(style = state.style, opts = { apply: true }) {
+  if (!aiCopyEnabled()) throw new Error("AI 文案已关闭，请先开启 AI 文案开关");
   if ($("randomStyleChk").checked && opts.apply && opts.randomize !== false) {
     const styles = ["praise", "professional", "process", "opinion", "story", "painpoint", "knowledge", "advantage"];
     style = styles[Math.floor(Math.random() * styles.length)];
@@ -2134,6 +2285,29 @@ async function generateCopy(style = state.style, opts = { apply: true }) {
   finally {
     if (state.styleLoading[style] === pending) delete state.styleLoading[style];
     if (opts.apply && button && copyContext() === origin) { button.disabled = false; button.textContent = "重新生成"; }
+  }
+}
+
+async function generateQueueItemCopy() {
+  if (!state.queuePreview) return;
+  if (!state.current) {
+    log("这条队列没有可用的图片素材，无法生成 AI 文案。");
+    return;
+  }
+  const status = $("aiCopyStatus");
+  if (status) status.textContent = "正在生成 AI 文案…";
+  try {
+    await generateCopy(state.style, { apply: true, randomize: false });
+    if (!aiCopyEnabled()) return;
+    if (status) {
+      status.textContent = "AI 文案已生成";
+      setTimeout(() => {
+        if (status.textContent === "AI 文案已生成") status.textContent = "";
+      }, 2500);
+    }
+  } catch (e) {
+    if (status) status.textContent = "AI 文案生成失败";
+    log(e.message);
   }
 }
 
@@ -2263,7 +2437,7 @@ async function loadNextQueue() {
   loadQueueItem(state.queueIndex);
 }
 
-async function publishNow() {
+async function publishNow(skipConfirm = false) {
   if (state.queuePreview) throw new Error("这是队列任务快照，不能从回看页面重复提交；请选择新素材后再发布。");
   if (state.manualPublishes.get(state.activeProfile)) {
     throw new Error("当前账号还有待确认的发布页面，请先确认已发布或放弃该记录，避免覆盖。");
@@ -2271,7 +2445,7 @@ async function publishNow() {
   const payload = { ...currentPayload(), publish_mode: "immediate", schedule_time: "", schedule_window: "" };
   validatePublishImageCount(payload.images);
   if (!payload.title || !payload.content || !payload.images.length) throw new Error("请先确认图片、标题和正文");
-  if (!confirm(`立即发布到当前账号？\n${payload.title}\n${payload.images.length} 张图片 · ${payload.visibility}\n\n点击后软件会填入发布页并直接提交。`)) return;
+  if (!skipConfirm && !confirm(`立即发布到当前账号？\n${payload.title}\n${payload.images.length} 张图片 · ${payload.visibility}\n\n点击后软件会填入发布页并直接提交。`)) return;
   $("publishMode").value = "immediate";
   syncPublishRadios();
   await savePublishPreferences({publish_mode:"immediate"});
@@ -2600,13 +2774,55 @@ function scheduleFxUpdate() {
   }, 400);
 }
 
+function renderLogoLibrary(items = []) {
+  state.logoLibrary = items;
+  const grid = $("logoLibraryGrid");
+  if (!grid) return;
+  if ($("logoLibraryCount")) $("logoLibraryCount").textContent = `${items.length}/10`;
+  grid.innerHTML = items.length
+    ? items.map((item) => `
+      <div class="logo-library-item${item.path === state.logo.path ? " selected" : ""}" title="${escapeHtml(item.name || "")}">
+        <button type="button" class="logo-library-pick" data-logo-pick="${escapeHtml(item.id)}">
+          <img src="/api/image?path=${encodeURIComponent(item.path)}" alt="" loading="lazy" />
+        </button>
+        <button type="button" class="logo-library-del" data-logo-del="${escapeHtml(item.id)}" title="从素材库删除">×</button>
+      </div>`).join("")
+    : '<span class="muted">暂无保存的 LOGO，上传后会存到这里（最多 10 个）。</span>';
+}
+
+async function loadLogoLibrary() {
+  try {
+    const data = await api("/api/logo/library");
+    renderLogoLibrary(data.items || []);
+  } catch (error) {
+    log(`读取 LOGO 素材库失败：${error.message}`);
+  }
+}
+
+async function selectLogoFromLibrary(id) {
+  const data = await api("/api/logo/library/select", { id, profile_dir: state.activeProfile });
+  await loadFxSettings(state.activeProfile);
+  updateChecklist();
+  updateFxPreview();
+  log(`已切换 LOGO：${String(data.path || "").split("/").pop()}`);
+}
+
+async function deleteLogoFromLibrary(id) {
+  if (!confirm("从 LOGO 素材库删除这个 LOGO？正在使用它的账号会取消 LOGO 叠加。")) return;
+  await api("/api/logo/library/delete", { id });
+  await loadFxSettings(state.activeProfile);
+  updateChecklist();
+  updateFxPreview();
+  log("已从素材库删除 LOGO。");
+}
+
 function uploadOverlay(kind, input) {
   const file = input.files?.[0];
   if (!file) return;
   const reader = new FileReader();
   reader.onload = async () => {
     try {
-      const data = await api("/api/logo/upload", { kind, data_base64: reader.result, profile_dir:state.activeProfile });
+      const data = await api("/api/logo/upload", { kind, name: file.name, data_base64: reader.result, profile_dir:state.activeProfile });
       if (kind === "logo") {
         state.logo.enabled = true;
         state.logo.path = data.path;
@@ -2616,6 +2832,7 @@ function uploadOverlay(kind, input) {
         state.watermark.path = data.path;
       }
       await saveFxSettings();
+      if (kind === "logo") await loadLogoLibrary();
       updateChecklist();
       updateFxPreview(); // 上传成功立即刷新右栏实时预览（LOGO/水印 tab）
       log(`${kind === "logo" ? "Logo" : "水印"}已上传：${data.path}`);
@@ -2671,6 +2888,7 @@ async function loadFxSettings(expectedProfile = state.activeProfile) {
           : "拖入或点击上传 LOGO PNG";
       }
     }
+    await loadLogoLibrary();
   } catch (e) {
     /* 首次无设置，用默认值 */
   }
@@ -3203,51 +3421,38 @@ function currentPlanItem() {
   return state.queue.find((q) => String(q.id) === String(state.queuePreview.id) && q.status === "draft") || null;
 }
 
-async function generatePlanQueue() {
-  const total = Math.max(1, Number($("planTotal").value || 1));
-  const daily = Math.max(1, Number($("dailyLimit").value || 1));
-  const root = String(state.current?.materialRoot || $("rootPath")?.value || "").trim();
-  if (!root) throw new Error("请先在发布笔记页选择素材文件夹");
-  if (!confirm(`从素材文件夹生成 ${total} 条待审核队列（每天 ${daily} 条）？\n生成后需要逐条确认或批量确认，未确认的不会发布。`)) return;
-  const data = await api("/api/plan/generate", { profile_dir: state.activeProfile, total, daily, root_path: root });
-  log(`已生成 ${data.created.length} 条待审核队列，请点队列编号逐条审核。`);
-  await loadQueue(state.activeProfile);
-  const first = state.queue.findIndex((q) => String(q.id) === String(data.created[0]));
-  if (first >= 0) loadQueueItem(first);
+async function generatePlanQueue(copyMode = "", skipConfirm = false) {
+  const total = Math.min(45, Math.max(1, Number($("planTotal").value || 1)));
+  const daily = Math.min(5, Math.max(1, Number($("dailyLimit").value || 1)));
+  const root = String(state.batchRootPath || $("batchFolderPath")?.value || state.current?.materialRoot || $("rootPath")?.value || "").trim();
+  if (!root) throw new Error("请先在批量发布设置里选择素材文件夹");
+  const keyword = String($("batchKeyword")?.value || "").trim();
+  const mode = copyMode || ($("batchAiCopyChk")?.checked === false ? "manual" : "ai");
+  if (!skipConfirm && !confirm(`从素材文件夹生成 ${total} 条待确认队列（每天 ${daily} 条）？${keyword ? `\n只加载文件夹名包含“${keyword}”的素材。` : ""}\n生成后需要逐条确认或批量确认，未确认的不会发布。`)) return;
+  const button = $("planGenerateBtn");
+  const idleLabel = button.textContent;
+  button.disabled = true;
+  button.textContent = `正在生成 ${total} 条…`;
+  applyAiCopyMode(mode === "ai", { persist: false });
+  log(`正在从素材文件夹生成 ${total} 条队列${keyword ? `（素材筛选：${keyword}）` : ""}，素材多时需要一点时间，请稍候…`);
+  try {
+    const data = await api("/api/plan/generate", { profile_dir: state.activeProfile, total, daily, root_path: root, copy_mode: mode, keyword });
+    const created = data.created.length;
+    log(created < total
+      ? `本次实际生成 ${created} 条队列（请求 ${total} 条）：可能是可用素材组不足，或发布时间已被现有任务占用。点编号可跳转，逐条确认后发布。`
+      : `已生成 ${created} 条待确认队列：绿色=已确认，红色=待确认。点编号可跳转，点「确认本条，下一条」逐条确认。`);
+    await loadQueue(state.activeProfile);
+    const first = state.queue.findIndex((q) => String(q.id) === String(data.created[0]));
+    if (first >= 0) loadQueueItem(first);
+  } finally {
+    button.disabled = false;
+    button.textContent = idleLabel;
+    updatePlanBar();
+  }
 }
 
-async function confirmCurrentPlanItem() {
-  const item = currentPlanItem();
-  if (!item) throw new Error("请先点队列编号回看一条待审核的队列");
-  await api("/api/plan/confirm", { profile_dir: state.activeProfile, id: item.id });
-  await loadQueue(state.activeProfile);
-  const index = state.queue.findIndex((q) => String(q.id) === String(item.id));
-  if (index >= 0) loadQueueItem(index);
-  log(`队列第 ${index + 1} 条已确认，可以继续下一条。`);
-}
-
-async function confirmAllPlanItems() {
-  const ids = state.queue.filter((q) => q.status === "draft" && !q.payload?.reviewed).map((q) => q.id);
-  if (!ids.length) throw new Error("没有待确认的队列");
-  if (!confirm(`批量确认 ${ids.length} 条队列？确认后才会进入发布。`)) return;
-  await api("/api/plan/confirm", { profile_dir: state.activeProfile, ids });
-  await loadQueue(state.activeProfile);
-  log(`已批量确认 ${ids.length} 条队列。`);
-}
-
-async function runPlanQueue() {
-  const ready = state.queue.filter((q) => q.status === "draft" && q.payload?.reviewed).length;
-  if (!ready) throw new Error("还没有已确认的队列，请先逐条确认或批量确认");
-  if (!confirm(`开始按队列发布？共 ${ready} 条。\n软件会逐条填入并使用小红书定时发布，每条之间随机间隔 8–20 分钟。`)) return;
-  const data = await api("/api/plan/run", { profile_dir: state.activeProfile });
-  log(`已启动 ${data.started} 条队列，正在按 8–20 分钟随机间隔逐条提交，请不要关闭浏览器。`);
-  await loadQueue(state.activeProfile);
-}
-
-async function saveCurrentPlanItem() {
-  const item = currentPlanItem();
-  if (!item) throw new Error("请先点队列编号回看一条待审核的队列");
-  const fields = {
+function planFieldsFromUi() {
+  return {
     title: $("titleInput").value.trim(),
     content: $("contentInput").value.trim(),
     tags: $("tagsInput").value.split(/[#\s]+/).filter(Boolean),
@@ -3257,23 +3462,96 @@ async function saveCurrentPlanItem() {
     original: $("originalChk").checked,
     shooting_date: $("shootingDate").value.trim(),
     mentions: $("mentionsInput").value.split(/\n+/).map((s) => s.trim()).filter(Boolean),
+    ai_copy: $("aiCopyChk")?.checked !== false,
   };
-  if (!fields.title || !fields.content) throw new Error("标题和正文不能为空");
-  await api("/api/plan/update", { profile_dir: state.activeProfile, id: item.id, fields });
+}
+
+async function confirmCurrentPlanItem() {
+  const item = currentPlanItem();
+  if (!item) throw new Error("请先点队列编号回看一条待审核的队列");
+  const fields = planFieldsFromUi();
+  if (!fields.title || !fields.content) {
+    throw new Error("标题和正文不能为空；不用 AI 文案时请自己填写后再确认");
+  }
+  const confirmedId = item.id;
+  await api("/api/plan/update", { profile_dir: state.activeProfile, id: confirmedId, fields });
+  await api("/api/plan/confirm", { profile_dir: state.activeProfile, id: confirmedId });
   await loadQueue(state.activeProfile);
-  const index = state.queue.findIndex((q) => String(q.id) === String(item.id));
-  if (index >= 0) loadQueueItem(index);
-  log(`队列第 ${index + 1} 条已保存修改，需要重新点「确认当前队列」。`);
+  const confirmedPosition = queueDisplayPosition(confirmedId);
+  const confirmedIndex = state.queue.findIndex((q) => String(q.id) === String(confirmedId));
+  let nextIndex = -1;
+  for (let offset = 0; offset < state.queue.length; offset += 1) {
+    const index = (Math.max(confirmedIndex, 0) + offset + (confirmedIndex >= 0 ? 1 : 0)) % state.queue.length;
+    const candidate = state.queue[index];
+    if (candidate?.status === "draft" && !candidate.payload?.reviewed) {
+      nextIndex = index;
+      break;
+    }
+  }
+  if (nextIndex >= 0) {
+    const nextPosition = queueDisplayPosition(state.queue[nextIndex]?.id);
+    loadQueueItem(nextIndex);
+    log(`队列第 ${confirmedPosition >= 0 ? confirmedPosition + 1 : confirmedIndex + 1} 条已保存并确认，已跳到第 ${nextPosition >= 0 ? nextPosition + 1 : nextIndex + 1} 条。`);
+    return;
+  }
+  if (confirmedIndex >= 0) loadQueueItem(confirmedIndex);
+  log(`队列第 ${confirmedPosition >= 0 ? confirmedPosition + 1 : confirmedIndex + 1} 条已保存并确认；本批队列已全部确认，可以点「开始按队列发布」。`);
+}
+
+async function saveCurrentPlanFields() {
+  const item = currentPlanItem();
+  if (!item) return false;
+  const fields = planFieldsFromUi();
+  if (!fields.title || !fields.content) {
+    throw new Error("标题和正文不能为空；不用 AI 文案时请自己填写后再确认");
+  }
+  await api("/api/plan/update", { profile_dir: state.activeProfile, id: item.id, fields });
+  return true;
+}
+
+async function confirmAllPlanItems() {
+  if (await saveCurrentPlanFields()) {
+    await loadQueue(state.activeProfile);
+  }
+  const pending = state.queue.filter((q) => q.status === "draft" && !q.payload?.reviewed);
+  const ids = pending
+    .filter((q) => String(q.payload?.title || "").trim() && String(q.payload?.content || "").trim())
+    .map((q) => q.id);
+  if (!ids.length) throw new Error("队列里还没有填写标题和正文的草稿，请逐条编辑并保存后再批量确认");
+  const blank = pending.length - ids.length;
+  const note = blank ? `\n另有 ${blank} 条空白草稿会跳过，需要逐条填写后再确认。` : "";
+  if (!confirm(`批量确认 ${ids.length} 条队列？确认后才会进入发布。${note}`)) return;
+  await api("/api/plan/confirm", { profile_dir: state.activeProfile, ids });
+  await loadQueue(state.activeProfile);
+  log(`已批量确认 ${ids.length} 条队列${blank ? `，跳过 ${blank} 条空白草稿` : ""}。`);
+}
+
+async function runPlanQueue() {
+  const drafts = state.queue.filter((q) => q.status === "draft");
+  const ready = drafts.filter((q) => q.payload?.reviewed).length;
+  if (!ready) throw new Error("还没有已确认的队列，请先逐条确认或批量确认");
+  const pending = drafts.length - ready;
+  const message = pending
+    ? `开始按队列发布？本次只发布已确认的 ${ready} 条。\n还有 ${pending} 条未确认，会保留在队列里，下次打开软件会提醒你继续处理。`
+    : `开始按队列发布？共 ${ready} 条。\n软件会逐条填入并使用小红书定时发布，每条之间随机间隔 8–20 分钟。`;
+  if (!confirm(message)) return;
+  const data = await api("/api/plan/run", { profile_dir: state.activeProfile });
+  log(`已启动 ${data.started} 条队列${pending ? `，另有 ${pending} 条未确认已保留` : ""}。正在按 8–20 分钟随机间隔逐条提交，请不要关闭浏览器。`);
+  await loadQueue(state.activeProfile);
 }
 
 function updatePlanBar() {
-  const total = Math.max(1, Number($("planTotal").value || 1));
-  const perDay = Math.max(1, Number($("dailyLimit").value || 1));
-  $("planTotal").value = total;
-  $("dailyLimit").value = perDay;
+  const total = Math.min(45, Math.max(1, Number($("planTotal").value || 1)));
+  const perDay = Math.min(5, Math.max(1, Number($("dailyLimit").value || 1)));
+  $("planTotal").value = String(total);
+  $("dailyLimit").value = String(perDay);
   $("planDays").textContent = Math.ceil(total / perDay);
-  $("planTotalView").textContent = total;
-  $("planProgress").textContent = Math.min(state.queue.filter(q => q.status !== "cancelled").length, total);
+  const drafts = state.queue.filter(q => q.status === "draft");
+  const pending = drafts.filter(q => !q.payload?.reviewed).length;
+  $("planProgress").textContent = drafts.filter(q => q.payload?.reviewed).length;
+  $("planTotalView").textContent = drafts.length || total;
+  $("planPendingView").textContent = `待确认 ${pending} 条`;
+  $("planGenerateBtn").textContent = `生成 ${total} 条队列`;
 }
 
 function showMedia(kind) {
@@ -3365,6 +3643,146 @@ function switchRightTab(tab) {
   }
 }
 
+const publishWizardState = { media: "image", step: 1 };
+
+function updatePublishWizard() {
+  const { step } = publishWizardState;
+  const paneName = step === 1 ? "media" : "single";
+  document.querySelectorAll("#publishWizard [data-wizard-pane]").forEach((pane) => {
+    pane.hidden = pane.dataset.wizardPane !== paneName;
+  });
+  document.querySelectorAll("#publishWizard [data-wizard-step]").forEach((el) => {
+    el.classList.toggle("active", Number(el.dataset.wizardStep) === step);
+  });
+  $("wizardBackBtn").hidden = step === 1;
+  $("wizardStartBtn").hidden = step !== 2;
+  $("wizardStartBtn").textContent = "开始发布";
+  const vision = $("wizardAiVision");
+  if (vision) {
+    vision.disabled = !$("wizardAiCopy")?.checked;
+    if (vision.disabled) vision.checked = false;
+  }
+}
+
+function openPublishWizard() {
+  if (state.queuePreview) {
+    log("当前是队列回看状态，不能从这里发布；请切换到单次发布并选择新素材。");
+    return;
+  }
+  publishWizardState.media = $("mediaTabVideo").classList.contains("active") ? "video" : "image";
+  publishWizardState.step = 1;
+  $("wizardAiCopy").checked = aiCopyEnabled();
+  const visionToggle = document.querySelector('#xhsVision [data-vision-use]');
+  $("wizardAiVision").checked = Boolean(visionToggle?.checked);
+  updatePublishWizard();
+  const dialog = $("publishWizard");
+  if (!dialog.open) dialog.showModal();
+}
+
+function closePublishWizard() {
+  const dialog = $("publishWizard");
+  if (dialog?.open) dialog.close();
+}
+
+function setPublishScope(scope) {
+  state.publishScope = scope === "batch" ? "batch" : "single";
+  $("publishScopeSingle")?.classList.toggle("active", state.publishScope === "single");
+  $("publishScopeBatch")?.classList.toggle("active", state.publishScope === "batch");
+  if ($("planBar")) $("planBar").hidden = state.publishScope !== "batch";
+  const videoTab = $("mediaTabVideo");
+  if (videoTab) {
+    videoTab.disabled = state.publishScope === "batch";
+    videoTab.title = state.publishScope === "batch" ? "批量发布目前只支持图文" : "";
+  }
+  if (state.publishScope === "batch") {
+    showMedia("image");
+    if ($("batchFolderPath") && !$("batchFolderPath").value) {
+      const folder = state.batchRootPath || $("rootPath")?.value || "";
+      $("batchFolderPath").value = folder;
+      $("batchFolderPath").title = folder;
+    }
+    updatePlanBar();
+    loadQueue(state.activeProfile).catch((e) => log(e.message));
+  } else if (state.queuePreview) {
+    leaveQueuePreview();
+  }
+  renderQueue();
+  updatePublishButtonLabel();
+}
+
+async function chooseBatchFolder() {
+  const chosen = await api("/api/choose-folder", {});
+  if (!chosen.path) return;
+  state.batchRootPath = chosen.path;
+  $("rootPath").value = chosen.path;
+  if ($("batchFolderPath")) {
+    $("batchFolderPath").value = chosen.path;
+    $("batchFolderPath").title = chosen.path;
+  }
+  await saveConfig();
+  log(`批量发布素材文件夹已选择：${chosen.path}`);
+}
+
+async function handleBatchPublishButton() {
+  const drafts = state.queue.filter((q) => q.status === "draft");
+  if (!drafts.length) {
+    await generatePlanQueue($("batchAiCopyChk")?.checked === false ? "manual" : "ai");
+    return;
+  }
+  const reviewed = drafts.filter((q) => q.payload?.reviewed).length;
+  if (reviewed) {
+    await runPlanQueue();
+    return;
+  }
+  const pending = state.queue.findIndex((q) => q.status === "draft" && !q.payload?.reviewed);
+  if (pending >= 0) {
+    const position = queueDisplayPosition(state.queue[pending].id);
+    loadQueueItem(pending);
+    log(`已跳到第 ${position >= 0 ? position + 1 : pending + 1} 条待确认队列，请编辑后点「确认本条，下一条」。`);
+  }
+}
+
+function applyVisionChoice(enabled) {
+  const toggle = document.querySelector('#xhsVision [data-vision-use]');
+  if (!toggle) return;
+  toggle.checked = Boolean(enabled);
+  toggle.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+async function performPublishAction(skipConfirm = false) {
+  const targets = [
+    ...(document.getElementById("syncDouyin")?.checked ? ["douyin"] : []),
+    ...(document.getElementById("syncChannels")?.checked ? ["channels"] : []),
+  ];
+  const video = $("mediaTabVideo").classList.contains("active");
+  if (targets.length || video) {
+    window.platformWorkspace.fromXhs(targets, currentPayload(), video)
+      .catch((e) => { log(e.message); window.alert(e.message); });
+    return;
+  }
+  const task = $("publishMode").value === "scheduled" ? publishScheduled(skipConfirm) : publishNow(skipConfirm);
+  await task;
+}
+
+async function runPublishWizard() {
+  const { media } = publishWizardState;
+  const copyOn = $("wizardAiCopy").checked;
+  const visionOn = $("wizardAiVision").checked;
+  closePublishWizard();
+  showMedia(media);
+  applyAiCopyMode(copyOn);
+  applyVisionChoice(copyOn && visionOn);
+  if (copyOn && media === "image" && !$("titleInput").value.trim() && !$("contentInput").value.trim()) {
+    if (!state.current) {
+      log("请先推荐一组素材，再让 AI 写文案。");
+      return;
+    }
+    log(visionOn ? "正在识图并生成文案…" : "正在生成 AI 文案…");
+    await generateCopy(state.style, { apply: true, randomize: false });
+  }
+  await performPublishAction(true);
+}
+
 function bindEvents() {
   // 左栏导航（图标栏 + 侧栏统一委托）
   document.querySelectorAll("[data-nav]").forEach((el) => {
@@ -3383,22 +3801,26 @@ function bindEvents() {
   document.addEventListener("click", () => { $("platformMenu").style.display = "none"; });
   $("platformMenu").addEventListener("click", (e) => e.stopPropagation());
 
-  // 媒体切换
+  // 内容类型 / 发布方式切换
   $("mediaTabImage").addEventListener("click", () => showMedia("image"));
   $("mediaTabVideo").addEventListener("click", () => showMedia("video"));
-
-  // 批量计划条
-  $("planToggleBtn").addEventListener("click", () => {
-    const panel = $("planPanel");
-    const open = panel.hidden;
-    panel.hidden = !open;
-    $("planToggleBtn").setAttribute("aria-expanded", String(open));
+  $("publishScopeSingle").addEventListener("click", () => setPublishScope("single"));
+  $("publishScopeBatch").addEventListener("click", () => setPublishScope("batch"));
+  $("batchChooseFolderBtn").addEventListener("click", () => chooseBatchFolder().catch((e) => log(e.message)));
+  $("batchAiCopyChk").addEventListener("change", () => {
+    try { localStorage.setItem("xhs.batchAiCopy", $("batchAiCopyChk").checked ? "1" : "0"); } catch (_) {}
+    updatePublishButtonLabel();
   });
-  $("planGenerateBtn").addEventListener("click", () => generatePlanQueue().catch((e) => log(e.message)));
+  const savedBatchAiCopy = (() => {
+    try { return localStorage.getItem("xhs.batchAiCopy"); } catch (_) { return null; }
+  })();
+  if (savedBatchAiCopy !== null) $("batchAiCopyChk").checked = savedBatchAiCopy !== "0";
+
+  // 批量发布设置
+  $("planGenerateBtn").addEventListener("click", () => generatePlanQueue($("batchAiCopyChk").checked ? "ai" : "manual").catch((e) => log(e.message)));
   $("planConfirmCurrentBtn").addEventListener("click", () => confirmCurrentPlanItem().catch((e) => log(e.message)));
   $("planConfirmAllBtn").addEventListener("click", () => confirmAllPlanItems().catch((e) => log(e.message)));
   $("planRunBtn").addEventListener("click", () => runPlanQueue().catch((e) => log(e.message)));
-  $("planSaveCurrentBtn").addEventListener("click", () => saveCurrentPlanItem().catch((e) => log(e.message)));
   ["planTotal", "dailyLimit"].forEach((id) => {
     $(id).addEventListener("input", () => { updatePlanBar(); updateChecklist(); });
     $(id).addEventListener("change", () => {
@@ -3484,6 +3906,13 @@ function bindEvents() {
   });
 
   // 文案：AI 生成 + 风格切换
+  $("aiCopyChk")?.addEventListener("change", () => {
+    const enabled = $("aiCopyChk").checked;
+    applyAiCopyMode(enabled, { persist: !state.queuePreview, clear: !enabled });
+    if (enabled && state.queuePreview) {
+      generateQueueItemCopy().catch((e) => log(e.message));
+    }
+  });
   $("generateBtn")?.addEventListener("click", () => { delete state.styleCopies[state.style]; generateCopy(state.style, {apply:true, randomize:false}).catch((e) => log(e.message)); });
   $("polishBtn")?.addEventListener("click", () => polishCurrentCopy().catch((e) => log(e.message)));
   ["notes", "modelName", "copyEngineSelect", "deepseekModel", "pptokenModel", "textProvider"].forEach((id) => {
@@ -3499,17 +3928,34 @@ function bindEvents() {
     $("contentCount").textContent = $("contentInput").value.length;
   });
 
-  // 底栏：仅填入发布页 / 发布（文案随发布方式切换）
+  // 底栏：单次发布走向导；批量发布走队列
   $("publishBtn").addEventListener("click", () => {
-    const targets=[...(document.getElementById("syncDouyin")?.checked?["douyin"]:[]),...(document.getElementById("syncChannels")?.checked?["channels"]:[])];
-    const video = $("mediaTabVideo").classList.contains("active");
-    if(targets.length || video){
-      window.platformWorkspace.fromXhs(targets,currentPayload(),video).catch(e=>{log(e.message);window.alert(e.message);});
+    if (state.publishScope === "batch") {
+      handleBatchPublishButton().catch((e) => log(e.message));
       return;
     }
-    const task = $("publishMode").value === "scheduled" ? publishScheduled() : publishNow();
-    task.catch((e) => log(e.message));
+    openPublishWizard();
   });
+  document.querySelectorAll("#publishWizard [data-wizard-media]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      publishWizardState.media = btn.dataset.wizardMedia;
+      publishWizardState.step = 2;
+      updatePublishWizard();
+    });
+  });
+  $("wizardBackBtn").addEventListener("click", () => {
+    if (publishWizardState.step > 1) {
+      publishWizardState.step -= 1;
+      updatePublishWizard();
+    }
+  });
+  $("wizardCancelBtn").addEventListener("click", closePublishWizard);
+  $("publishWizardClose").addEventListener("click", closePublishWizard);
+  $("publishWizard").addEventListener("click", (event) => {
+    if (event.target === $("publishWizard")) closePublishWizard();
+  });
+  $("wizardAiCopy").addEventListener("change", updatePublishWizard);
+  $("wizardStartBtn").addEventListener("click", () => runPublishWizard().catch((e) => log(e.message)));
   $("prefillPublishBtn").addEventListener("click", () => {
     const video = $("mediaTabVideo").classList.contains("active");
     const targets = ["douyin","channels"].filter((name,i)=>$(["syncDouyin","syncChannels"][i]).checked);
@@ -3556,6 +4002,12 @@ function bindEvents() {
 
   // 水印文字 / LOGO 上传
   $("logoFile").addEventListener("change", () => uploadOverlay("logo", $("logoFile")));
+  $("logoLibraryGrid")?.addEventListener("click", (event) => {
+    const pick = event.target.closest("[data-logo-pick]");
+    if (pick) { selectLogoFromLibrary(pick.dataset.logoPick).catch((e) => log(e.message)); return; }
+    const del = event.target.closest("[data-logo-del]");
+    if (del) deleteLogoFromLibrary(del.dataset.logoDel).catch((e) => log(e.message));
+  });
   const wti = $("watermarkTextInput");
   wti.addEventListener("input", () => { scheduleFxUpdate(); saveFxSettingsDebounced(); });
   ["logoScale", "logoOpacityNew", "logoVPos", "logoHPos", "watermarkOpacity", "watermarkScale"].forEach((id) => {
@@ -3777,6 +4229,7 @@ async function init() {
   $("pagePublish").inert = true;
   $("bottomBar").inert = true;
   bindEvents();
+  applyAiCopyMode(state.aiCopyDefault);
   const modelSettings = $("deepseekModel").closest(".setting-group");
   const coverSettings = $("apiyiKey").closest(".setting-group");
   $("profileModelSettings").append(modelSettings, coverSettings);
@@ -3910,6 +4363,16 @@ function resetAccountWorkspaceUi() {
   $("tagsInput").value = "";
   if ($("mentionsInput")) $("mentionsInput").value = "";
   $("rootPath").value = "";
+  state.batchRootPath = "";
+  if ($("batchFolderPath")) {
+    $("batchFolderPath").value = "";
+    $("batchFolderPath").title = "";
+  }
+  state.publishScope = "single";
+  $("publishScopeSingle")?.classList.add("active");
+  $("publishScopeBatch")?.classList.remove("active");
+  if ($("planBar")) $("planBar").hidden = true;
+  if ($("mediaTabVideo")) $("mediaTabVideo").disabled = false;
   $("dailyLimit").value = "3";
   $("scheduleWindowList").value = "";
   refreshScheduleWindowOptions([]);
