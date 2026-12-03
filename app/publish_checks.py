@@ -93,6 +93,8 @@ FORM_STATE = r"""(() => {
     album:album(),
     location:choice('.address-card-select',['添加地点','选择地点','不显示位置']),
     video:VIDEO_PREVIEW,
+    submit_ready:(()=>{const b=document.querySelector('xhs-publish-btn');if(!b)return null;
+      return b.getAttribute('submit-disabled')!=='true' && b.getAttribute('submit-loading')!=='true';})(),
     visibility:text(document.querySelector('div.permission-card-wrapper div.d-select-content')),
     schedule:document.querySelector('.date-picker-container input')?.value||'',
     schedule_on:isOn(document.querySelector('.post-time-wrapper .d-switch')),
@@ -140,7 +142,12 @@ def validate_state(state, payload):
     expected_images = len(payload.get("images") or [])
     if payload.get('media_type')=='video':
         video=state.get('video') or {}
-        if not video.get('src') or not video.get('duration'):raise ValueError('视频尚未上传、转码或预览未就绪')
+        if not video.get('src'):raise ValueError('视频尚未上传完成，请确认官方页已显示视频文件')
+        # Background tabs never decode the preview <video>, so duration can be
+        # missing while the uploaded file is already accepted. Trust the
+        # official publish button state in that case.
+        if not video.get('duration') and state.get('submit_ready') is not True:
+            raise ValueError('视频尚未上传或转码完成，请稍后重新核对')
         if payload.get('native_video_src') and payload['native_video_src']!=video['src']:raise ValueError('官方视频在核对后发生变化')
     if expected_images and int(state.get("image_count") or 0) != expected_images:
         raise ValueError("发布页图片数量不一致或上传未完成")

@@ -190,6 +190,15 @@ class Publisher:
         binding['account']=snapshot.get('account','')
         binding['account_id']=snapshot.get('account_id','')
         if not binding['account_id'] or not binding['account']:
+            notice=p.call('evaluate',expression="""(() => {
+              const roots=[document],seen=new Set();
+              for(let i=0;i<roots.length;i++){const r=roots[i];
+                for(const e of r.querySelectorAll('*')){if(e.shadowRoot&&!seen.has(e.shadowRoot)){seen.add(e.shadowRoot);roots.push(e.shadowRoot);}}}
+              for(const r of roots){const t=(r.body?r.body.innerText:'')||'';
+                if(/不是视频号/.test(t)&&/管理员|运营者/.test(t))return t;}
+              return '';
+            })()""")
+            if notice:raise ValueError('当前微信没有该视频号的发表权限，请联系视频号管理员添加管理员或运营者后再试')
             raise ValueError('无法识别官方账号，请等待登录完成后重新连接')
         if request.get('expected_account_id') and binding['account_id']!=request['expected_account_id']:
             raise ValueError('新发布页的账号与已绑定账号不同，请检查 Chrome 登录账号')

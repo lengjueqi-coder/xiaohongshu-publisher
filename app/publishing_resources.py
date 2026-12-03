@@ -92,6 +92,17 @@ _TEMPLATE_SCROLL_JS = r'''(() => {
   return sc.scrollTop>before;
 })()'''
 
+_TEMPLATE_EMPTY_JS = r'''(() => {
+  // The template dialog also opens for accounts that have no platform
+  // templates; that is an empty state, not a failed read.
+  const vis=e=>{if(!e)return false;const r=e.getBoundingClientRect();const s=getComputedStyle(e);
+    return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';};
+  const dialog=[...document.querySelectorAll('[role="dialog"],.d-modal,.d-modal-content,.d-dialog,.semi-modal,.modal,[class*="template-modal"],[class*="template-dialog"]')]
+    .filter(vis).find(e=>/话题模[板版]/.test(e.innerText||''));
+  if(!dialog)return false;
+  return /暂无|还没有|去创建|创建模板|新建模板|还没有模板/.test(dialog.innerText||'');
+})()'''
+
 _ALBUM_STATE_JS = r'''(() => {
   const clean=s=>(s||'').replace(/\u200b|\ufeff/g,' ').replace(/\s+/g,' ').trim();
   const vis=e=>{if(!e)return false;const r=e.getBoundingClientRect();const s=getComputedStyle(e);
@@ -241,21 +252,14 @@ def _album_candidates(before, after):
 
 def _close_template_modal(page):
     """Close the topic-template modal. Newer UI keeps its portal mounted briefly."""
-    for _ in range(4):
+    from xhs.publish import _close_topic_template
+    for _ in range(2):
         if not page.evaluate(_TEMPLATE_MODAL_VISIBLE_JS):
             return True
-        page.evaluate(r'''(() => {
-          const modal=document.querySelector('.topic-template-list-modal,[class*="topic-template"][class*="modal"]');
-          if(!modal)return;
-          const close=modal.querySelector('.d-modal-close,[aria-label*="关闭"],button[class*="close"]');
-          if(close){close.click();return;}
-          const mask=document.querySelector('.d-modal-mask,[class*="mask"]');
-          if(mask)mask.click();
-        })()''')
-        time.sleep(.25)
-        if not page.evaluate(_TEMPLATE_MODAL_VISIBLE_JS):
-            return True
-        page.press_key('Escape')
+        try:
+            _close_topic_template(page)
+        except Exception:
+            pass
         time.sleep(.25)
     return not page.evaluate(_TEMPLATE_MODAL_VISIBLE_JS)
 
@@ -417,9 +421,13 @@ def read_resources(skill_dir):
                     break
             time.sleep(.25)
         seen = {}
+        platform_empty = False
         for _ in range(30):
             state = _template_state(page)
             if not state.get('found'):
+                if page.evaluate(_TEMPLATE_EMPTY_JS):
+                    platform_empty = True
+                    break
                 raise ValueError('未读到平台话题模板弹窗')
             for row in state.get('rows', []):
                 if row.get('name'):
@@ -431,20 +439,26 @@ def read_resources(skill_dir):
             if not page.evaluate(_TEMPLATE_SCROLL_JS):
                 break
             time.sleep(.2)
-        if not seen:
+        if platform_empty:
+            result['status']['templates'] = {
+                'ok': True, 'count': 0, 'topics_complete': True,
+                'message': '平台当前没有话题模板，已保留本地模板',
+            }
+        elif not seen:
             raise ValueError('平台话题模板弹窗已打开，但没有读到模板卡片')
-        result['templates'] = list(seen.values())
-        missing = sum(not item['topics_confirmed'] for item in result['templates'])
-        result['status']['templates'] = {
-            'ok': True,
-            'count': len(result['templates']),
-            'topics_complete': missing == 0,
-            'message': (
-                f'已读取 {len(result["templates"])} 个平台模板及完整话题'
-                if missing == 0 else
-                f'已读取 {len(result["templates"])} 个平台模板名称；{missing} 个模板未能确认完整话题'
-            ),
-        }
+        else:
+            result['templates'] = list(seen.values())
+            missing = sum(not item['topics_confirmed'] for item in result['templates'])
+            result['status']['templates'] = {
+                'ok': True,
+                'count': len(result['templates']),
+                'topics_complete': missing == 0,
+                'message': (
+                    f'已读取 {len(result["templates"])} 个平台模板及完整话题'
+                    if missing == 0 else
+                    f'已读取 {len(result["templates"])} 个平台模板名称；{missing} 个模板未能确认完整话题'
+                ),
+            }
     except Exception as exc:
         message = str(exc)
         result['status']['templates']['message'] = message

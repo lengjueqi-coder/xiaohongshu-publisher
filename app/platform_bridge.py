@@ -250,9 +250,20 @@ class Page:
             self.click(selector=selector)
             self.click(selector='.semi-datepicker-switch-time')
             # Text may have a 时 / 分 suffix on the selected wheel item.
-            for name, number in [('hour', when.hour), ('minute', when.minute)]:
-                self.dom('activate', selector=f'.semi-scrolllist-item-wheel.undefined-list-{name} li', number=number, index=0)
-                time.sleep(.3)
+            for name, number, cycle in [('hour', when.hour, 24), ('minute', when.minute, 60)]:
+                for attempt in range(8):
+                    current = self.dom('wheel_selected', name=name)
+                    if current is None:
+                        raise ValueError('还没打开官方定时时间滚轮')
+                    delta = (number - int(current)) % cycle
+                    if delta > cycle // 2:
+                        delta -= cycle
+                    if delta == 0:
+                        break
+                    self.dom('wheel_scroll', name=name, steps=delta, cycle=cycle)
+                    time.sleep(.35)
+                else:
+                    raise ValueError(f'官方时间滚轮未能选择到指定{"小时" if name == "hour" else "分钟"}')
             if self.dom('exists', selector='.semi-datepicker-footer button'):
                 self.click(selector='.semi-datepicker-footer button', text='确定')
             else:

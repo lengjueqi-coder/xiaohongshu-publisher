@@ -148,6 +148,29 @@ async function officialPage(p) {
     }
     case 'exists':return vis(p.selector).length>0;
     case 'calendar_month': {const es=vis('.weui-desktop-picker__panel__label');return es.slice(0,2).map(e=>parseInt(text(e),10));}
+    case 'wheel_selected': {
+      const wheel=one(vis('.semi-scrolllist-item-wheel.undefined-list-'+p.name),'时间滚轮');
+      const item=all('li',wheel).find(e=>/时$|分$/.test(text(e)));
+      return item?parseInt(text(item),10):null;
+    }
+    case 'wheel_scroll': {
+      // The wheel duplicates its option list and keeps three rows of padding,
+      // so clicking an off-screen item selects the wrong minute.
+      const wheel=one(vis('.semi-scrolllist-item-wheel.undefined-list-'+p.name),'时间滚轮');
+      const outer=wheel.querySelector('.semi-scrolllist-list-outer');
+      const items=all('li',wheel);
+      if(!outer||items.length<2)throw Error('时间滚轮尚未就绪');
+      const step=items[1].offsetTop-items[0].offsetTop;
+      if(!step)throw Error('无法读取时间滚轮行高');
+      const cycle=Number(p.cycle)||60,duplicated=items.length>=cycle*2;
+      const max=Math.max(0,outer.scrollHeight-outer.clientHeight);
+      let top=outer.scrollTop+Number(p.steps)*step;
+      if(top<0)top=duplicated?top+cycle*step:0;
+      if(top>max)top=duplicated?top-cycle*step:max;
+      outer.scrollTop=Math.max(0,Math.min(max,top));
+      outer.dispatchEvent(new Event('scroll',{bubbles:true}));
+      return outer.scrollTop;
+    }
     case 'point': {
       const e=findTarget(); if(!e)throw Error('控件未找到');
       if(e.disabled||e.getAttribute('aria-disabled')==='true'||/btn_disabled|option-disabled/.test(e.className))throw Error('官方控件不可用：'+text(e));
@@ -202,7 +225,17 @@ async function officialPage(p) {
       const risky=vis('iframe[src*=captcha],[class*=captcha],.verify-dialog').length>0||errors.some(t=>/安全验证|验证码|频繁|账号异常|限制发布|请先登录/.test(t))||/为确保是本人操作|接收短信验证码|选择其他验证方式/.test(text(body));
       const buttons=vis('button').map(e=>({text:text(e),disabled:!!e.disabled||/btn_disabled/.test(e.className)}));
       const account=p.platform==='douyin'?(text(document.querySelector('[class*=author-name]'))||text(document.querySelector('[class*=nickname]'))||document.body.innerText.match(/(?:预览图文|预览封面\/标题)\n@([^\n]+)/)?.[1]||'') : text(document.querySelector('.account-info .name'));
-      return {url:location.origin+location.pathname,media_type:location.pathname.includes('image')||location.pathname.includes('NewLifeCreate')?'image':'video',ready:!!ed,account,fields,radios,image_count:images.length,media,media_ready,video:video?{src:video.currentSrc||video.src,duration:Number.isFinite(video.duration)?video.duration:null}:null,errors,risky,buttons,has_private:vis('label').some(e=>text(e)==='仅自己可见'),summary:text(body).slice(0,8500)};
+      const kind=()=>{
+        if(p.platform!=='douyin')return location.pathname.includes('image')||location.pathname.includes('NewLifeCreate')?'image':'video';
+        if(location.pathname.includes('image'))return 'image';
+        // Douyin now serves 视频/图文/全景/文章 from one upload page; the active tab decides.
+        const tabs=vis('[class*=tab-item]').filter(e=>/发布视频|发布图文|发布全景视频|发布文章/.test(text(e)));
+        const active=tabs.find(e=>/active/.test(e.className));
+        if(active){const t=text(active);if(t.includes('图文'))return 'image';if(t.includes('视频'))return 'video';}
+        const images=vis('input[type=file][accept*="image"]'),videos=vis('input[type=file][accept*="video"]');
+        return images.length&&!videos.length?'image':'video';
+      };
+      return {url:location.origin+location.pathname,media_type:kind(),ready:!!ed,account,fields,radios,image_count:images.length,media,media_ready,video:video?{src:video.currentSrc||video.src,duration:Number.isFinite(video.duration)?video.duration:null}:null,errors,risky,buttons,has_private:vis('label').some(e=>text(e)==='仅自己可见'),summary:text(body).slice(0,8500)};
     }
     case 'management': {
       const cards=p.platform==='channels'?vis('.post-feed-item,.feed-item,.feed-card'):vis('[class^=video-card-content-],[class*=content-item],[class*=content-card]');

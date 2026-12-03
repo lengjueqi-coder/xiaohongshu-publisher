@@ -32,7 +32,7 @@ def prepare(app,payload):
     # Mentions are applied by the shared checker, once, after this adapter.
     state=page.evaluate(__import__('publish_checks').FORM_STATE)
     video=state.get('video') or {}
-    if not video.get('src') or not video.get('duration'):raise ValueError('小红书视频预览尚未就绪')
+    if not video.get('src'):raise ValueError('小红书视频尚未上传完成')
     effective['native_video_src']=state['video']['src']
     history_id=app.record_history(effective,'prefilled',['小红书视频；原视频保留在固定任务目录'])
     return {'history_id':history_id,'verification_payload':effective,'payload':effective}
