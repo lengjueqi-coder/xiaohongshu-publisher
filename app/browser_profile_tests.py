@@ -86,7 +86,7 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
             browser_profiles, "control", side_effect=control
         ), patch.object(browser_profiles.subprocess, "Popen") as popen, patch.object(
             browser_profiles, "select"
-        ):
+        ), patch.object(browser_profiles, "CHROME", Path("/bin/echo")):
             self.assertEqual(browser_profiles.pair("Profile 1", Path("/tmp")), "client-9")
             with self.assertRaisesRegex(RuntimeError, "刚刚已经打开"):
                 browser_profiles.pair("Profile 1", Path("/tmp"))
@@ -103,7 +103,9 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
             browser_profiles, "control", side_effect=control
         ), patch.object(browser_profiles.subprocess, "Popen"), patch.object(
             browser_profiles, "select"
-        ), patch.object(browser_profiles.time, "monotonic", return_value=5.0):
+        ), patch.object(browser_profiles.time, "monotonic", return_value=5.0), patch.object(
+            browser_profiles, "CHROME", Path("/bin/echo")
+        ):
             self.assertEqual(browser_profiles.pair("Profile 9", Path("/tmp")), "client-8")
 
     def test_bound_profile_never_borrows_another_connection(self):

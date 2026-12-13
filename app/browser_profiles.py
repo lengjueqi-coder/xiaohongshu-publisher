@@ -122,6 +122,7 @@ def minimize_window(client=None):
 
 _PAIR_LOCK = threading.Lock()
 _LAST_PAIR = {}
+CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
 
 
 def pair(profile, skill_dir, seconds=25):
@@ -140,7 +141,7 @@ def pair(profile, skill_dir, seconds=25):
     token = result.get('token')
     if not token:
         raise RuntimeError('浏览器连接服务需要重启，扩展也需要更新后重新加载')
-    chrome = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+    chrome = CHROME
     if not chrome.exists():
         raise RuntimeError('未找到 Google Chrome')
     subprocess.Popen([str(chrome), f'--profile-directory={profile}', '--new-window',
