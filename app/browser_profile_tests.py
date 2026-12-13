@@ -92,6 +92,20 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
                 browser_profiles.pair("Profile 1", Path("/tmp"))
         self.assertEqual(popen.call_count, 1)
 
+    def test_first_pairing_works_even_right_after_boot(self):
+        browser_profiles._LAST_PAIR.clear()
+        self.addCleanup(browser_profiles._LAST_PAIR.clear)
+
+        def control(method, **params):
+            return {"token": "b" * 32} if method == "begin_pair" else {"client_id": "client-8"}
+
+        with patch.object(browser_profiles, "ensure_server"), patch.object(
+            browser_profiles, "control", side_effect=control
+        ), patch.object(browser_profiles.subprocess, "Popen"), patch.object(
+            browser_profiles, "select"
+        ), patch.object(browser_profiles.time, "monotonic", return_value=5.0):
+            self.assertEqual(browser_profiles.pair("Profile 9", Path("/tmp")), "client-8")
+
     def test_bound_profile_never_borrows_another_connection(self):
         server.db_set_setting("profile_bridge_client:Profile 1", "client-1")
         with patch.object(browser_profiles, "select", side_effect=RuntimeError("未连接")), patch.object(

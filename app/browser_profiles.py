@@ -132,8 +132,8 @@ def pair(profile, skill_dir, seconds=25):
     """
     ensure_server(skill_dir)
     with _PAIR_LOCK:
-        last = _LAST_PAIR.get(profile, 0)
-        if time.monotonic() - last < 60:
+        last = _LAST_PAIR.get(profile)
+        if last is not None and time.monotonic() - last < 60:
             raise RuntimeError('刚刚已经打开过连接页，请在那个窗口完成连接后再试（同一个 Chrome 用户资料不要重复开窗）')
         _LAST_PAIR[profile] = time.monotonic()
     result = control('begin_pair')
