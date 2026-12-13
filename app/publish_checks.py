@@ -121,11 +121,12 @@ def validate_state(state, payload):
     expected_title = str(payload.get("title") or "").strip()
     page_title = str(state.get("title") or "").strip()
     if expected_title and expected_title != page_title:
-        raise ValueError("发布页标题与任务不一致")
+        raise ValueError(f"发布页标题与任务不一致：期望「{expected_title[:40]}」，页面「{page_title[:40] or '空'}」")
     expected_content = cleaned(payload.get("content") or "")
     page_content = cleaned(state.get("content") or "")
     if not expected_content or not page_content.startswith(expected_content):
-        raise ValueError("发布页正文与任务不一致")
+        actual = "空" if not page_content else f"「{page_content[:60]}…」" if len(page_content) > 60 else f"「{page_content}」"
+        raise ValueError(f"发布页正文与任务不一致：期望「{expected_content[:60]}{'…' if len(expected_content) > 60 else ''}」，页面 {actual}")
     remainder = page_content[len(expected_content):].strip()
     for tag in payload.get("tags", []):
         name = cleaned(str(tag).lstrip("#"))
@@ -138,7 +139,7 @@ def validate_state(state, payload):
         if remainder.startswith(token):
             remainder = remainder[len(token):].lstrip()
     if remainder:
-        raise ValueError("发布页正文混入任务之外的内容")
+        raise ValueError(f"发布页正文混入任务之外的内容：「{remainder[:60]}」")
     expected_images = len(payload.get("images") or [])
     if payload.get('media_type')=='video':
         video=state.get('video') or {}
@@ -150,7 +151,7 @@ def validate_state(state, payload):
             raise ValueError('视频尚未上传或转码完成，请稍后重新核对')
         if payload.get('native_video_src') and payload['native_video_src']!=video['src']:raise ValueError('官方视频在核对后发生变化')
     if expected_images and int(state.get("image_count") or 0) != expected_images:
-        raise ValueError("发布页图片数量不一致或上传未完成")
+        raise ValueError(f"发布页图片数量不一致：期望 {expected_images} 张，页面 {int(state.get('image_count') or 0)} 张（可能还在上传）")
     if expected_images and "native_image_refs" in payload:
         refs = payload["native_image_refs"]
         if not isinstance(refs, list) or len(refs) != expected_images or not all(refs) or refs != state.get("native_image_refs"):
@@ -189,7 +190,8 @@ def validate_state(state, payload):
         raise ValueError("立即发布任务的定时开关仍开启")
     for key, label in (("album", "合集"), ("location", "地点")):
         value = payload.get(key)
-        if key in payload and (value or "") != state.get(key):
+        # 官方页把「未选择」读成 null，任务里是空字符串；两者是同一个状态。
+        if key in payload and str(value or "").strip() != str(state.get(key) or "").strip():
             raise ValueError(f"小红书{label}与任务不一致或无法读取，请在平台核对")
     for tag in payload.get("tags", []):
         if cleaned(str(tag).lstrip("#")) not in page_content:
@@ -292,6 +294,28 @@ def apply_extra_settings(skill_dir, payload):
             result = page.evaluate('(' + script + ')(' + json.dumps(data) + ').catch(e => ({error:e.message}))')
             if result is not True:
                 raise ValueError((result or {}).get('error', '未能确认小红书来源声明'))
+
+
+def read_latest_note(skill_dir):
+    """读创作服务平台首页的「最新笔记」：发布后立刻出现，且天然唯一，比列表匹配可靠。"""
+    page = page_for(skill_dir, "management")
+    page.navigate("https://creator.xiaohongshu.com/new/home")
+    page.wait_for_load(timeout=30)
+    for _ in range(6):
+        data = page.evaluate(r"""(() => {
+          const box=document.querySelector('.latest-note .note-container');
+          if(!box) return null;
+          const text=(box.innerText||'').trim();
+          return {
+            title:(text.split('\n')[0]||'').trim(),
+            text:text.slice(0,300),
+            cover:(box.querySelector('img')?.src||'').slice(0,300)
+          };
+        })()""")
+        if data and data.get("title"):
+            return data
+        time.sleep(1)
+    return None
 
 
 def read_management(skill_dir, published_only=False):

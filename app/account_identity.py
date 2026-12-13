@@ -92,7 +92,7 @@ def _read_from_consumer_site(expression: str, fallback: dict[str, Any]) -> dict[
     return fallback
 
 
-def read_connected_identity(skill_dir: Path) -> dict[str, Any]:
+def read_connected_identity(skill_dir: Path, fallback: bool = True) -> dict[str, Any]:
     """Start only the local bridge if needed; never restart Chrome to read a label."""
     try:
         status = _bridge_call("ping_server", timeout=2)
@@ -116,6 +116,17 @@ def read_connected_identity(skill_dir: Path) -> dict[str, Any]:
             status = {}
     expression = (Path(__file__).parent / "static" / "account-identity.js").read_text("utf-8")
     identity = normalize_identity(_bridge_call("evaluate", {"expression": expression}, timeout=12))
-    if identity.get("logged_in") and not identity.get("user_id"):
+    if fallback and identity.get("logged_in") and not identity.get("user_id"):
         identity = _read_from_consumer_site(expression, identity)
     return identity
+
+
+def read_fresh_consumer_identity(skill_dir: Path) -> dict[str, Any]:
+    """新开一个消费者页读一次身份。
+
+    登录/换号后，页面上的 ``window.__INITIAL_STATE__`` 还是旧账号的，
+    直接读当前标签会拿到过期信息，必须另开一个新页面拿最新状态。
+    """
+    expression = (Path(__file__).parent / "static" / "account-identity.js").read_text("utf-8")
+    identity = _read_from_consumer_site(expression, {})
+    return identity if isinstance(identity, dict) else {}

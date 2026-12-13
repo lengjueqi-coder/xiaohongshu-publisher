@@ -55,6 +55,43 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(server.PublishError, "尚未绑定"):
                 server.select_profile_connection("Profile 1")
 
+    def test_status_polling_adopts_the_selected_client_without_opening_a_pair_window(self):
+        status = {"extension_connected": True, "protocol": 2, "clients": ["client-1", "client-2"],
+                  "selected_client": "client-2"}
+        with patch.object(browser_profiles, "ensure_server", return_value=status), patch.object(
+            browser_profiles, "select"
+        ) as select, patch.object(browser_profiles, "pair") as pair:
+            client, bound = server._select_profile_connection("Profile 1")
+        self.assertEqual((client, bound), ("client-2", True))
+        select.assert_called_once_with("client-2")
+        pair.assert_not_called()
+
+    def test_status_polling_never_pairs_even_when_no_client_is_selected(self):
+        status = {"extension_connected": True, "protocol": 2, "clients": ["client-1", "client-2"]}
+        with patch.object(browser_profiles, "ensure_server", return_value=status), patch.object(
+            browser_profiles, "pair"
+        ) as pair:
+            with self.assertRaisesRegex(server.PublishError, "尚未绑定"):
+                server._select_profile_connection("Profile 1")
+        pair.assert_not_called()
+
+    def test_pairing_opens_one_window_per_cooldown(self):
+        browser_profiles._LAST_PAIR.clear()
+        self.addCleanup(browser_profiles._LAST_PAIR.clear)
+
+        def control(method, **params):
+            return {"token": "a" * 32} if method == "begin_pair" else {"client_id": "client-9"}
+
+        with patch.object(browser_profiles, "ensure_server"), patch.object(
+            browser_profiles, "control", side_effect=control
+        ), patch.object(browser_profiles.subprocess, "Popen") as popen, patch.object(
+            browser_profiles, "select"
+        ):
+            self.assertEqual(browser_profiles.pair("Profile 1", Path("/tmp")), "client-9")
+            with self.assertRaisesRegex(RuntimeError, "刚刚已经打开"):
+                browser_profiles.pair("Profile 1", Path("/tmp"))
+        self.assertEqual(popen.call_count, 1)
+
     def test_bound_profile_never_borrows_another_connection(self):
         server.db_set_setting("profile_bridge_client:Profile 1", "client-1")
         with patch.object(browser_profiles, "select", side_effect=RuntimeError("未连接")), patch.object(

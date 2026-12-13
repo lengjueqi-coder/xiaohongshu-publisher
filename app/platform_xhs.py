@@ -3,7 +3,31 @@ import json
 import time
 import uuid
 
+import account_identity
 from platform_publishing import digest, file_stats
+
+
+def reset_work_page():
+    """Reload only the app-owned 小红书 发布页 so a leftover group never blocks the next one。
+
+    这个工作页是软件自己后台开的；刷新它不会碰到用户手写的草稿页。
+    """
+    try:
+        tab = account_identity._bridge_call('xhs_owned_tab', {'scope': 'publish', 'create': False}, timeout=20)
+        if not tab:
+            return False
+        # 先离开发布路由，再回来，官方页面才会丢掉上一组残留在编辑器里的内容。
+        account_identity._bridge_call(
+            'navigate', {'scope': 'publish', 'tabId': tab['id'],
+                         'url': 'https://creator.xiaohongshu.com/new/note-manager'}, timeout=90)
+        time.sleep(1)
+        account_identity._bridge_call(
+            'navigate', {'scope': 'publish', 'tabId': tab['id'],
+                         'url': 'https://creator.xiaohongshu.com/publish/publish?source=official'}, timeout=90)
+        time.sleep(3)
+        return True
+    except Exception:
+        return False
 
 
 def submission_key(payload, binding):
@@ -66,14 +90,37 @@ def prepare(app, request):
     if request['media_type']=='video':
         import platform_xhs_video
         prepared=platform_xhs_video.prepare(app,payload)
-    else:prepared=app.prepare_publish(payload)
+    else:
+        try:
+            prepared = app.prepare_publish(payload)
+        except Exception as exc:
+            if '已有草稿或素材' not in str(exc) or not reset_work_page():
+                raise
+            prepared = app.prepare_publish(payload)
     app.db_set_setting('manual_pending:'+profile,{'history_id':prepared['history_id'],'title':payload.get('title'),'created_at':app.now_iso()})
     # The existing checker applies native mentions once, then verifies all settings.
     try:
         app.verify_prepared_publish(prepared,payload)
-    except Exception:
-        app.clear_manual_pending(prepared['history_id'],profile)
-        raise
+    except Exception as exc:
+        # 合集被删除、素材不在该合集里或官方没能填上时回退为「不选合集」再核对一次，
+        # 不能因为一个可选项让整组三个平台都发不出去。
+        if '合集' not in str(exc) or not payload.get('album') or request['media_type']!='image':
+            app.clear_manual_pending(prepared['history_id'],profile)
+            raise
+        payload={**payload,'album':''}
+        try:
+            # 页面本来就没有合集，按「不选合集」重新核对即可，避免整页重填。
+            app.verify_prepared_publish(prepared,payload)
+        except Exception:
+            app.clear_manual_pending(prepared['history_id'],profile)
+            reset_work_page()
+            prepared=app.prepare_publish(payload)
+            app.db_set_setting('manual_pending:'+profile,{'history_id':prepared['history_id'],'title':payload.get('title'),'created_at':app.now_iso()})
+            try:
+                app.verify_prepared_publish(prepared,payload)
+            except Exception:
+                app.clear_manual_pending(prepared['history_id'],profile)
+                raise
     token=uuid.uuid4().hex
     with app.db_connection() as db:
         db.execute('INSERT INTO platform_xhs_receipts (id,payload,prepared,binding,fingerprint,status,created_at) VALUES (?,?,?,?,?,?,?)',
@@ -123,5 +170,5 @@ def submit(app, request):
 def history(app):
     init(app)
     with app.db_connection() as db:
-        rows=db.execute("SELECT id,payload,status,created_at,message FROM platform_xhs_receipts WHERE status IN ('submitting','submitted','unknown') ORDER BY created_at DESC LIMIT 50").fetchall()
+        rows=db.execute("SELECT id,payload,status,created_at,message FROM platform_xhs_receipts WHERE status IN ('submitting','submitted','unknown') AND json_extract(binding,'$.profile_dir')=? ORDER BY created_at DESC LIMIT 50",(app.active_profile_dir(),)).fetchall()
     return [dict(id=r[0],platform='xhs',title=json.loads(r[1]).get('title',''),status=r[2],created_at=r[3],message=r[4]) for r in rows]

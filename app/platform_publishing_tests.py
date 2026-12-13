@@ -255,6 +255,15 @@ class PlatformPublishingTests(unittest.TestCase):
             result=pub.read_result('douyin',self.payload,1000)
             self.assertEqual(result['work_id'],'new');page.call.assert_called_once();page.click.assert_not_called()
 
+    def test_douyin_work_with_play_data_counts_as_published(self):
+        pub=self.publisher()
+        row=dict(title='原始标题。第一行。第二行。#摄影',description=self.payload['content'],text='原始标题。第一行。第二行。#摄影 2026年12月13日 21:34 播放 13',id='new',created_at=1001,status_text='播放 13')
+        with patch('platform_publishing.Page') as P,patch('platform_publishing.time.sleep'):
+            page=P.return_value
+            page.snapshot.return_value={**self.snapshot,'url':'https://creator.douyin.com/creator-micro/content/manage'}
+            page.dom.return_value=[row]
+            self.assertEqual(pub.read_result('douyin',self.payload,1000)['status'],'published')
+
     def test_unrelated_or_unidentifiable_work_remains_unknown(self):
         pub=self.publisher()
         row=dict(title='原始标题',text='已发布',description=self.payload['content'],id='new',created_at=1001,status_text='已发布')

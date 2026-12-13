@@ -10,7 +10,7 @@ const platforms = ['xhs', 'douyin', 'channels'];
 const draft = {
   profile_dir: 'Profile A', images: ['/fixtures/01.jpg', '/fixtures/02.jpg'], title: '印样',
   content: '同一份正文', tags: ['摄影'], publish_mode: 'immediate', schedule_time: '',
-  visibility: '仅自己可见', allow_copy: true, mentions: [], activities: []
+  visibility: '公开可见', allow_copy: true, mentions: [], activities: []
 };
 
 function storage() {
@@ -74,8 +74,38 @@ test('confirmation freezes the three displayed account IDs and the reviewed post
     assert.deepEqual(target.files, draft.images);
     assert.equal(target.content, draft.content);
   }
-  assert.equal(sent.targets.douyin.visibility, 'private');
+  assert.equal(sent.targets.douyin.visibility, 'public');
   assert.equal(sent.targets.channels.visibility, 'public');
+});
+
+test('nonpublic material cannot be automatically converted to a public Channels post', async () => {
+  for (const visibility of ['仅自己可见','仅互关好友可见']) {
+    const p=page();
+    await assert.rejects(p.ui.fromXhs(['channels'], {...structuredClone(draft),visibility}), /只支持公开/);
+    assert.deepEqual(created(p), []);
+    assert.equal(p.captions.length,0);
+  }
+});
+
+test('the XHS editor can distribute a private post to Douyin alone, retaining source files', async () => {
+  const p=page();
+  p.state.accounts=[];
+  await p.ui.fromXhs(['douyin'], {...structuredClone(draft),visibility:'仅自己可见'}, false, false, false);
+  const [sent]=created(p);
+  assert.deepEqual(Object.keys(sent.targets),['douyin']);
+  assert.equal(sent.targets.douyin.visibility,'private');
+  assert.deepEqual(sent.expected_accounts,{douyin:'dy-A'});
+  assert.deepEqual(sent.source_payload.images,draft.images);
+});
+
+test('a video-only Channels post does not consume any images from the XHS editor',async()=>{
+  const p=page();
+  await p.ui.fromXhs(['channels'],{...structuredClone(draft),video_path:'/demo/film.mp4'},true,true,false);
+  const [sent]=created(p);
+  assert.deepEqual(sent.targets.channels.files,['/demo/film.mp4']);
+  assert.equal(sent.source_payload.video_path,'/demo/film.mp4');
+  assert.deepEqual(sent.source_payload.images,[]);
+  assert.equal(sent.prepare_only,true);
 });
 
 test('HTTP failure, refresh, prepare and submit reuse the reviewed three-platform batch', async () => {

@@ -200,8 +200,10 @@ class AssistantTests(unittest.TestCase):
         today = datetime.now()
         target = root / f"组一-已发布{today.year % 100}.{today.month}.{today.day}"
         target.mkdir(parents=True)
-        self.assertIn("已存在", server.archive_history(history))
-        self.assertTrue(image.exists())
+        # 同名目录已存在时自动加序号，避免因为撞名卡住归档
+        self.assertIn("已标记已发布", server.archive_history(history))
+        self.assertFalse(folder.exists())
+        self.assertTrue((root / f"{target.name}-2" / "one.jpg").exists())
 
     def test_scan_publish_units_keyword_retouched_ignores_pending_folder(self) -> None:
         root = Path(self.tmp.name) / "keyword精修"
@@ -505,6 +507,37 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(server.today_usage_count(), 0)
         server.update_history_status(history_id, "published")
         self.assertEqual(server.today_usage_count(), 1)
+
+    def test_only_confirmed_publication_archives_the_material(self) -> None:
+        payload = {
+            "folder_path": "/tmp/A",
+            "folder_name": "A",
+            "images": ["/tmp/A/01.jpg"],
+            "title": "审核中的内容",
+            "content": "正文",
+        }
+        history_id = server.record_history(payload, "prefilled")
+        with patch.object(server, "archive_history") as archive:
+            for status in ("accepted", "scheduled", "reviewing", "submitting", "unknown"):
+                server.update_history_status(history_id, status)
+                archive.assert_not_called()
+            server.update_history_status(history_id, "published")
+            archive.assert_called_once_with(history_id)
+
+    def test_latest_order_keeps_folders_that_only_published_one_platform(self) -> None:
+        def candidate(path: str, mtime: float) -> server.FolderCandidate:
+            return server.FolderCandidate(
+                name=path, path=path, model_name=path, image_count=1, video_count=0,
+                latest_mtime=mtime, latest_mtime_label="", shooting_date="", published_count=1,
+                last_used_at=None, score_reason="", images=[], material_signature="",
+                duplicate_status="not_scored", relative_path=path, year="", month="",
+                hierarchy=[path], display_name=path,
+            )
+        rows = [candidate("B", 20.0), candidate("A", 10.0)]
+        server.record_history({"folder_path": "A", "folder_name": "A", "images": ["/tmp/A/01.jpg"],
+            "title": "旧作品", "content": "正文"}, "published")
+        ordered = server.order_candidates(rows, server.FOLDER_ORDER_LATEST, "Default")
+        self.assertEqual([row.path for row in ordered], ["B", "A"])
 
     def test_click_publish_requires_platform_confirmation(self) -> None:
         payload = {

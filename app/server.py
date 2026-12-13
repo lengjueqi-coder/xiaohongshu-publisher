@@ -27,15 +27,17 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import imagefx
+import material_catalog
+import media_ledger
 import cover_service
 import browser_profiles
 import publishing_resources
 from platform_publishing import Publisher
 from automation_engine import AutomationEngine, init_tables as init_automation_tables
 import mac_notifications
-from account_identity import read_connected_identity, safe_avatar_url
+from account_identity import read_connected_identity, read_fresh_consumer_identity, safe_avatar_url, normalize_identity, IdentityUnavailable
 from update_service import UpdateError, check_for_update, launch_update
-from publishing_policy import require_schedule_lead
+from publishing_policy import require_schedule_lead, natural_key, natural_path_key
 import vision_service
 from distribution_service import DistributionService
 from distribution_plans import DailyPlans
@@ -56,7 +58,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_IMPORT_IMAGE_BYTES = 100 * 1024 * 1024
 MAX_NOTE_IMAGES = 18
-APP_VERSION = "2026.12.04.2"
+APP_VERSION = "2026.12.13.1"
 
 
 COPY_STYLES = {
@@ -226,6 +228,7 @@ def init_db() -> None:
             (now_iso(),),
         ).rowcount
         init_automation_tables(db)
+        media_ledger.init(db)
         owner = db.execute("SELECT value FROM settings WHERE key='active_chrome_profile'").fetchone()
         db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('legacy_settings_owner',?)", (owner[0] if owner else json.dumps("Default"),))
         if db.execute("SELECT COUNT(*) FROM settings WHERE key!='legacy_settings_owner'").fetchone()[0] == 0:
@@ -263,6 +266,7 @@ def init_db() -> None:
                 "INSERT INTO settings(key, value) VALUES(?, ?)",
                 ("queue_enabled", json.dumps(False)),
             )
+        media_ledger.recover_legacy(db)
         if recovered_jobs:
             db.execute(
                 "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -717,6 +721,145 @@ def refresh_account_identity(profile_dir: str | None = None, adopt: bool = False
         return {"ok": True, "profile": profile, "identity": identity}
 
 
+# 打开官方登录页后，在这个标签里轻量探测当前登录的是谁：
+# 只读侧栏"我"的链接，不触发跳转、不刷新页面，用户输密码时不受打扰。
+LOGIN_PROBE_JS = """(() => {
+  const a = document.querySelector('.main-container .user a[href*="/user/profile/"], .side-bar .user a[href*="/user/profile/"]');
+  const m = a && (a.getAttribute('href') || '').match(/\\/user\\/profile\\/([A-Za-z0-9_-]+)/);
+  return { user_id: m ? m[1] : '', login_box: !!document.querySelector('.login-container, form[action*="login"], .login-box') };
+})()"""
+LOGIN_SESSION: dict[str, Any] = {}
+LOGIN_SESSION_LOCK = threading.Lock()
+LOGIN_SESSION_TTL = 600
+
+
+def open_account_login_page() -> dict[str, Any]:
+    """在工作台当前 Chrome 资料里打开小红书官方页面，开始监听登录结果。"""
+    profile = active_profile_dir()
+    with LOGIN_SESSION_LOCK:
+        existing = dict(LOGIN_SESSION)
+    # 连点两次不重复开窗口：上一次的登录页还活着就继续用它。
+    if existing.get("state") == "waiting" and time.time() - float(existing.get("started_at") or 0) < LOGIN_SESSION_TTL:
+        try:
+            browser_profiles.control(
+                "evaluate", _client=existing["client"],
+                tabId=existing["tab_id"], expression=LOGIN_PROBE_JS,
+            )
+            return {
+                "ok": True, "state": "waiting", "reused": True, "profile": existing["profile"],
+                "tab_id": existing["tab_id"], "baseline": account_identity(existing["profile"]),
+                "expires_in": int(LOGIN_SESSION_TTL - (time.time() - float(existing["started_at"]))),
+            }
+        except Exception:
+            pass
+    chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if not chrome.exists():
+        raise PublishError("未找到 Google Chrome")
+    with BROWSER_LOCK:
+        client, _ = _select_profile_connection(profile)
+        cached = account_identity(profile)
+        # 先开一个该资料的新窗口，保证登录页一定在最前面，而不是藏在后台标签里。
+        subprocess.Popen(
+            [str(chrome), f"--profile-directory={profile}", "--new-window"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1.5)
+        try:
+            tab = browser_profiles.control(
+                "open_tab", _client=client,
+                url="https://www.xiaohongshu.com/explore", active=True,
+            )
+        except Exception as exc:
+            raise PublishError(f"打开小红书官方页面失败：{exc}") from None
+    tab_id = tab.get("id") if isinstance(tab, dict) else tab
+    with LOGIN_SESSION_LOCK:
+        LOGIN_SESSION.clear()
+        LOGIN_SESSION.update({
+            "profile": profile,
+            "client": client,
+            "tab_id": tab_id,
+            "baseline_user_id": str(cached.get("user_id") or ""),
+            "started_at": time.time(),
+            "state": "waiting",
+            "identity": None,
+            "retries": 0,
+        })
+    return {"ok": True, "state": "waiting", "profile": profile, "tab_id": tab_id,
+            "baseline": cached, "expires_in": LOGIN_SESSION_TTL}
+
+
+def _confirm_new_identity(client: str, tab_id: Any, observed: str) -> dict[str, Any] | None:
+    """换号完成后重新读一次真实身份，读不到就返回 None 让前端继续等。"""
+    try:
+        browser_profiles.control(
+            "navigate", _client=client, tabId=tab_id,
+            url="https://www.xiaohongshu.com/explore",
+        )
+        expression = (Path(__file__).parent / "static" / "account-identity.js").read_text("utf-8")
+        raw = browser_profiles.control("evaluate", _client=client, tabId=tab_id, expression=expression)
+        identity = normalize_identity(raw)
+        if str(identity.get("user_id") or "") == observed and identity.get("nickname"):
+            return identity
+    except Exception:
+        pass
+    try:
+        identity = read_fresh_consumer_identity(XHS_SKILL_DIR)
+        if isinstance(identity, dict) and str(identity.get("user_id") or "") == observed:
+            return identity
+    except Exception:
+        pass
+    return None
+
+
+def account_login_status() -> dict[str, Any]:
+    """轮询入口：前端每 2 秒问一次，检测到换了账号就自动绑定。"""
+    with LOGIN_SESSION_LOCK:
+        session = dict(LOGIN_SESSION)
+    if not session:
+        return {"ok": True, "state": "idle"}
+    if time.time() - float(session.get("started_at") or 0) > LOGIN_SESSION_TTL:
+        with LOGIN_SESSION_LOCK:
+            LOGIN_SESSION.clear()
+        return {"ok": True, "state": "expired"}
+    if session.get("state") == "bound":
+        return {"ok": True, "state": "bound", "identity": session.get("identity")}
+    client, tab_id = session["client"], session["tab_id"]
+    observed = ""
+    try:
+        probe = browser_profiles.control("evaluate", _client=client, tabId=tab_id, expression=LOGIN_PROBE_JS)
+        observed = str((probe or {}).get("user_id") or "").strip()
+    except Exception as exc:
+        return {"ok": True, "state": "waiting", "detail": f"页面还在准备（{str(exc)[:60]}）…"}
+    baseline = session.get("baseline_user_id") or ""
+    if not observed or observed == baseline:
+        return {
+            "ok": True, "state": "waiting", "logged_in": bool(observed),
+            "detail": "当前还是原来那个账号，请先在页面里退出登录再登录新账号" if observed else "等待你在小红书页面完成登录…",
+        }
+    identity = _confirm_new_identity(client, tab_id, observed)
+    if not identity:
+        with LOGIN_SESSION_LOCK:
+            LOGIN_SESSION["retries"] = int(LOGIN_SESSION.get("retries") or 0) + 1
+            retries = LOGIN_SESSION["retries"]
+        if retries >= 5:
+            with LOGIN_SESSION_LOCK:
+                LOGIN_SESSION.clear()
+            return {"ok": True, "state": "failed", "detail": "检测到新账号，但读不到它的资料，请点「刷新账号」重试"}
+        return {"ok": True, "state": "waiting", "detail": "检测到新账号，正在读取资料…"}
+    identity.update({"checked_at": now_iso(), "live": True})
+    profile = session["profile"]
+    db_set_setting(f"account_identity:{profile}", identity)
+    db_set_setting(f"account_mismatch_snooze:{profile}", "")
+    with LOGIN_SESSION_LOCK:
+        LOGIN_SESSION.update({"state": "bound", "identity": identity})
+    return {"ok": True, "state": "bound", "profile": profile, "identity": identity}
+
+
+def cancel_account_login() -> None:
+    with LOGIN_SESSION_LOCK:
+        LOGIN_SESSION.clear()
+
+
 
 def wait_extension_ready(seconds: int = 30) -> bool:
     """轮询等待 Chrome 扩展接入 Bridge。"""
@@ -927,7 +1070,9 @@ def image_files(folder: Path) -> list[Path]:
             if p.stem.endswith("-logo") or p.stem.endswith("-xhs") or p.name.startswith(("四宫格_", "九宫格_", "collage-")):
                 continue
             files.append(p)
-    return sorted(files, key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+    # 同一文件夹内的图片也按文件名自然顺序（第一个、第二个…），不再按修改时间倒序，
+    # 避免编辑某张图后它的位置发生漂移。
+    return sorted(files, key=lambda p: natural_key(p.name))
 
 
 def file_manifest(paths: list[str] | list[Path]) -> list[dict[str, Any]]:
@@ -1115,9 +1260,12 @@ def archive_history(history_id: int) -> str:
                 result = f"已标记已发布：{folder}"
             else:
                 today = datetime.now()
+                # 年份简写 + 月 + 日，例如「组一-已发布26.12.11」；时间没有意义，不加。
                 target = folder.with_name(f"{folder.name}-已发布{today.year % 100}.{today.month}.{today.day}")
-                if target.exists() or target.is_symlink():
-                    raise ValueError("目标文件夹已存在")
+                suffix = 2
+                while target.exists() or target.is_symlink():
+                    target = folder.with_name(f"{folder.name}-已发布{today.year % 100}.{today.month}.{today.day}-{suffix}")
+                    suffix += 1
                 os.rename(folder, target)
                 result = f"已标记已发布：{target}"
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -1546,241 +1694,83 @@ def _calendar_context(root: Path, folder: Path) -> tuple[str, str, list[str], st
     return str(relative), year, month, parts
 
 
-def scan_folders(root_path: str) -> list[FolderCandidate]:
-    root = Path(os.path.expanduser(root_path)).resolve()
-    if not root.exists() or not root.is_dir():
-        raise ValueError(f"素材根目录不存在或不是文件夹: {root}")
+def used_media(profile):
+    with db_connection() as db:
+        return media_ledger.used(db, profile)
 
-    candidates: list[FolderCandidate] = []
-    # A publish unit is any directory that directly contains curated images.
-    # Walking recursively supports both a flat root and year/month/archive roots.
-    folders: list[Path] = [root]
-    for current, dirs, _files in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in {"AI封面", "prepared", "自动发布产物", "已发布", "__MACOSX"} and "已发布" not in d)
-        current_path = Path(current)
-        if current_path != root:
-            folders.append(current_path)
-    for folder in folders:
-        imgs = image_files(folder)
-        if not imgs:
+
+def remaining_media_targets(profile, files, targets):
+    return media_ledger.available(files, targets, used_media(profile))
+
+
+def scan_folders(root_path: str, targets=("xhs",), *, keyword="", profile=None) -> list[FolderCandidate]:
+    ledger = used_media(profile) if profile else None
+    candidates = []
+    for group in material_catalog.scan(root_path, targets, kind="image", keyword=keyword):
+        images = [Path(p) for p in group["files"] if Path(p).suffix.lower() in IMAGE_EXTENSIONS]
+        if ledger:
+            images = [p for p in images if media_ledger.available([p], group["targets"], ledger)]
+        if not images:
             continue
-        latest_mtime = max(p.stat().st_mtime for p in imgs)
-        relative_path, year, month, hierarchy = _calendar_context(root, folder)
-        candidates.append(
-            FolderCandidate(
-                name=folder.name,
-                path=str(folder),
-                model_name=infer_model_name(folder.name),
-                image_count=len(imgs),
-                video_count=video_count(folder),
-                latest_mtime=latest_mtime,
-                latest_mtime_label=datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M"),
-                shooting_date=infer_shooting_date_from_sources(folder.name, imgs),
-                published_count=0,
-                last_used_at=None,
-                score_reason="按文件夹独立处理，不做去重评分",
-                images=[str(p) for p in imgs],
-                material_signature="",
-                duplicate_status="not_scored",
-                relative_path=relative_path,
-                year=year,
-                month=month,
-                hierarchy=hierarchy,
-                display_name=relative_path if relative_path != "." else folder.name,
-            )
-        )
-
-    candidates.sort(key=lambda c: (-c.latest_mtime, c.relative_path))
+        name = group["name"]
+        relative = group["relative_path"]
+        latest = group["latest_mtime"]
+        candidates.append(FolderCandidate(
+            name=name, path=group["source_folder"], model_name=infer_model_name(name),
+            image_count=len(images), video_count=video_count(Path(group["source_folder"])),
+            latest_mtime=latest, latest_mtime_label=datetime.fromtimestamp(latest).strftime("%Y-%m-%d %H:%M"),
+            shooting_date=infer_shooting_date_from_sources(name, images), published_count=0,
+            last_used_at=None, score_reason="按客户归组，优先使用精修图片",
+            images=[str(p) for p in images], material_signature="", duplicate_status="not_scored",
+            relative_path=relative, year=group["year"], month=group["month"],
+            hierarchy=list(Path(relative).parts), display_name=relative,
+        ))
     return candidates
 
 
-MATERIAL_TYPE_KEYWORDS = (
-    "capture", "captureone", "output", "selects", "trash", "已发布", "ai封面",
-    "prepared", "自动发布产物", "精修", "简修", "待精修", "检修", "导出", "原图",
-    "花絮", "成片", "视频", "修图", "调色", "选片", "输出", "第一次", "第二次",
-    "多出的图", "用所选项目新建", "待选", "备份",
+FOLDER_ORDER_SEQUENTIAL = "sequential"
+FOLDER_ORDER_LATEST = "latest"
+FOLDER_ORDER_LATEST_EMPTY = (
+    "这个素材文件夹里的内容都已经发过了。请先做二次编辑（P图 / 拼图 / 调色）再发新的内容，"
+    "否则平台会把重复素材判成低质量内容。"
 )
 
 
-def _is_material_type_dir(name: str) -> bool:
-    text = str(name or "").strip()
-    if not text:
-        return True
-    if re.fullmatch(r"\d+\s*星?", text):
-        return True
-    low = text.lower()
-    return any(keyword in low for keyword in MATERIAL_TYPE_KEYWORDS)
+def folder_order_mode() -> str:
+    value = str(db_get_setting("folder_order", FOLDER_ORDER_SEQUENTIAL) or "").strip()
+    return FOLDER_ORDER_LATEST if value == FOLDER_ORDER_LATEST else FOLDER_ORDER_SEQUENTIAL
 
 
-def _material_unit_folder(root: Path, folder: Path) -> Path:
-    """把精修/花絮/导出等技术子目录归并回所属的客户（或当天）目录。"""
-    current = folder
-    while current != root:
-        if _is_material_type_dir(current.name):
-            current = current.parent
-            continue
-        parent = current.parent
-        while parent != root and _is_material_type_dir(parent.name):
-            parent = parent.parent
-        if parent != root and parent.name == current.name:
-            current = parent
-            continue
-        break
-    return current
+def published_folder_paths(profile_dir: str | None = None) -> set[str]:
+    """已经提交过的素材文件夹；最新优先模式要跳过它们，避免重复发同一组。"""
+    with db_connection() as db:
+        rows = db.execute(
+            "SELECT DISTINCT folder_path FROM publish_history WHERE profile_dir=? "
+            "AND status IN ('prefilled','accepted','scheduled','reviewing','published','unknown')",
+            (str(profile_dir or active_profile_dir()),),
+        ).fetchall()
+    return {str(row[0]) for row in rows if row[0]}
 
 
-def _material_content_role(name: str) -> str:
-    low = str(name or "").lower()
-    if "花絮" in low:
-        return "behind"
-    if any(keyword in low for keyword in ("成片", "视频")):
-        return "video"
-    if any(keyword in low for keyword in ("精修", "简修", "修图", "调色")):
-        return "retouched"
-    if any(keyword in low for keyword in ("导出", "原图", "输出")):
-        return "export"
-    return "other"
+def order_candidates(candidates: list["FolderCandidate"], mode: str, profile_dir: str | None = None) -> list["FolderCandidate"]:
+    """顺序模式保持文件夹自然顺序；最新优先只改排序，是否已发由素材记录按平台判断。
 
-
-def scan_publish_units(root_path: str, keyword: str = "") -> list[FolderCandidate]:
-    """按“客户/当天”归组素材，而不是把每个技术子目录都当成一条笔记。
-
-    默认优先取精修图，其次导出图，再次客户目录里的直接图片；花絮图只在
-    关键词检索命中时才使用。keyword 会匹配客户目录到素材目录之间的所有层级名称。
+    以前最新优先会把整个文件夹从候选里删掉，导致只发了小红书的客户无法再补抖音
+    和视频号。现在已用素材由 media_ledger 按平台过滤，这里只负责排序。
     """
-    root = Path(os.path.expanduser(root_path)).resolve()
-    if not root.exists() or not root.is_dir():
-        raise ValueError(f"素材根目录不存在或不是文件夹: {root}")
-    query = str(keyword or "").strip().lower()
-    video_query = any(word in query for word in ("成片", "视频", "video", "vid"))
+    if mode != FOLDER_ORDER_LATEST:
+        return list(candidates)
+    fresh = sorted(candidates, key=lambda c: (c.latest_mtime or 0, natural_path_key(c.relative_path)), reverse=True)
+    return fresh
 
-    def matches(text: str) -> bool:
-        low = str(text or "").lower()
-        if query not in low:
-            return False
-        # “精修”不应命中“待精修/未精修”，否则会把还没修完的图当成成片。
-        if "精修" in query and ("待精修" in low or "未精修" in low):
-            return False
-        return True
 
-    units: dict[Path, list[dict[str, Any]]] = {}
-    for current, dirs, _files in os.walk(root, followlinks=False):
-        dirs[:] = sorted(
-            d for d in dirs
-            if not d.startswith(".") and d not in {"AI封面", "prepared", "自动发布产物", "已发布", "__MACOSX"} and "已发布" not in d
-        )
-        folder = Path(current)
-        images = image_files(folder)
-        videos = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS]
-        if not images and not videos:
-            continue
-        unit = _material_unit_folder(root, folder)
-        if unit == root:
-            continue
-        relative = folder.relative_to(unit).as_posix() if folder != unit else ""
-        role = _material_content_role(folder.name)
-        if role == "other":
-            for parent in folder.parents:
-                if parent == root or parent == unit.parent:
-                    break
-                inherited = _material_content_role(parent.name)
-                if inherited != "other":
-                    role = inherited
-                    break
-                if parent == unit:
-                    break
-        units.setdefault(unit, []).append(
-            {
-                "folder": folder,
-                "relative": relative,
-                "role": role,
-                "images": [str(p) for p in images],
-                "videos": [str(p) for p in videos],
-            }
-        )
-
-    def pick_default(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        direct = [c for c in contents if not c["relative"]]
-        groups = [
-            [c for c in contents if c["role"] == "retouched"],
-            [c for c in contents if c["role"] == "export"],
-            direct,
-            [c for c in contents if c["role"] == "other"],
-        ]
-        for group in groups:
-            if group:
-                return [max(group, key=lambda c: (len(c["images"]), len(c["relative"].split("/")), c["relative"]))]
-        return []
-
-    result: list[FolderCandidate] = []
-    for unit, contents in units.items():
-        if query:
-            if video_query:
-                selected = [
-                    c for c in contents
-                    if c["role"] == "video" and matches(c["relative"] or c["folder"].name)
-                ]
-            else:
-                selected = [c for c in contents if matches(c["relative"]) or (not c["relative"] and matches(c["folder"].name))]
-        else:
-            selected = pick_default(contents)
-        seen: set[tuple[str, int]] = set()
-        images: list[Path] = []
-        videos: list[Path] = []
-        for content in selected:
-            for raw in content["images"]:
-                path = Path(raw)
-                stat = path.stat()
-                key = (path.name, stat.st_size)
-                if key not in seen:
-                    seen.add(key)
-                    images.append(path)
-            videos.extend(Path(raw) for raw in content["videos"])
-        if not images:
-            continue
-        # 实际发布/改名的是选中的素材子目录（精修、花絮等），避免动到同一客户的其他素材。
-        primary = max(selected, key=lambda c: (len(c["images"]), len(c["relative"].split("/"))))
-        images.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
-        latest_mtime = max(p.stat().st_mtime for p in images)
-        relative_path, year, month, hierarchy = _calendar_context(root, unit)
-        display_parts: list[str] = []
-        for part in unit.relative_to(root).parts:
-            if _is_material_type_dir(part):
-                continue
-            if display_parts and display_parts[-1] == part:
-                continue
-            display_parts.append(part)
-        display_name = "/".join(display_parts) or unit.name
-        result.append(
-            FolderCandidate(
-                name=unit.name,
-                path=str(primary["folder"]),
-                model_name=infer_model_name(unit.name),
-                image_count=len(images),
-                video_count=len(videos),
-                latest_mtime=latest_mtime,
-                latest_mtime_label=datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M"),
-                shooting_date=infer_shooting_date_from_sources(unit.name, images),
-                published_count=0,
-                last_used_at=None,
-                score_reason="按客户/当天归组素材" if not query else f"按关键词“{keyword}”筛选素材",
-                images=[str(p) for p in images],
-                material_signature="",
-                duplicate_status="not_scored",
-                relative_path=relative_path,
-                year=year,
-                month=month,
-                hierarchy=hierarchy,
-                display_name=display_name,
-            )
-        )
-    result.sort(key=lambda c: (-c.latest_mtime, c.relative_path))
-    return result
+def scan_publish_units(root_path: str, keyword: str = "", *, profile=None) -> list[FolderCandidate]:
+    return scan_folders(root_path, keyword=keyword, profile=profile)
 
 
 def choose_image_group(images: list[str], max_count: int = MAX_NOTE_IMAGES) -> list[str]:
     selected = images[: max(1, min(int(max_count), MAX_NOTE_IMAGES))]
-    return sorted(selected, key=lambda p: Path(p).name)
+    return sorted(selected, key=lambda p: natural_key(Path(p).name))
 
 
 def default_tags(model_name: str, style: str) -> list[str]:
@@ -1810,6 +1800,9 @@ def default_tags(model_name: str, style: str) -> list[str]:
 
 
 def generate_copy(payload: dict[str, Any]) -> dict[str, Any]:
+    fixed = get_fixed_template()
+    if fixed["enabled"] and not payload.get("ignore_fixed_template"):
+        return build_fixed_copy(payload.get("folder_name") or "", fixed)
     engine = payload.get("copy_engine") or db_get_setting("copy_engine", "auto")
     if engine in ("auto", "deepseek", "anthropic"):
         try:
@@ -2020,15 +2013,131 @@ def _profile_setting_key(profile_dir: str | None = None) -> str:
 
 
 DEFAULT_COPY_PROMPTS = {
-    "generate": "先理解下方账号画像中的行业、业务、目标受众及其实际需求，再结合用户提供的拍摄事实写标题和正文。关键词用于理解定位，不要机械堆砌。用行业内行的具体观察表达价值，避免空泛夸赞、营销套话和不实承诺。只写有依据的事实；不要虚构拍摄过程，不要把文件夹名、日期编号、地点、合集等内部管理信息自动写进正文，也不要将人名自动转成话题。",
-    "regenerate": "保留当前风格，换一个表达角度重新写标题和正文。",
-    "natural": "保持原意和真实信息，减少套话与夸张描述，让标题和正文更自然口语化。",
+    "generate": "先想清楚这条笔记是拍给谁看的，再从这次拍摄里挑一个最具体的点切入，像跟熟人说话一样把事说明白。关键词只用来理解账号定位，不要堆进正文。写你看到的、你判断的、你不太满意的，别写正确的废话。",
+    "regenerate": "信息不变，换一个开头方式和切入角度重写；句式和节奏不要跟上一条重复。",
+    "natural": "把书面语改成日常说话，句子长短拉开，删掉客套话、总结句和夸张形容，保留所有真实信息。",
 }
+
+# 人味约束单独放在代码里，不随用户提示词覆盖而失效。
+COPY_HUMAN_VOICE_RULES = """真人语感要求（必须遵守）：
+1. 句子长短必须拉开：至少有一句不超过 10 个字，至少有一句超过 30 个字；不要每段字数相近。
+2. 不用排比和对仗，不用"不是……而是……""既……又……"这类对称句式。
+3. 结尾不升华、不总结、不喊口号、不反问，停在一个具体动作、一句实话或一个画面上就行。
+4. 少用抽象大词：质感、氛围感、情绪价值、治愈、记录、定格、拿捏、高级感、满满的、值得被记住。
+5. 正文至少要有两个只有这次拍摄才会出现的具体细节（谁做了什么、说了什么、现场什么状况、改了几次）。没有真实依据时只写对画面的观察，不要编客户经历和效果。
+6. 标点可以口语化：允许逗号连成一长句、允许破折号、允许句末不打句号，不要每句都收得整整齐齐。
+7. 标题不用疑问句套路人，不堆 emoji，不用"｜"硬拼关键词。
+8. 禁止这些腔调：你会发现、说到底、稳稳接住、这才是……该有的样子、狠狠、绝了、谁懂啊、姐妹们冲、拿捏住了。"""
+
+COPY_SAMPLES_LIMIT = 5
+COPY_SAMPLE_MAX_CHARS = 2000
 
 
 def get_copy_prompts(profile_dir: str | None = None) -> dict[str, str]:
     saved = db_get_setting(f"copy_prompts:{profile_dir or active_profile_dir()}", {})
     return {key: str(saved.get(key) or value) for key, value in DEFAULT_COPY_PROMPTS.items()} if isinstance(saved, dict) else dict(DEFAULT_COPY_PROMPTS)
+
+
+def get_copy_samples(profile_dir: str | None = None) -> list[str]:
+    raw = db_get_setting(f"copy_samples:{profile_dir or active_profile_dir()}", [])
+    if not isinstance(raw, list):
+        return []
+    samples = [str(item).strip()[:COPY_SAMPLE_MAX_CHARS] for item in raw]
+    return [item for item in samples if item][:COPY_SAMPLES_LIMIT]
+
+
+def save_copy_samples(profile_dir: str, samples: Any) -> list[str]:
+    if not isinstance(samples, list):
+        raise PublishError("风格样本格式无效")
+    cleaned = []
+    for item in samples[:COPY_SAMPLES_LIMIT]:
+        text = str(item or "").strip()[:COPY_SAMPLE_MAX_CHARS]
+        if text:
+            cleaned.append(text)
+    db_set_setting(f"copy_samples:{profile_dir}", cleaned)
+    return cleaned
+
+
+def copy_samples_block(profile_dir: str | None = None) -> str:
+    samples = get_copy_samples(profile_dir)
+    if not samples:
+        return "【本人以往文案样本】尚未填写。按下面的语感要求写，不要套用任何小红书模板。"
+    joined = "\n\n---\n\n".join(samples)
+    return "【本人以往真实文案（只模仿语气、用词和断句习惯；不要复用其中的人、事、地点和数据）】\n" + joined
+
+
+FIXED_TEMPLATE_DEFAULT = {
+    "enabled": False,
+    "title_prefix": "27届艺考生",
+    "content": "艺路顺风",
+    "tags": ["北京舞蹈艺考照", "表演生艺考照", "27届艺考照", "艺考照", "艺考妆造", "艺考妆",
+             "舞蹈生艺考照", "北京艺考照", "艺考证件照", "艺考录制"],
+}
+FIXED_TEMPLATE_SEPARATOR = "×"
+FOLDER_DATE_PREFIX = re.compile(r"^\d{2,4}[.\-年]\d{1,2}(?:[.\-月]\d{1,2})?[日]?[-_\s]*")
+
+
+def get_fixed_template() -> dict[str, Any]:
+    saved = db_get_setting("fixed_template", {})
+    merged = dict(FIXED_TEMPLATE_DEFAULT)
+    if isinstance(saved, dict):
+        merged["enabled"] = bool(saved.get("enabled", merged["enabled"]))
+        for key in ("title_prefix", "content"):
+            value = str(saved.get(key) or "").strip()
+            if value:
+                merged[key] = value[:40]
+        tags = saved.get("tags")
+        if isinstance(tags, list):
+            cleaned = [str(item).strip().lstrip("#") for item in tags if str(item).strip()]
+            if cleaned:
+                merged["tags"] = cleaned[:10]
+    return merged
+
+
+def save_fixed_template(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise PublishError("固定模板设置无效")
+    merged = get_fixed_template()
+    if "enabled" in raw:
+        merged["enabled"] = bool(raw["enabled"])
+    for key in ("title_prefix", "content"):
+        if key in raw:
+            merged[key] = str(raw.get(key) or "").strip()[:40]
+    if "tags" in raw:
+        tags = raw.get("tags")
+        if isinstance(tags, str):
+            tags = tags.replace("，", ",").replace("、", ",").split(",")
+        if not isinstance(tags, list):
+            raise PublishError("固定模板话题格式无效")
+        merged["tags"] = [str(item).strip().lstrip("#") for item in tags if str(item).strip()][:10]
+    if not merged["title_prefix"]:
+        raise PublishError("固定模板的标题前缀不能为空")
+    if not merged["content"]:
+        raise PublishError("固定模板的正文不能为空")
+    db_set_setting("fixed_template", merged)
+    return get_fixed_template()
+
+
+def fixed_copy_title(folder_name: str, prefix: str = "") -> str:
+    """标题＝前缀×文件夹名；文件夹名开头的日期会先去掉。"""
+    name = FOLDER_DATE_PREFIX.sub("", str(folder_name or "").strip()).strip(" -_")
+    prefix = str(prefix or get_fixed_template()["title_prefix"]).strip()
+    if not name:
+        return prefix[:20]
+    return f"{prefix}{FIXED_TEMPLATE_SEPARATOR}{name}"[:20]
+
+
+def build_fixed_copy(folder_name: str, template: dict[str, Any] | None = None) -> dict[str, Any]:
+    template = template or get_fixed_template()
+    return {
+        "title": fixed_copy_title(folder_name, template["title_prefix"]),
+        "content": template["content"],
+        "tags": list(template["tags"]),
+        "style": "professional",
+        "style_label": "固定模板",
+        "ai_used": False,
+        "engine": "fixed-template",
+    }
 
 
 def save_manual_profile(profile_dir: str, values: dict[str, Any]) -> dict[str, Any]:
@@ -2245,23 +2354,23 @@ def generate_deepseek_copy(payload: dict[str, Any]) -> dict[str, Any] | None:
     style = payload.get("style") or "professional"
     style_hint = COPY_STYLE_HINTS.get(style)
     prompt = f"""
-请为小红书账号生成一条新的图文文案，每次换一种表达和切入角度。
+写一条小红书图文笔记，就当是你自己今天本来会发的那条。每次换一种开头和切入角度。
 {get_copy_prompts(payload.get('profile_dir'))['generate']}
 {get_copy_prompts(payload.get('profile_dir'))['regenerate'] if payload.get('previous_title') else ''}
 {profile_prompt_block(payload.get('profile_dir'))}
-要求：标题不超过20字；正文120-260字，口语自然，不夸大，不虚构拍摄经历或画面细节。
-先结合账号定位和目标受众，理解他们在该摄影场景中的真实需求与顾虑，选择一个具体角度自然表达；只使用已提供的事实，不凭空补充客户经历、效果或行业数据。
-不要生成或返回话题；话题只由用户明确填写或选定的模板决定。严格输出JSON：{{"title":"...","content":"..."}}。
-只参考出镜人和用户备注；不要附加素材关键词、文件夹日期/编号、专辑或地点等管理信息。
+{copy_samples_block(payload.get('profile_dir'))}
+{COPY_HUMAN_VOICE_RULES}
+硬性约束：标题不超过20字；正文120-260字；只使用已提供的事实，不凭空补充客户经历、效果或行业数据；不要生成或返回话题，话题由用户单独填写；不要附加素材关键词、文件夹日期/编号、专辑或地点等管理信息；不虚构拍摄经历或画面细节。
 风格：{COPY_STYLES.get(style, COPY_STYLES['professional'])}
 {f'写作切入：{style_hint}' if style_hint else ''}
 出镜人：{payload.get('model_name') or '未提供'}
 用户拍摄备注：{payload.get('notes') or '未提供'}
 近期已用文案（仅用于避开重复角度，不作为本次拍摄事实）：{json.dumps(payload.get('recent_copies') or [], ensure_ascii=False)[:14000]}
 上次标题（本次请使用不同表达）：{str(payload.get('previous_title') or '')[:100]}
+严格输出JSON：{{"title":"...","content":"..."}}。
 """.strip()
     try:
-        parsed = call_deepseek_json("你是中文摄影文案编辑，只根据已知事实写作，输出JSON。", prompt,
+        parsed = call_deepseek_json("你在替账号主理人本人写笔记。你就是长期拍这类照片的人，说话有自己的习惯，不是代运营，也不是文案编辑。只根据已知事实写作，输出JSON。", prompt,
                                     timeout=90, profile_dir=profile_dir,
                                     model=str(payload.get("deepseek_model") or "") or None, strict=True)
         return _validated_copy(parsed, payload, model_config)
@@ -2282,15 +2391,17 @@ def polish_copy(payload: dict[str, Any]) -> dict[str, Any]:
         deepseek_model_override=str(payload.get("deepseek_model") or "") or None,
     )
     prompt = f"""
-润色下面当前正在编辑的标题和正文，使表达更自然、口语化，减少套话和夸张形容。
+润色下面当前正在编辑的标题和正文，改成本人平时说话的样子，删掉套话和夸张形容。
 {get_copy_prompts(payload.get('profile_dir'))['natural']}
+{COPY_HUMAN_VOICE_RULES}
 保持原意、人物、主题和所有真实信息；不增加拍摄细节、地点、日期或经历。
 删除“这组素材关键词”“专辑：…；地点：…”等自动附加的管理元数据段落。
 标题不超过20字，正文不超过1000字。只返回JSON：{{"title":"...","content":"..."}}。
 {profile_prompt_block(payload.get('profile_dir'))}
+{copy_samples_block(payload.get('profile_dir'))}
 当前文案（JSON数据）：{json.dumps({'title':title, 'content':content}, ensure_ascii=False)}
 """.strip()
-    parsed = call_deepseek_json("你是中文文案编辑。只润色给定文案，输出JSON。", prompt,
+    parsed = call_deepseek_json("你在替账号主理人本人改稿，只调整语气和断句，不改事实。输出JSON。", prompt,
                                 timeout=90, profile_dir=profile_dir,
                                 model=str(payload.get("deepseek_model") or "") or None, strict=True)
     return _validated_copy(parsed, {**payload, "polish":True}, model_config)
@@ -2610,6 +2721,39 @@ def bridge_client(profile_dir: str | None = None) -> str:
     return str(db_get_setting(f"profile_bridge_client:{profile_dir or active_profile_dir()}", "") or "")
 
 
+def _adopt_unbound_client(profile_dir: str) -> str:
+    """接管唯一一个没被别的 Chrome 资料绑定的在线扩展实例。
+
+    扩展被重新加载后实例 ID 会变，用户不应该为此重新走一遍配对流程：
+    只要当前在线的扩展里只有一个还没归属到任何资料，就直接认给它并落库。
+    同时在线多个未归属扩展时不做猜测，交给上层提示用户。
+    """
+    try:
+        live = (browser_profiles.control("ping_server") or {}).get("clients") or []
+    except Exception:
+        return ""
+    if not isinstance(live, list) or not live:
+        return ""
+    with db_connection() as db:
+        bound = {
+            json.loads(row[0])
+            for row in db.execute(
+                "SELECT value FROM settings WHERE key LIKE 'profile_bridge_client:%'"
+            ).fetchall()
+            if row[0]
+        }
+    unbound = [c for c in (str(x) for x in live) if c and c not in bound]
+    if len(unbound) != 1:
+        return ""
+    client = unbound[0]
+    try:
+        browser_profiles.select(client)
+    except Exception:
+        return ""
+    db_set_setting(f"profile_bridge_client:{profile_dir}", client)
+    return client
+
+
 def manual_pending(profile_dir: str | None = None) -> dict[str, Any] | None:
     value = db_get_setting(f"manual_pending:{profile_dir or active_profile_dir()}")
     return value if isinstance(value, dict) and value.get("history_id") else None
@@ -2667,7 +2811,7 @@ def sync_publishing_resources(profile_dir: str) -> dict[str, Any]:
         return saved
 
 
-def _select_profile_connection(profile_dir: str | None = None) -> tuple[str, bool]:
+def _select_profile_connection(profile_dir: str | None = None, *, allow_pair: bool = False) -> tuple[str, bool]:
     """Return ``(client_id, bound)`` for the target profile.
 
     ``bound`` is False only when the profile has no stored extension binding
@@ -2675,12 +2819,35 @@ def _select_profile_connection(profile_dir: str | None = None) -> tuple[str, boo
     connection as proof of that profile's browser or account.
     """
     target_profile = str(profile_dir or active_profile_dir())
+    try:
+        status = browser_profiles.ensure_server(XHS_SKILL_DIR) or {}
+    except Exception:
+        status = {}
     client = bridge_client(target_profile)
     if client:
         try:
             browser_profiles.select(client)
             return client, True
         except Exception:
+            # 扩展被重新加载/删除后实例 ID 会变，旧绑定必然连不上。
+            # 当前活动的用户资料可以自动重新配对并落库，避免每次都判“没有连接”。
+            stored_alive = False
+            try:
+                live = (browser_profiles.control("ping_server") or {}).get("clients") or []
+                stored_alive = client in live
+            except Exception:
+                pass
+            if not stored_alive:
+                adopted = _adopt_unbound_client(target_profile)
+                if adopted:
+                    return adopted, True
+            if not stored_alive and allow_pair and target_profile == active_profile_dir():
+                try:
+                    client = browser_profiles.pair(target_profile, XHS_SKILL_DIR, seconds=25)
+                    db_set_setting(f"profile_bridge_client:{target_profile}", client)
+                    return client, True
+                except Exception:
+                    pass
             # Never borrow another Chrome profile's extension when this profile
             # owns a binding: doing so silently read or wrote a different
             # Xiaohongshu account under the selected profile.
@@ -2695,9 +2862,21 @@ def _select_profile_connection(profile_dir: str | None = None) -> tuple[str, boo
     # to another profile would silently cross account boundaries.
     selection_error: Exception = RuntimeError("这个 Chrome 用户资料尚未绑定扩展，请先切换/连接账号")
     if target_profile == active_profile_dir():
+        # 用户在本机已经选中的那个扩展实例就是答案：同时开着多个用户资料时，
+        # 不能再靠“只有一个在线实例”来猜，也不能让他重新配一次。
+        live = [str(item) for item in (status.get("clients") or [])]
+        chosen = str(status.get("selected_client") or "")
+        if chosen and chosen in live:
+            try:
+                browser_profiles.select(chosen)
+                db_set_setting(f"profile_bridge_client:{target_profile}", chosen)
+                return chosen, True
+            except Exception:
+                pass
         try:
             current = browser_profiles.reuse_single_connection(XHS_SKILL_DIR)
             if current is not None:
+                db_set_setting(f"profile_bridge_client:{target_profile}", current)
                 return current, False
         except Exception as exc:
             selection_error = exc
@@ -2716,13 +2895,14 @@ def switch_chrome_profile(profile_dir: str, *, allow_pair: bool = True) -> dict[
     with BROWSER_LOCK:
         try:
             browser_profiles.ensure_server(XHS_SKILL_DIR)
+            paired = False
             try:
                 client, bound = _select_profile_connection(profile_dir)
             except Exception:
                 if not allow_pair:
                     raise PublishError(f"Chrome「{profile_dir}」未连接，请在工作台连接该账号后继续")
                 client = browser_profiles.pair(profile_dir, XHS_SKILL_DIR)
-                db_set_setting(f"profile_bridge_client:{profile_dir}", client)
+                paired = True
                 bound = True
             # Verify through the target connection before changing the UI account.
             identity = read_connected_identity(XHS_SKILL_DIR)
@@ -2739,6 +2919,9 @@ def switch_chrome_profile(profile_dir: str, *, allow_pair: bool = True) -> dict[
                 except Exception:
                     pass
             raise PublishError(str(exc)) from None
+        # 只有账号核对通过才落库，避免把一个没登录的用户资料记成已绑定。
+        if paired:
+            db_set_setting(f"profile_bridge_client:{profile_dir}", client)
         db_set_setting("active_chrome_profile", profile_dir)
         db_set_setting(f"account_identity:{profile_dir}", {**identity, "checked_at": now_iso(), "live": True})
     return {"ready": True, "profile": profile_dir, "login": {"ok": True}, "client": client}
@@ -3010,6 +3193,38 @@ def submit_manual_pending(history_id: int, payload: dict[str, Any]) -> dict[str,
         return result
 
 
+def force_click_publish(profile: str, history_id: int) -> dict[str, Any]:
+    """用户确认差异可以忽略后，直接在他已经填好的页面上点发布。"""
+    with BROWSER_LOCK:
+        pending = manual_pending(profile) or {}
+        if pending.get("history_id") != history_id:
+            raise PublishError("当前账号没有对应的待提交页面，请重新填入发布页后再试")
+        identity = account_identity(profile)
+        if not identity.get("user_id"):
+            raise PublishError("请先刷新账号资料确认当前登录的小红书账号")
+        check_task_identity({"expected_user_id": identity.get("user_id")})
+        with db_connection() as db:
+            row = db.execute(
+                "SELECT status FROM publish_history WHERE id=? AND profile_dir=?", (history_id, profile)
+            ).fetchone()
+            if not row or row[0] != "prefilled":
+                raise PublishError("这条记录已经提交过或状态已变化，请到笔记管理核对")
+            claimed = db.execute(
+                "UPDATE publish_history SET status='submitting' WHERE id=? AND profile_dir=? AND status='prefilled'",
+                (history_id, profile),
+            ).rowcount
+        if not claimed:
+            raise PublishError("这条记录已有提交尝试，请到笔记管理核对")
+        try:
+            result = click_publish(history_id)
+        except Exception:
+            update_history_status(history_id, "unknown")
+            raise
+    if result["ok"]:
+        clear_manual_pending(history_id, profile)
+    return result
+
+
 def submit_publish(payload: dict[str, Any]) -> dict[str, Any]:
     """Fill the XHS publish page and submit it in one synchronous browser session."""
     profile = str(payload.get("profile_dir") or active_profile_dir())
@@ -3075,6 +3290,17 @@ def submit_publish(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
 
+def title_matches(expected: str, observed: str) -> bool:
+    """标题比对：忽略空白，允许平台卡片把长标题截断。"""
+    a = re.sub(r"\s+", "", str(expected or ""))
+    b = re.sub(r"\s+", "", str(observed or ""))
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return (len(b) >= 8 and a.startswith(b)) or (len(a) >= 8 and b.startswith(a))
+
+
 def verify_history_published(history_id: int, reference_time: str | None = None) -> dict[str, Any]:
     """Read the creator note manager and archive only after a unique published receipt."""
     with db_connection() as db:
@@ -3096,7 +3322,12 @@ def verify_history_published(history_id: int, reference_time: str | None = None)
             live_identity = read_connected_identity(XHS_SKILL_DIR)
             if live_identity.get("status") != "verified" or live_identity.get("user_id") != expected_identity["user_id"]:
                 raise PublishError("当前小红书账号与这条记录不一致或登录已失效，已停止核验")
-        from publish_checks import match_receipt, read_management
+        from publish_checks import match_receipt, read_latest_note, read_management
+        latest = None
+        try:
+            latest = read_latest_note(XHS_SKILL_DIR)
+        except Exception:
+            latest = None
         receipt = match_receipt(
             read_management(XHS_SKILL_DIR),
             {
@@ -3106,6 +3337,11 @@ def verify_history_published(history_id: int, reference_time: str | None = None)
                 "visibility": item.get("visibility") or "公开可见",
             },
         )
+        # The home page 「最新笔记」 only proves that *a* note with this title
+        # exists. Fixed templates repeat the same title across clients, so it is
+        # never used to prove this submission. It may only explain a mismatch.
+        if latest and title_matches(item["title"], latest.get("title")) and receipt.get("status") == "unconfirmed":
+            receipt = {**receipt, "reason": (receipt.get("reason") or "") + "；首页最新笔记同标题，但管理列表无法唯一定位，需人工核对"}
     status = str(receipt.get("status") or "unconfirmed")
     if status in {"published", "reviewing", "scheduled", "rejected"}:
         update_history_status(history_id, status)
@@ -3124,6 +3360,8 @@ def update_history_status(history_id: int, status: str) -> None:
             (status, now_iso() if status == "published" else None, int(history_id)),
         )
         db.commit()
+    # 只有平台作品管理明确显示「已发布」才标注素材。已接收、审核中、定时待发、
+    # 结果不明都还不能证明公开可见，改名会把素材从可补发范围里错误地拿掉。
     if status == "published":
         try:
             archive_history(history_id)
@@ -3327,6 +3565,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == "/api/accounts/login/status":
+            json_response(self, account_login_status())
+            return
         if path == '/api/distribution':
             profile=urllib.parse.parse_qs(parsed.query).get('profile_dir',[active_profile_dir()])[0]
             service,plans=distribution_services()
@@ -3359,8 +3600,48 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if path == "/api/pair-status":
+            token = urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
+            connected, client = False, ""
+            if re.fullmatch(r"[a-f0-9]{32}", token):
+                try:
+                    status = browser_profiles.control("pair_status", token=token)
+                    client = str(status.get("client_id") or "")
+                    connected = bool(client)
+                except Exception:
+                    connected = False
+            json_response(self, {"connected": connected, "client_id": client})
+            return
         if path == "/bridge-pair":
-            body = "<!doctype html><meta charset='utf-8'><title>连接 Chrome 账号</title><h1>正在连接此 Chrome 用户资料</h1><p>连接成功后可关闭此页。如果一直未连接，请在此用户资料的 chrome://extensions 中重新加载新版 XHS Bridge，再回软件重试。</p>".encode()
+            body = """<!doctype html><meta charset='utf-8'><title>连接 Chrome 账号</title>
+<style>body{font:15px/1.7 -apple-system,"PingFang SC",sans-serif;margin:48px;color:#222}
+h1{font-size:20px;margin:0 0 8px}#state{margin:18px 0;padding:14px 16px;border-radius:10px;background:#f4f6f8}
+p{margin:6px 0;color:#555}.ok{background:#e9f7ee!important;color:#1a7f37}</style>
+<h1 id="title">正在连接此 Chrome 用户资料</h1>
+<div id="state">请保持本页打开，软件正在等待扩展回连。</div>
+<p>连接成功后本页会变成绿色，可以直接关闭。</p>
+<p>如果超过 1 分钟仍为未连接：先确认此窗口中右上角是你自己的 Chrome 账号，再到 chrome://extensions 点一下 XHS Bridge 的「重新加载」，然后回到软件点「连接账号」。软件不会自己反复打开本页。</p>
+<script>
+const token = new URLSearchParams(location.search).get('token') || '';
+const box = document.getElementById('state');
+const started = Date.now();
+async function poll() {
+  try {
+    const r = await fetch('/api/pair-status?token=' + encodeURIComponent(token), {cache: 'no-store'});
+    const d = await r.json();
+    if (d.connected) {
+      document.getElementById('title').textContent = '已连接，可以关闭本页';
+      box.className = 'ok';
+      box.textContent = '这个 Chrome 用户资料已经连上软件，请回到软件继续。';
+      clearInterval(timer);
+      return;
+    }
+    box.textContent = '等待扩展回连…（' + Math.round((Date.now() - started) / 1000) + ' 秒）';
+  } catch (e) {}
+}
+poll();
+const timer = setInterval(poll, 1000);
+</script>""".encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -3376,6 +3657,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "config": {
                         "root_path": root_path,
+                        "folder_order": folder_order_mode(),
                         "default_album": db_get_setting("default_album", ""),
                         "manual_albums": db_get_setting("manual_albums", []),
                         "default_location": db_get_setting("default_location", ""),
@@ -3404,6 +3686,7 @@ class Handler(BaseHTTPRequestHandler):
                         "publish_mode": db_get_setting("publish_mode", "scheduled"),
                         "original_enabled": db_get_setting("original_enabled", True),
                         "copy_engine": db_get_setting("copy_engine", "auto"),
+                        "fixed_template": get_fixed_template(),
                         "moments_tag": db_get_setting("moments_tag", ""),
                         "editor_app_path": db_get_setting("editor_app_path", ""),
                         "deepseek_model": db_get_setting("deepseek_model", "deepseek-v4-pro"),
@@ -3473,7 +3756,7 @@ class Handler(BaseHTTPRequestHandler):
             with BROWSER_LOCK:
                 profile_dir = urllib.parse.parse_qs(parsed.query).get("profile_dir", [active_profile_dir()])[0]
                 data = {"ok": True, "profile": get_account_profile(profile_dir), "profile_dir": profile_dir,
-                        "prompts": get_copy_prompts(profile_dir)}
+                        "prompts": get_copy_prompts(profile_dir), "samples": get_copy_samples(profile_dir)}
             json_response(self, data)
             return
         if path == "/api/logo/library":
@@ -3619,8 +3902,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path.startswith('/api/distribution/') or path.startswith('/api/vision/'):
             payload=read_json(self);app=sys.modules[__name__]
-            profile=str(payload.get('profile_dir') or active_profile_dir())
+            profile=require_active_profile(payload)
             service,plans=distribution_services()
+            if payload.get('id'):
+                matched=service.snapshot(batch_id=payload['id'])['batches']
+                if not matched or matched[0]['profile']!=profile:
+                    raise ValueError('分发任务不属于当前账号，请刷新后重试')
             action=path.rsplit('/',1)[-1]
             if path.startswith('/api/vision/'):
                 if action=='save':result={'vision':vision_service.save(app,payload)}
@@ -3628,6 +3915,12 @@ class Handler(BaseHTTPRequestHandler):
                 elif action=='generate':result={'copy':vision_service.generate(app,payload)}
                 else:raise ValueError('未知识图操作')
             elif action=='create':result=service.create(payload)
+            elif action=='build-many':
+                require_active_profile(payload)
+                result=plans.build_many(profile,payload.get('config') or {},payload.get('count',15))
+            elif action=='approve-many':
+                require_active_profile(payload)
+                result=service.approve_many(profile,payload.get('ids'))
             elif action=='resume':result=service.resume(payload['id'],payload.get('remaining_only') is True)
             elif action=='cancel':result=service.cancel(payload['id'])
             elif action=='resolve':result=service.resolve(payload)
@@ -3635,6 +3928,11 @@ class Handler(BaseHTTPRequestHandler):
             elif action=='plan-save':result={'plan':plans.save(profile,payload.get('config') or {})}
             elif action=='plan-enable':result={'plan':plans.enabled(profile,payload.get('enabled') is True)}
             elif action=='plan-build':result=plans.build(profile)
+            elif action=='plan-run-once':
+                slot=str(payload.get('slot') or '').strip()
+                if slot and not re.fullmatch(r'\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}',slot):
+                    raise ValueError('单次时段格式应为 YYYY-MM-DD HH:MM，或留空立即执行')
+                result=plans.build_once(profile,slot.replace('T',' ') or None)
             elif action=='persona-research':result=vision_service.research_persona(app,payload)
             elif action=='persona-save':
                 platform=payload.get('platform')
@@ -3658,6 +3956,16 @@ class Handler(BaseHTTPRequestHandler):
             self.import_material_image()
             return
         payload = read_json(self)
+        if path == "/api/copy/fixed":
+            json_response(self, {"ok": True, "fixed_template": save_fixed_template(payload)})
+            return
+        if path == "/api/profile/samples":
+            profile = str(payload.get("profile_dir") or active_profile_dir())
+            if profile != active_profile_dir():
+                raise PublishError("账号已切换，请重新打开账号画像")
+            saved_samples = save_copy_samples(profile, payload.get("samples") or [])
+            json_response(self, {"ok": True, "profile_dir": profile, "samples": saved_samples})
+            return
         if path == "/api/profile/save":
             profile = str(payload.get("profile_dir") or active_profile_dir())
             if profile != active_profile_dir():
@@ -3675,11 +3983,13 @@ class Handler(BaseHTTPRequestHandler):
                     preferred = windows[0]
                     db_set_setting("default_schedule_window", preferred)
             db_set_setting(f"copy_prompts:{profile}", saved)
+            samples = save_copy_samples(profile, payload["samples"]) if "samples" in payload else get_copy_samples(profile)
             json_response(self, {
                 "ok": True,
                 "profile_dir": profile,
                 "profile": result,
                 "prompts": saved,
+                "samples": samples,
                 "schedule_windows": db_get_setting("schedule_windows", []),
                 "default_schedule_window": db_get_setting("default_schedule_window", ""),
             })
@@ -3722,6 +4032,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise PublishError("后台任务已切换账号，请刷新后再保存当前账号设置")
             if "original_enabled" in payload and type(payload["original_enabled"]) is not bool:
                 raise ValueError("原创声明设置必须为布尔值")
+            if "folder_order" in payload:
+                order = str(payload.get("folder_order") or "").strip()
+                payload["folder_order"] = FOLDER_ORDER_LATEST if order == FOLDER_ORDER_LATEST else FOLDER_ORDER_SEQUENTIAL
             schedule_windows = None
             if "schedule_windows" in payload:
                 schedule_windows = normalize_schedule_windows(payload.get("schedule_windows"))
@@ -3805,6 +4118,7 @@ class Handler(BaseHTTPRequestHandler):
                 "text_base_url",
                 "pptoken_model",
                 "moments_tag",
+                "folder_order",
             ):
                 if key in payload:
                     db_set_setting(key, payload[key])
@@ -4013,8 +4327,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/scan":
             root = payload.get("root_path") or db_get_setting("root_path", "")
-            candidates = scan_folders(root)
-            json_response(self, {"ok": True, "items": [asdict(c) for c in candidates[:80]]})
+            mode = str(payload.get("folder_order") or folder_order_mode())
+            profile = str(payload.get("profile_dir") or active_profile_dir())
+            targets = payload.get("targets") or ["xhs"]
+            candidates = scan_folders(root, targets, profile=profile)
+            total = len(candidates)
+            if mode == FOLDER_ORDER_LATEST:
+                candidates.sort(key=lambda c: c.latest_mtime, reverse=True)
+            json_response(self, {
+                "ok": True,
+                "folder_order": mode,
+                "exhausted": mode == FOLDER_ORDER_LATEST and total > 0 and not candidates,
+                "items": [asdict(c) for c in candidates[:80]],
+            })
             return
         if path == "/api/hot/open":
             profile = str(payload.get("profile_dir") or "")
@@ -4030,9 +4355,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/recommend":
             root = payload.get("root_path") or db_get_setting("root_path", "")
-            candidates = scan_folders(root)
+            mode = str(payload.get("folder_order") or folder_order_mode())
+            profile = str(payload.get("profile_dir") or active_profile_dir())
+            scanned = scan_folders(root, payload.get("targets") or ["xhs"], profile=profile)
+            candidates = sorted(scanned, key=lambda c: -c.latest_mtime) if mode == FOLDER_ORDER_LATEST else scanned
             if not candidates:
-                error_response(self, "没有找到包含图片的素材文件夹", 404)
+                error_response(
+                    self,
+                    FOLDER_ORDER_LATEST_EMPTY if scanned else "没有找到包含图片的素材文件夹",
+                    404,
+                )
                 return
             candidate = candidates[0]
             data = asdict(candidate)
@@ -4312,6 +4644,21 @@ class Handler(BaseHTTPRequestHandler):
                 BROWSER_LOCK.release()
             json_response(self, result)
             return
+        if path == "/api/accounts/login":
+            # 打开官方登录页并开始监听；登录完成后前端轮询 status 自动绑定
+            if not BROWSER_LOCK.acquire(blocking=False):
+                error_response(self, "浏览器正在处理任务，请稍后再开始登录", 409)
+                return
+            try:
+                result = open_account_login_page()
+            finally:
+                BROWSER_LOCK.release()
+            json_response(self, result)
+            return
+        if path == "/api/accounts/login/cancel":
+            cancel_account_login()
+            json_response(self, {"ok": True})
+            return
         if path == "/api/accounts/switch":
             profile_dir = str(payload.get("profile") or "").strip()
             previous_profile = active_profile_dir()
@@ -4438,6 +4785,45 @@ class Handler(BaseHTTPRequestHandler):
                     502,
                 )
             return
+        if path == "/api/xhs/click-publish-ignore":
+            # 用户看过差异、选择忽略，由软件直接点发布
+            profile = require_active_profile(payload)
+            history_id = int(payload.get("history_id") or 0)
+            if history_id <= 0:
+                error_response(self, "缺少有效的历史记录 ID", 400)
+                return
+            result = force_click_publish(profile, history_id)
+            if result["ok"]:
+                json_response(self, {"ok": True, "submitted": True, "history_id": history_id,
+                                     "confirmation": result.get("confirmation") or {}})
+            else:
+                error_response(
+                    self,
+                    (result.get("message")
+                     or (result.get("result") or {}).get("stderr")
+                     or (result.get("result") or {}).get("stdout")
+                     or "点击发布失败")[:300],
+                    502,
+                )
+            return
+        if path == "/api/history/mark-published":
+            # 你在官方页面亲眼确认已发布，但软件没匹配到时，允许人工标注一次
+            profile = require_active_profile(payload)
+            item_id = int(payload.get("id") or 0)
+            with db_connection() as db:
+                row = db.execute(
+                    "SELECT status, profile_dir FROM publish_history WHERE id=?", (item_id,)
+                ).fetchone()
+            if not row or row[1] != profile:
+                raise ValueError("记录不存在或不属于当前账号")
+            if row[0] not in ("prefilled", "unknown", "accepted", "scheduled", "reviewing"):
+                raise ValueError("这条记录已经是其他状态，无需标注")
+            update_history_status(item_id, "published")
+            clear_manual_pending(item_id, profile)
+            with db_connection() as db:
+                saved = db.execute("SELECT archive_result FROM publish_history WHERE id=?", (item_id,)).fetchone()
+            json_response(self, {"ok": True, "status": "published", "archive_result": saved[0] if saved else ""})
+            return
         if path == "/api/history/confirm":
             profile = require_active_profile(payload)
             item_id = int(payload.get("id"))
@@ -4503,7 +4889,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/automation/enable":
             engine.set_enabled(profile, bool(payload.get("enabled")))
         elif path == "/api/automation/build":
-            engine.build_batch(profile, payload.get("limit", 10))
+            engine.build_batch(profile, payload.get("limit", 10), preview=True)
         elif path == "/api/automation/apply":
             engine.apply_settings(profile)
         elif path == "/api/automation/approve":
@@ -4553,6 +4939,7 @@ def distribution_services():
     global DISTRIBUTION,DAILY_PLANS,PLATFORM_PUBLISHER
     with DISTRIBUTION_INIT_LOCK:
         if PLATFORM_PUBLISHER is None:PLATFORM_PUBLISHER=Publisher(sys.modules[__name__])
+        PLATFORM_PUBLISHER.init()
         if DISTRIBUTION is None:
             DISTRIBUTION=DistributionService(sys.modules[__name__],PLATFORM_PUBLISHER)
             DAILY_PLANS=DailyPlans(sys.modules[__name__],DISTRIBUTION)

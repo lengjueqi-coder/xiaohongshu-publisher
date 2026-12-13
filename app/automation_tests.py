@@ -272,6 +272,13 @@ class ContinuousPublishingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publish_checks.validate_state({**state,key:value},payload)
 
+    def test_optional_collection_and_location_treat_empty_as_unset(self):
+        payload={"title":"标题","content":"正文","images":["a"],"album":"","location":"","visibility":"公开可见","original":True,"tags":[]}
+        state={"title":"标题","content":"正文","image_count":1,"visibility":"公开可见","original":True,"rows":[],"risky":False,"album":None,"location":None}
+        publish_checks.validate_state(state,payload)
+        with self.assertRaisesRegex(ValueError,"合集"):
+            publish_checks.validate_state({**state,"album":"演员资料照"},payload)
+
     def test_active_plan_blocks_updates(self):
         self.save();self.bind();self.engine.set_enabled("Default",True)
         self.assertIn("自动发布",server.update_install_block_reason())

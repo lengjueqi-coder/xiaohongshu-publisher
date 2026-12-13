@@ -119,6 +119,72 @@ class DurableBatches(unittest.TestCase):
         self.pub.prepare.assert_not_called();self.pub.submit.assert_not_called()
         self.assertEqual(self.service.snapshot(batch_id=item['id'])['batches'][0]['state'],'attention')
 
+    def test_manual_batch_approval_only_touches_checked_drafts(self):
+        second_file=self.root/'two.jpg';second_file.write_bytes(b'second original')
+        kept=self.service.create({'request_id':'manual-batch:keep','targets':{'douyin':dict(self.payload)},'paused':True})['batches'][0]
+        other=self.service.create({'request_id':'manual-batch:other','targets':{'douyin':{**self.payload,'files':[str(second_file)]}},'paused':True})['batches'][0]
+        result=self.service.approve_many('profile',[kept['id']])
+        self.assertEqual(result['approved'],1)
+        self.assertEqual(self.service.snapshot(batch_id=kept['id'])['batches'][0]['state'],'queued')
+        self.assertEqual(self.service.snapshot(batch_id=other['id'])['batches'][0]['state'],'paused')
+        with self.assertRaisesRegex(ValueError,'不存在'):
+            self.service.approve_many('profile',[other['id'],'missing-id'])
+        self.assertEqual(self.service.snapshot(batch_id=other['id'])['batches'][0]['state'],'paused')
+
+    def test_approval_rejects_non_batch_tasks_and_keeps_them_paused(self):
+        draft=self.service.create({'request_id':'preview:x','targets':{'douyin':dict(self.payload)},'paused':True})['batches'][0]
+        with self.assertRaisesRegex(ValueError,'手动批量'):
+            self.service.approve_many('profile',[draft['id']])
+        self.assertEqual(self.service.snapshot(batch_id=draft['id'])['batches'][0]['state'],'paused')
+        self.pub.prepare.assert_not_called()
+
+    def test_same_source_bytes_cannot_be_claimed_by_two_batches_and_cancel_releases(self):
+        first=self.create(id='one')
+        with self.assertRaisesRegex(ValueError,'已使用或已预留'):
+            self.service.create({'request_id':'two','targets':{'douyin':dict(self.payload)},'paused':True})
+        self.assertEqual(len(self.service.snapshot('profile')['batches']),1)
+        self.service.cancel(first['id'])
+        again=self.create(id='three')
+        self.assertEqual(again['state'],'paused')
+
+    def test_result_check_never_pulls_a_queued_batch_back(self):
+        item=self.create(paused=False);self.pub.prepare.return_value={'verified':True,'receipt':'token'}
+        self.service.set_step(item['id'],'douyin','submitted')
+        with self.app.db_connection() as db:db.execute("UPDATE distribution_batches SET state='queued' WHERE id=?",(item['id'],))
+        self.service.aggregate(item['id'])
+        self.assertEqual(self.service.snapshot(batch_id=item['id'])['batches'][0]['state'],'queued')
+
+    def test_cross_platform_claim_is_per_platform(self):
+        self.app.require_active_profile=lambda draft:'profile'
+        self.app.account_identity=lambda profile:{'user_id':'xhs-one'}
+        self.app.validate_note_image_count=lambda images,require_one=False:None
+        self.app.freeze_payload=lambda payload,task_dir=None:dict(payload)
+        self.service.create({'request_id':'xhs-only','targets':{'xhs':{'media_type':'image','payload':{'images':[str(self.image)],'title':'标题','content':'正文','tags':[]}}},'paused':True})
+        # Already occupied for 小红书, still available for 抖音.
+        second=self.service.create({'request_id':'douyin-only','targets':{'douyin':dict(self.payload)},'paused':True})['batches'][0]
+        self.assertEqual(second['state'],'paused')
+        with self.assertRaisesRegex(ValueError,'抖音 已使用或已预留'):
+            self.service.create({'request_id':'douyin-twice','targets':{'douyin':dict(self.payload)},'paused':True})
+
+    def test_sync_with_reservation_compares_original_bytes(self):
+        import hashlib,server
+        with self.app.db_connection() as db:init_tables(db)
+        from PIL import Image
+        self.app.require_active_profile=lambda draft:'profile'
+        self.app.account_identity=lambda profile:{'user_id':'xhs-one'}
+        self.app.validate_note_image_count=server.validate_note_image_count
+        self.app.freeze_payload=server.freeze_payload
+        Image.new('RGB',(8,8),'white').save(self.image)
+        original=hashlib.sha256(self.image.read_bytes()).hexdigest()
+        draft={'images':[str(self.image)],'title':'标题','content':'正文','tags':[]}
+        with patch.object(server,'account_setting',side_effect=lambda key,default=None,profile_dir=None:default):
+            result=self.service.create({'request_id':'reserved','sync_from':'xhs',
+                'targets':{'xhs':{'media_type':'image','payload':draft},'douyin':{**self.payload,'files':[str(self.image)]}}},
+                reservation={'hashes':[original],'fingerprint':'fp','folder':str(self.image.parent),'slot':None})
+        self.assertEqual(len(result['batches'][0]['steps']),2)
+        with self.app.db_connection() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM media_claims').fetchone()[0],2)
+
     def test_official_reconciliation_retains_work_id_and_completes_batch(self):
         item=self.create();self.service.set_step(item['id'],'douyin','submitted',receipt='attempt')
         with self.app.db_connection() as db:
@@ -183,6 +249,15 @@ class DailyPlanChecks(unittest.TestCase):
             def active_profile_dir(self):return 'profile'
             def account_setting(self,key,default=None,profile=None):return default
             def profile_prompt_block(self,profile):return 'confirmed persona'
+            def db_get_setting(self,key,default=None):
+                with self.db_connection() as db:
+                    db.execute('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT)')
+                    row=db.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
+                return json.loads(row[0]) if row else default
+            def db_set_setting(self,key,value):
+                with self.db_connection() as db:
+                    db.execute('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT)')
+                    db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(key,json.dumps(value)))
         self.app=App();self.publisher=Mock();self.publisher.binding.return_value={'account_id':'user','account':'test'}
         self.service=DistributionService(self.app,self.publisher);self.plans=DailyPlans(self.app,self.service)
         with self.app.db_connection() as db:db.execute('CREATE TABLE automation_plans(profile_dir TEXT,enabled INTEGER)')
@@ -258,6 +333,45 @@ class DailyPlanChecks(unittest.TestCase):
         self.assertEqual(self.service.snapshot('profile')['batches'],[])
 
     def pub_submit_never(self):self.publisher.submit.assert_not_called()
+
+    def test_single_run_makes_exactly_one_group_and_never_enables_the_plan(self):
+        self.plans.save('profile',{**self.config,'mode':'automatic'})
+        result=self.plans.build_once('profile')
+        self.assertEqual(len(result['batches']),1)
+        self.assertEqual(result['batches'][0]['state'],'queued')
+        self.assertTrue(result['batches'][0]['steps'][0]['payload']['publish_mode']=='immediate')
+        with self.assertRaisesRegex(ValueError,'仍在处理'):
+            self.plans.build_once('profile')
+        self.assertFalse(self.plans.get('profile')['config']['enabled'])
+        self.assertEqual(self.plans.scan('profile'),[])
+
+    def test_single_run_keeps_draft_mode_paused(self):
+        self.plans.save('profile',self.config)
+        result=self.plans.build_once('profile')
+        self.assertEqual(result['batches'][0]['state'],'paused')
+        self.publisher.prepare.assert_not_called()
+
+    def test_single_run_can_repeat_after_the_previous_group_submitted(self):
+        import os
+        self.plans.save('profile',{**self.config,'mode':'automatic'})
+        first=self.plans.build_once('profile')['batches'][0]['id']
+        with self.app.db_connection() as db:
+            db.execute("UPDATE distribution_batches SET state='submitted' WHERE id=?",(first,))
+        second=self.root/'materials'/'two';second.mkdir()
+        f=second/'image.jpg';f.write_bytes(b'image-two');os.utime(f,(time.time()-120,time.time()-120))
+        (second/'发布文案.json').write_text(json.dumps({'title':'测试文案','content':'第二组文案'},ensure_ascii=False))
+        result=self.plans.build_once('profile')
+        self.assertNotEqual(result['batches'][0]['id'],first)
+        self.assertEqual(len(result['batches'][0]['steps']),1)
+
+    def test_single_run_rejects_occupied_or_past_slot(self):
+        from datetime import datetime,timedelta
+        from platform_publishing import TZ
+        self.plans.save('profile',self.config)
+        past=(datetime.now(TZ)-timedelta(hours=3)).strftime('%Y-%m-%d %H:%M')
+        with self.assertRaisesRegex(ValueError,'不可用|提前'):
+            self.plans.build_once('profile',past)
+        self.assertEqual(self.service.snapshot('profile')['batches'],[])
 
 
 class XHSReadbackChecks(unittest.TestCase):

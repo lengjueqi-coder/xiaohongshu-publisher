@@ -54,10 +54,12 @@ def rpc(client, platform, action, **params):
     return response.get('result')
 
 
-def tabs():
+def tabs(only_client=None):
     status = browser_profiles.control('ping_server')
     found = []
     for client in status.get('clients', []):
+        if only_client and only_client != client:
+            continue
         if 'platforms_v1' not in status.get('capabilities', {}).get(client, []):
             continue
         for platform in URLS:

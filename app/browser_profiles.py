@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from websockets.sync.client import connect
@@ -119,8 +120,22 @@ def minimize_window(client=None):
     return control('window_minimize', _client=client)
 
 
+_PAIR_LOCK = threading.Lock()
+_LAST_PAIR = {}
+
+
 def pair(profile, skill_dir, seconds=25):
+    """Open the pairing page at most once per profile per minute.
+
+    反复调用会不断新开 Chrome 窗口，而且旧窗口的 token 也会失效，
+    所以这里先做单飞+冷却，用户看到的窗口数量与实际尝试次数一致。
+    """
     ensure_server(skill_dir)
+    with _PAIR_LOCK:
+        last = _LAST_PAIR.get(profile, 0)
+        if time.monotonic() - last < 60:
+            raise RuntimeError('刚刚已经打开过连接页，请在那个窗口完成连接后再试（同一个 Chrome 用户资料不要重复开窗）')
+        _LAST_PAIR[profile] = time.monotonic()
     result = control('begin_pair')
     token = result.get('token')
     if not token:

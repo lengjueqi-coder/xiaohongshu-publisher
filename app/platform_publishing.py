@@ -9,10 +9,13 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from platform_bridge import Page, URLS, background_session, rpc, tabs
+import browser_profiles
 
 NAMES={'douyin':'抖音','channels':'视频号'}
 TZ=ZoneInfo('Asia/Shanghai')
@@ -36,7 +39,7 @@ def digest(value):
     return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
-def validate(payload, now=None):
+def validate(payload, now=None, *, defer_size=False):
     if not isinstance(payload,dict):raise ValueError('发布内容格式错误')
     extra=set(payload)-FIELDS
     if extra:raise ValueError('尚未支持的发布设置：'+','.join(sorted(extra)))
@@ -87,7 +90,9 @@ def validate(payload, now=None):
         if not isinstance(raw,str):raise ValueError('素材路径无效')
         f=Path(raw).expanduser().resolve()
         if not f.is_file() or f.suffix.lower() not in allowed:raise ValueError('素材不存在或类型不支持：'+f.name)
-        if not 0<f.stat().st_size<=max_bytes:raise ValueError('素材大小不符合平台要求：'+f.name)
+        if not 0<f.stat().st_size<=max_bytes:
+            # 小红书同组分发会先压缩再上传，这里不拦原始大图；压缩后的成品会在入队时再校验。
+            if not defer_size:raise ValueError('素材大小不符合平台要求：'+f.name)
         d['files'].append(str(f))
     mode=d.get('publish_mode','immediate')
     if mode not in ('immediate','scheduled'):raise ValueError('发布方式无效')
@@ -151,37 +156,116 @@ def media_stamp(snapshot):
     return {'images':snapshot.get('media',[]),'video':(snapshot.get('video') or {}).get('src','')}
 
 
+def profile_scope(publisher, profile):
+    """Keep the caller's account group for every nested browser operation."""
+    if callable(getattr(type(publisher), 'for_profile', None)):
+        return publisher.for_profile(profile)
+    return nullcontext()
+
+
 class Publisher:
     def __init__(self, app):
         self.app=app
         self._init_lock=threading.Lock()
         self._ready=False
         self.uploads={}
+        self._profile = ContextVar('publisher_profile', default=None)
+
+    def active_profile(self):
+        getter = getattr(self.app, 'active_profile_dir', None)
+        name = getter() if callable(getter) else ''
+        return name if isinstance(name, str) else ''
+
+    def profile(self):
+        return self._profile.get() or self.active_profile()
+
+    @contextmanager
+    def for_profile(self, profile):
+        if not profile:
+            raise ValueError('分发任务缺少账号组，请重新确认')
+        token = self._profile.set(profile)
+        try:
+            yield
+        finally:
+            self._profile.reset(token)
+
+    def _client(self, profile=None):
+        getter = getattr(self.app, 'bridge_client', None)
+        client = getter(profile or self.profile()) if callable(getter) else ''
+        return client if isinstance(client, str) else ''
+
+    def _tabs(self):
+        client = self._client()
+        return tabs(client) if client else tabs()
+
+    def _upload_key(self, platform, tab):
+        # IDs can be reused after a restart or belong to another account group.
+        profile = self.profile()
+        return (json.dumps([profile, platform]) if profile else platform, tab)
+
+    def _invalidate(self, db, platform):
+        db.execute("""UPDATE platform_receipts SET status='invalidated'
+            WHERE platform=? AND status='verified'
+              AND COALESCE(json_extract(binding,'$.profile_dir'),'')=?""", (platform,self.profile()))
 
     def init(self):
         with self._init_lock:
             if self._ready:return
+            owner = self.active_profile()
             with self.app.db_connection() as db:
+                db.execute('BEGIN IMMEDIATE')
                 db.execute('CREATE TABLE IF NOT EXISTS platform_bindings (platform TEXT PRIMARY KEY, binding TEXT NOT NULL)')
                 db.execute('CREATE TABLE IF NOT EXISTS platform_uploads (platform TEXT NOT NULL, tab_id INTEGER NOT NULL, manifest TEXT NOT NULL, PRIMARY KEY(platform,tab_id))')
                 db.execute('CREATE TABLE IF NOT EXISTS platform_attempts (fingerprint TEXT PRIMARY KEY, receipt TEXT NOT NULL, created_at REAL NOT NULL)')
                 db.execute('CREATE TABLE IF NOT EXISTS platform_receipts (id TEXT PRIMARY KEY, platform TEXT NOT NULL, payload TEXT NOT NULL, binding TEXT NOT NULL, checks TEXT NOT NULL, media TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, message TEXT NOT NULL DEFAULT \'\')')
+                if owner and not db.execute("SELECT 1 FROM sqlite_master WHERE name='platform_profile_bindings'").fetchone():
+                    # Preserve the old table for rollback. Never import it again on a different profile.
+                    db.execute("""CREATE TABLE platform_profile_bindings (
+                        profile TEXT NOT NULL, platform TEXT NOT NULL, binding TEXT NOT NULL,
+                        PRIMARY KEY(profile, platform))""")
+                    db.execute("""INSERT INTO platform_profile_bindings
+                        SELECT ?,platform,json_set(binding,'$.profile_dir',?)
+                        FROM platform_bindings WHERE json_valid(binding)""", (owner, owner))
+                    db.execute("""UPDATE platform_receipts SET binding=json_set(binding,'$.profile_dir',?)
+                        WHERE json_valid(binding) AND json_extract(binding,'$.profile_dir') IS NULL""", (owner,))
                 for platform,tab,manifest in db.execute('SELECT platform,tab_id,manifest FROM platform_uploads'):
                     self.uploads[(platform,tab)]=json.loads(manifest)
             self._ready=True
 
-    def binding(self, platform):
+    def binding(self, platform, profile=None):
         self.init()
-        with self.app.db_connection() as db:row=db.execute('SELECT binding FROM platform_bindings WHERE platform=?',(platform,)).fetchone()
+        profile = profile or self.profile()
+        with self.app.db_connection() as db:
+            if profile:
+                row=db.execute('SELECT binding FROM platform_profile_bindings WHERE profile=? AND platform=?',(profile,platform)).fetchone()
+            else:
+                row=db.execute('SELECT binding FROM platform_bindings WHERE platform=?',(platform,)).fetchone()
         if not row:raise ValueError('请先连接'+NAMES.get(platform,platform)+'官方页面')
-        return json.loads(row[0])
+        binding=json.loads(row[0])
+        if binding.get('profile_dir','')!=profile or binding.get('platform')!=platform:
+            raise ValueError('账号组与平台绑定不一致，请重新连接')
+        client=self._client(profile)
+        if client and client!=binding.get('client_id'):
+            raise ValueError('当前 Chrome 资料与'+NAMES[platform]+'连接不一致，请重新连接该平台')
+        return binding
+
+    def _save_binding(self, db, binding):
+        profile=self.profile()
+        if profile:
+            db.execute('INSERT OR REPLACE INTO platform_profile_bindings VALUES (?,?,?)',
+                       (profile,binding['platform'],json.dumps(binding)))
+        else:
+            db.execute('INSERT OR REPLACE INTO platform_bindings VALUES (?,?)',
+                       (binding['platform'],json.dumps(binding)))
 
     def bind(self, request):
         platform=request.get('platform'); client=request.get('client_id'); tab=request.get('tab_id')
         if platform not in URLS:raise ValueError('平台无效')
-        available=tabs()
+        profile=self.profile()
+        available=self._tabs()
         if not any(t['id']==tab and t['client_id']==client and t['platform']==platform for t in available):raise ValueError('所选官方标签页已失效，请刷新列表')
         binding={'platform':platform,'client_id':client,'tab_id':int(tab)}
+        if profile:binding['profile_dir']=profile
         p=Page(binding);snapshot=p.snapshot()
         for attempt in range(30):
             if snapshot.get('account_id') and snapshot.get('account'):break
@@ -202,10 +286,14 @@ class Publisher:
             raise ValueError('无法识别官方账号，请等待登录完成后重新连接')
         if request.get('expected_account_id') and binding['account_id']!=request['expected_account_id']:
             raise ValueError('新发布页的账号与已绑定账号不同，请检查 Chrome 登录账号')
+        if snapshot.get('risky') or 'login' in snapshot.get('url',''):
+            raise ValueError('请先在官方页面完成登录和验证')
+        if self.profile()!=profile or (self._client() and self._client()!=client):
+            raise ValueError('账号组已切换，请重新连接')
         self.init()
         with self.app.db_connection() as db:
-            db.execute('INSERT OR REPLACE INTO platform_bindings VALUES (?,?)',(platform,json.dumps(binding)))
-            db.execute("UPDATE platform_receipts SET status='invalidated' WHERE platform=? AND status='verified'",(platform,))
+            self._save_binding(db,binding)
+            self._invalidate(db,platform)
         return {'binding':binding,'snapshot':public_snapshot(snapshot)}
 
     def page(self, platform):
@@ -224,8 +312,9 @@ class Publisher:
     def open(self, request):
         platform=request.get('platform');kind=request.get('media_type','image')
         if platform not in URLS or kind not in URLS[platform]:raise ValueError('平台/类型无效')
-        available=tabs();clients=list(dict.fromkeys(t['client_id'] for t in available))
-        client=request.get('client_id') or (clients[0] if len(clients)==1 else '')
+        available=self._tabs();clients=list(dict.fromkeys(t['client_id'] for t in available))
+        client=request.get('client_id') or self._client() or (clients[0] if len(clients)==1 else '')
+        if self._client() and client!=self._client():raise ValueError('请选择当前 Chrome 资料中的官方标签页')
         if not client:raise ValueError('请先选择 Chrome 中的一个官方标签页')
         if platform=='channels':
             try:binding=self.binding(platform)
@@ -252,7 +341,8 @@ class Publisher:
         # Reuse strict media validation without requiring a finished caption.
         checked=validate(dict(platform=platform,media_type=kind,files=files,title='上传',content='',tags=[],declaration=DECLARATIONS[platform][0]))
         page=self.page(platform);snapshot=page.snapshot()
-        old=self.uploads.get((platform,page.tab_id))
+        key=self._upload_key(platform,page.tab_id)
+        old=self.uploads.get(key)
         resume=bool(old and old['files']==checked['files'] and old['stats']==file_stats(checked['files']) and pending_upload(old))
         if not resume and snapshot['ready'] and (snapshot['image_count'] or snapshot.get('video')):raise ValueError('当前官方页面已有素材。请点击“新建发布页”后再上传，避免覆盖现有草稿')
         page.background_input()
@@ -267,8 +357,8 @@ class Publisher:
                     pass
                 time.sleep(.5)
             page.call('files',expression=expr,files=checked['files'])
-            self.uploads[(platform,page.tab_id)]={'files':checked['files'],'stats':file_stats(checked['files']),'media':{},'pending':True}
-            with self.app.db_connection() as db:db.execute('INSERT OR REPLACE INTO platform_uploads VALUES (?,?,?)',(platform,page.tab_id,json.dumps(self.uploads[(platform,page.tab_id)])))
+            self.uploads[key]={'files':checked['files'],'stats':file_stats(checked['files']),'media':{},'pending':True}
+            with self.app.db_connection() as db:db.execute('INSERT OR REPLACE INTO platform_uploads VALUES (?,?,?)',(*key,json.dumps(self.uploads[key])))
         end=time.monotonic()+300
         stable=0;previous=None
         while time.monotonic()<end:
@@ -280,12 +370,12 @@ class Publisher:
             stable=stable+1 if complete and previous==media else 0
             previous=media
             if stable>=3:
-                self.uploads[(platform,page.tab_id)]={'files':checked['files'],'stats':file_stats(checked['files']),'media':media_stamp(s)}
+                self.uploads[key]={'files':checked['files'],'stats':file_stats(checked['files']),'media':media_stamp(s)}
                 binding=self.binding(platform)
                 if s.get('account') and not binding.get('account'):
                     binding['account']=s['account']
-                    with self.app.db_connection() as db:db.execute('UPDATE platform_bindings SET binding=? WHERE platform=?',(json.dumps(binding),platform))
-                with self.app.db_connection() as db:db.execute('INSERT OR REPLACE INTO platform_uploads VALUES (?,?,?)',(platform,page.tab_id,json.dumps(self.uploads[(platform,page.tab_id)])))
+                    with self.app.db_connection() as db:self._save_binding(db,binding)
+                with self.app.db_connection() as db:db.execute('INSERT OR REPLACE INTO platform_uploads VALUES (?,?,?)',(*key,json.dumps(self.uploads[key])))
                 return {'snapshot':public_snapshot(s),'files':checked['files'],'binding':self.binding(platform)}
         raise ValueError('素材上传尚未完成，请查看官方页面；软件不会继续点击发布')
 
@@ -295,7 +385,7 @@ class Publisher:
         before=page.snapshot()
         if not before['ready']:raise ValueError('请先上传素材，等待官方发布表单加载')
         if before['media_type']!=d['media_type']:raise ValueError('官方页面的图文/视频类型与工作台不一致，请新建对应发布页')
-        uploaded=self.uploads.get((platform,page.tab_id))
+        uploaded=self.uploads.get(self._upload_key(platform,page.tab_id))
         if not uploaded or uploaded['files']!=d['files'] or uploaded['stats']!=file_stats(d['files']):
             raise ValueError('素材没有由本工作台核验上传。请新建发布页并通过工作台上传一次')
         if uploaded['media']!=media_stamp(before):raise ValueError('官方页面素材发生变化，请重新上传核验')
@@ -319,8 +409,7 @@ class Publisher:
     def prepare(self, request):
         """Create/upload only when needed, preserving previously verified drafts."""
         d=validate(request);platform=d['platform']
-        try:binding=self.binding(platform)
-        except ValueError:binding=None
+        binding=self.binding(platform)
         ready=False
         if binding:
             self.check_attempt(d,binding)
@@ -331,10 +420,11 @@ class Publisher:
             if page is None:
                 self.open(dict(platform=platform,media_type=d['media_type'],client_id=binding['client_id'],expected_account_id=binding['account_id']))
                 page=self.page(platform)
-            manifest=self.uploads.get((platform,page.tab_id))
+            key=self._upload_key(platform,page.tab_id)
+            manifest=self.uploads.get(key)
             if manifest and manifest['files']==d['files'] and manifest['stats']==file_stats(d['files']) and pending_upload(manifest):
                 self.upload(dict(platform=platform,media_type=d['media_type'],files=d['files']))
-                manifest=self.uploads[(platform,page.tab_id)]
+                manifest=self.uploads[key]
             snapshot=page.snapshot()
             ready=bool(manifest and manifest['files']==d['files'] and manifest['stats']==file_stats(d['files']) and manifest['media']==media_stamp(snapshot))
             if ready and all(c['ok'] for c in compare(d,snapshot,manifest['media'])):
@@ -366,7 +456,7 @@ class Publisher:
     @background_session()
     def verify(self, request):
         d=validate(request);page=self.page(d['platform']);snapshot=page.snapshot()
-        uploaded=self.uploads.get((d['platform'],page.tab_id))
+        uploaded=self.uploads.get(self._upload_key(d['platform'],page.tab_id))
         if not uploaded or uploaded['files']!=d['files'] or uploaded['stats']!=file_stats(d['files']):raise ValueError('素材上传记录失效，请重新上传')
         if d.get('repost_origin')=='external':page.verify_repost_origin()
         checks=compare(d,snapshot,uploaded['media'])
@@ -374,7 +464,7 @@ class Publisher:
         token=uuid.uuid4().hex if ok else ''
         self.init()
         with self.app.db_connection() as db:
-            db.execute("UPDATE platform_receipts SET status='invalidated' WHERE platform=? AND status='verified'",(d['platform'],))
+            self._invalidate(db,d['platform'])
             if ok:
                 db.execute('INSERT INTO platform_receipts (id,platform,payload,binding,checks,media,status,created_at) VALUES (?,?,?,?,?,?,?,?)',(token,d['platform'],json.dumps(d,ensure_ascii=False),json.dumps(self.binding(d['platform'])),json.dumps(checks,ensure_ascii=False),json.dumps(uploaded['media']),'verified',time.time()))
         return {'verified':ok,'receipt':token,'checks':checks,'snapshot':public_snapshot(snapshot)}
@@ -387,8 +477,10 @@ class Publisher:
             row=db.execute('SELECT platform,payload,binding,media,status,created_at FROM platform_receipts WHERE id=?',(token,)).fetchone()
         if not row or row[4]!='verified':raise ValueError('校验凭证已用过或失效，请重新核对；不会自动重试发布')
         if time.time()-row[5]>1800:raise ValueError('校验已超过 30 分钟，请重新核对')
-        d=validate(json.loads(row[1]));binding=json.loads(row[2]);page=self.page(row[0])
-        uploaded=self.uploads.get((d['platform'],page.tab_id))
+        d=validate(json.loads(row[1]));binding=json.loads(row[2])
+        if binding.get('profile_dir','')!=self.profile():raise ValueError('核对凭证属于其他账号组，请重新核对')
+        page=self.page(row[0])
+        uploaded=self.uploads.get(self._upload_key(d['platform'],page.tab_id))
         if not uploaded or uploaded['files']!=d['files'] or uploaded['stats']!=file_stats(d['files']):
             raise ValueError('素材在核对后发生变化，请重新上传核对')
         if self.binding(row[0])!=binding:raise ValueError('连接已变化，请重新核对')
@@ -456,7 +548,9 @@ class Publisher:
     def history(self):
         self.init()
         with self.app.db_connection() as db:
-            rows=db.execute("SELECT id,platform,payload,status,created_at,message FROM platform_receipts WHERE status IN ('submitting','submitted','unknown') ORDER BY created_at DESC LIMIT 50").fetchall()
+            rows=db.execute("""SELECT id,platform,payload,status,created_at,message FROM platform_receipts
+                WHERE status IN ('submitting','submitted','unknown') AND COALESCE(json_extract(binding,'$.profile_dir'),'')=?
+                ORDER BY created_at DESC LIMIT 50""",(self.profile(),)).fetchall()
         return [dict(id=r[0],platform=r[1],title=json.loads(r[2]).get('title',''),status=r[3],created_at=r[4],message=r[5]) for r in rows]
 
     def read_result(self,platform,payload,created_at):
@@ -518,20 +612,103 @@ class Publisher:
         elif re.search('将于|定时|待发表',status_text):state='scheduled';message='已在官方列表找到定时作品：'+text[:500]
         elif re.search('审核中|处理中',status_text):state='submitted';message='官方作品正在审核或处理'
         elif re.search('已发布|发布成功',status_text):state='published';message='官方列表明确显示已发布'
+        elif platform=='douyin' and re.search(r'播放\s*\d|播放量',text):
+            # 抖音作品管理对已发布作品不写「已发布」，但会给出播放/点赞数据；
+            # 审核中的作品没有这些数据。这同样是官方列表的明确结果。
+            state='published';message='抖音作品管理已显示该作品和播放数据'
         else:state='submitted';message='已在官方列表找到对应作品，最终审核状态仍需确认'
         return {'status':state,'message':message,'work_id':row.get('id',''),'url':row.get('url',''),'official_text':text[:1500],'checked_at':time.time()}
 
+    def runtime(self, verify=False):
+        """Passive polls must never open tabs or block behind a long video upload."""
+        self.init()
+        profile=self.profile()
+        client=self._client(profile)
+        try:
+            bridge=browser_profiles.control('ping_server')
+        except Exception:
+            bridge={}
+        clients=bridge.get('clients') or []
+        caps=set((bridge.get('capabilities') or {}).get(client, []))
+        connected=bool(client and client in clients)
+        bridge_state=('ready' if {'platforms_background_v1','xhs_background_tabs'}<=caps else 'reload') if connected else ('offline' if client else 'unpaired')
+        info={'profile_dir':profile,'bridge':bridge_state,'accounts':{},'busy':False}
+        identity=self.app.account_identity(profile)
+        xhs_status='saved' if connected else 'offline'
+        info['accounts']['xhs']={'name':identity.get('nickname',''),
+                                 'key':digest([identity.get('user_id'),client]),
+                                 'state':xhs_status if identity.get('user_id') else 'unbound'}
+        saved={}
+        for platform in NAMES:
+            try:
+                binding=self.binding(platform,profile)
+                saved[platform]=binding
+                status='saved' if binding.get('client_id') in clients else 'offline'
+                info['accounts'][platform]={'name':binding.get('account',''),'state':status,'key':digest(binding)}
+            except ValueError as exc:
+                info['accounts'][platform]={'name':'','state':'unbound','detail':str(exc)}
+        if not verify:
+            return info
+        if not self.app.BROWSER_LOCK.acquire(blocking=False):
+            info['busy']=True
+            return info
+        try:
+            if connected and 'xhs_background_tabs' in caps and identity.get('user_id'):
+                account=info['accounts']['xhs']
+                try:
+                    expression=(Path(__file__).parent/'static'/'account-identity.js').read_text('utf-8')
+                    official=browser_profiles.control('evaluate',_client=client,expression=expression)
+                    if not official.get('logged_in') or not official.get('user_id'):
+                        account['state']='unverified'
+                    elif official.get('user_id')!=identity['user_id']:
+                        account['state']='changed'
+                    else:
+                        account['state']='verified'
+                        account['name']=official.get('nickname') or account['name']
+                except Exception:
+                    account['state']='unverified'
+            for platform,binding in saved.items():
+                account=info['accounts'][platform]
+                if account['state']=='offline':continue
+                try:
+                    snapshot=Page(binding).snapshot(fresh_identity=True)
+                    if snapshot.get('risky') or not snapshot.get('account_id') or 'login' in snapshot.get('url',''):
+                        account['state']='unverified'
+                    elif snapshot.get('account_id')!=binding.get('account_id'):
+                        account['state']='changed'
+                    else:
+                        account['state']='verified'
+                        account['name']=snapshot.get('account') or account['name']
+                except Exception:
+                    account['state']='unverified'
+        finally:
+            self.app.BROWSER_LOCK.release()
+        return info
+
     def handle(self, action, request):
-        with self.app.BROWSER_LOCK:
+        request=dict(request)
+        profile=request.pop('workspace_profile',None) or self.active_profile()
+        if profile!=self.active_profile():
+            raise ValueError('账号组已切换，请刷新当前工作台')
+        if action=='runtime':
+            return self.runtime(request.get('verify') is True)
+        with self.app.BROWSER_LOCK, profile_scope(self,profile) if profile else nullcontext():
+            if profile!=self.active_profile():
+                raise ValueError('账号组已切换，请刷新当前工作台')
             if action in ('xhs-prepare','xhs-submit'):
                 import platform_xhs
                 return (platform_xhs.prepare if action=='xhs-prepare' else platform_xhs.submit)(self.app,request)
             if action=='tabs':
-                available=tabs();self.init()
-                with self.app.db_connection() as db:rows=db.execute('SELECT platform,binding FROM platform_bindings').fetchall()
-                bindings={p:json.loads(raw) for p,raw in rows}
-                bindings={p:b for p,b in bindings.items() if any(t['platform']==p and t['id']==b['tab_id'] and t['client_id']==b['client_id'] for t in available)}
-                return {'tabs':available,'bindings':bindings}
+                available=self._tabs();self.init()
+                bindings={}
+                for platform in NAMES:
+                    try:
+                        binding=self.binding(platform)
+                    except ValueError:
+                        continue
+                    if any(t['platform']==platform and t['id']==binding['tab_id'] and t['client_id']==binding['client_id'] for t in available):
+                        bindings[platform]=binding
+                return {'tabs':available,'bindings':bindings,'profile_dir':profile}
             if action=='bind':return self.bind(request)
             if action=='open':return self.open(request)
             if action=='upload':return self.upload(request)

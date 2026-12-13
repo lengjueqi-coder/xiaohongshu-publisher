@@ -28,11 +28,13 @@ const state = {
   profileRequests: new Set(),
   profileLoadId: 0,
   profilePrompts: new Map(),
+  profileSamples: new Map(),
   viewedGroups: new Set(),
   logo: { enabled: false, path: "", scale: 18, opacity: 100, vpos: 92, hpos: 92 },
   logoLibrary: [],
   aiCopyDefault: (() => { try { return localStorage.getItem("xhs.aiCopy") !== "0"; } catch (_) { return true; } })(),
   aiCopy: true,
+  fixedTemplate: null,
   watermark: { enabled: false, path: "", scale: 120, opacity: 40, tiled: true },
   saveOverlayLocal: false,
   latestUpdate: null,
@@ -672,6 +674,93 @@ function validatePublishImageCount(images) {
   }
 }
 
+const FOLDER_PREVIEW_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7a2 2 0 012-2h5l2 2H19a2 2 0 012 2v9a2 2 0 01-2 2H5.5a2 2 0 01-2-2V7z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>';
+const EXHAUSTED_MATERIAL_MESSAGE = "这些素材都发过了。请先做二次编辑（P图 / 拼图 / 调色）再发新内容，否则平台会把重复素材判成低质量内容。";
+
+function folderBaseName(path) {
+  return String(path || "").replace(/\/+$/, "").split("/").pop() || String(path || "");
+}
+
+// 把"到底选了哪个文件夹"摊开显示：名称 + 完整路径，避免路径被输入框截断
+function renderFolderPreview(id, { path = "", name = "", meta = "", root = "", empty = "尚未选择素材文件夹", hint = "" } = {}) {
+  const el = $(id);
+  if (!el) return;
+  const full = String(path || "").trim();
+  if (!full) {
+    el.className = "folder-preview is-empty";
+    el.innerHTML = `${FOLDER_PREVIEW_ICON}<div class="fp-main"><span class="fp-name">${escapeHtml(empty)}</span>${hint ? `<span class="fp-path">${escapeHtml(hint)}</span>` : ""}</div>`;
+    return;
+  }
+  const rootPath = String(root || "").trim();
+  const rootLine = rootPath && rootPath !== full ? `<span class="fp-path fp-root">素材根目录：${escapeHtml(rootPath)}</span>` : "";
+  el.className = "folder-preview";
+  el.innerHTML = `${FOLDER_PREVIEW_ICON}<div class="fp-main"><span class="fp-name">${escapeHtml(name || folderBaseName(full))}</span>${meta ? `<span class="fp-meta"> · ${escapeHtml(meta)}</span>` : ""}<span class="fp-path">${escapeHtml(full)}</span>${rootLine}</div>`;
+}
+
+function syncMaterialFolderPreview() {
+  const current = state.current;
+  if (!current?.path) {
+    renderFolderPreview("materialFolderPreview", {
+      hint: "点「选择素材文件夹」后，这里会显示文件夹名称和完整路径",
+    });
+    return;
+  }
+  const images = current.selected_images || current.images || [];
+  renderFolderPreview("materialFolderPreview", {
+    path: current.path,
+    name: current.display_name || current.name || folderBaseName(current.path),
+    meta: `${images.length} 张图片`,
+    root: current.materialRoot || "",
+  });
+}
+
+function folderOrderLabel() {
+  return state.folderOrder === "latest" ? "优先最新未发布" : "按文件夹顺序";
+}
+
+function syncBatchFolderPreview() {
+  renderFolderPreview("batchFolderPreview", {
+    path: String($("batchFolderPath")?.value || state.batchRootPath || "").trim(),
+    meta: `批量素材根目录 · ${folderOrderLabel()}`,
+    empty: "尚未选择批量素材文件夹",
+    hint: "点右侧「选择文件夹」后，这里会显示完整路径",
+  });
+}
+
+function syncHostFolderPreview() {
+  renderFolderPreview("hostFolderPreview", {
+    path: String($("host_root_path")?.value || "").trim(),
+    meta: `自动托管素材根目录 · ${folderOrderLabel()}`,
+    empty: "尚未选择自动托管素材文件夹",
+    hint: "点右侧「选择文件夹」后，这里会显示完整路径",
+  });
+}
+
+function applyFolderOrder(value) {
+  const mode = value === "latest" ? "latest" : "sequential";
+  ["folderOrderSelect", "host_folder_order"].forEach((id) => {
+    const el = $(id);
+    if (el && el.value !== mode) el.value = mode;
+  });
+  state.folderOrder = mode;
+  window.syncHostFolderPreview?.();
+}
+
+async function changeFolderOrder(value) {
+  const mode = value === "latest" ? "latest" : "sequential";
+  applyFolderOrder(mode);
+  try {
+    await api("/api/config", { profile_dir: state.activeProfile, folder_order: mode });
+    log(
+      mode === "latest"
+        ? "选材规则已改为「优先最新加入且没发过的」：每次从大文件夹里挑最近加入、还没发过的素材；全部发完后会提醒你先做二次编辑。"
+        : "选材规则已改为「按文件夹顺序」：从最早的子文件夹开始，一个接一个往后发。"
+    );
+  } catch (error) {
+    log(`选材规则保存失败：${error.message}`);
+  }
+}
+
 function renderRecommendation(item, opts = {}) {
   item.materialMode ||= "folder";
   item.materialRoot ||= $("rootPath").value.trim();
@@ -713,6 +802,7 @@ function renderRecommendation(item, opts = {}) {
   const selected = item.selected_images || item.images || [];
   state.collageSelection = [];
   updateImageCount(selected.filter((path) => !state.excluded.has(path)).length);
+  syncMaterialFolderPreview();
   renderThumbStrip(selected);
   updateCoverPreview();
   updateChecklist();
@@ -725,7 +815,7 @@ function invalidateCopies() {
   state.styleCopies = {};
   state.styleLoading = {};
   const button = $("generateBtn");
-  if (button) { button.disabled = false; button.textContent = "重新生成"; }
+  if (button) { button.disabled = false; button.textContent = fixedTemplateEnabled() ? "套用模板" : "重新生成"; }
 }
 
 function aiCopyEnabled() {
@@ -769,7 +859,58 @@ function applyAiCopyMode(enabled, options = {}) {
   }
 }
 
+function fixedTemplateEnabled() {
+  return Boolean(state.fixedTemplate && state.fixedTemplate.enabled);
+}
+
+function fixedTemplateFields() {
+  return {
+    title_prefix: $("fixedTitlePrefix").value.trim(),
+    content: $("fixedContent").value.trim(),
+    tags: $("fixedTags").value.split(/[,，、\s#]+/).filter(Boolean),
+  };
+}
+
+function fixedFolderName() {
+  const raw = String(state.current?.name || "").trim();
+  return raw.replace(/^\d{2,4}[.\-年]\d{1,2}(?:[.\-月]\d{1,2})?[日]?[-_\s]*/, "").trim() || "文件夹名";
+}
+
+function updateFixedTitlePreview() {
+  const preview = $("fixedTitlePreview");
+  if (!preview) return;
+  const prefix = $("fixedTitlePrefix").value.trim() || "27届艺考生";
+  preview.textContent = `${prefix}×${fixedFolderName()}`.slice(0, 20);
+}
+
+function applyFixedTemplate(template) {
+  const tpl = template || { enabled: false, title_prefix: "27届艺考生", content: "艺路顺风", tags: [] };
+  state.fixedTemplate = tpl;
+  const on = Boolean(tpl.enabled);
+  if ($("fixedTemplateChk")) $("fixedTemplateChk").checked = on;
+  if ($("fixedTitlePrefix")) $("fixedTitlePrefix").value = tpl.title_prefix || "";
+  if ($("fixedContent")) $("fixedContent").value = tpl.content || "";
+  if ($("fixedTags")) $("fixedTags").value = (tpl.tags || []).map((tag) => `#${tag}`).join(" ");
+  if ($("fixedTemplatePanel")) $("fixedTemplatePanel").hidden = !on;
+  $("copyCard")?.classList.toggle("fixed-template-on", on);
+  if ($("generateBtn")) $("generateBtn").textContent = on ? "套用模板" : "重新生成";
+  updateFixedTitlePreview();
+}
+
+async function saveFixedTemplate(patch = {}) {
+  const data = await api("/api/copy/fixed", { ...fixedTemplateFields(), ...patch });
+  applyFixedTemplate(data.fixed_template);
+  if ($("fixedTemplateStatus")) $("fixedTemplateStatus").textContent = data.fixed_template.enabled ? "已保存，正在使用固定模板" : "已保存，已关闭固定模板";
+  return data.fixed_template;
+}
+
+
 function prefetchAllStyles() {
+  if (fixedTemplateEnabled()) {
+    updateFixedTitlePreview();
+    generateCopy(state.style, { apply: true, randomize: false }).catch(e => log(e.message));
+    return;
+  }
   if (!aiCopyEnabled()) return;
   const selected = state.style;
   for (const style of [selected, ...["praise", "professional", "process", "opinion", "story", "painpoint", "knowledge", "advantage"].filter(s => s !== selected)]) {
@@ -975,6 +1116,7 @@ async function ensureCandidates() {
     const data = await api("/api/scan", { root_path: $("rootPath").value.trim() });
     state.candidates = data.items;
     $("candidateCount").textContent = `${data.items.length} 个可用文件夹`;
+    if (data.exhausted) log(EXHAUSTED_MATERIAL_MESSAGE);
   }
 }
 
@@ -1023,6 +1165,7 @@ function resetMaterialSelection(message) {
   updateImageCount(0);
   $("recommendation").className = "empty recommend-empty";
   $("recommendation").textContent = message;
+  syncMaterialFolderPreview();
   updateCoverPreview(null);
   updateChecklist();
 }
@@ -1087,7 +1230,14 @@ async function chooseMaterialFolder() {
   state.viewedGroups.clear();
   $("candidateCount").textContent = `${data.items.length} 个可用文件夹`;
   if (!data.items.length) {
+    if (data.exhausted) {
+      resetMaterialSelection(EXHAUSTED_MATERIAL_MESSAGE);
+      log(EXHAUSTED_MATERIAL_MESSAGE);
+      return;
+    }
     resetMaterialSelection("所选文件夹及其子文件夹中没有找到可用图片。");
+    // 没找到图也要留住路径，才能确认选的是不是那个文件夹
+    renderFolderPreview("materialFolderPreview", { path: chosen.path, meta: "0 张可用图片" });
     log("递归扫描完成：所选文件夹及其子文件夹中没有找到可用图片。");
     return;
   }
@@ -1317,6 +1467,7 @@ function leaveQueuePreview() {
   renderManualAlbumChips();
   renderXhsUiSettings();
   applyAiCopyMode(state.aiCopyDefault, { persist: false });
+  applyFixedTemplate(state.config.fixed_template);
   if ($("aiCopyStatus")) $("aiCopyStatus").textContent = "";
   updateQueuePreviewControls();
   renderQueue();
@@ -1431,7 +1582,48 @@ async function handleDirectSubmit(data, snapshot, options = {}) {
     snapshot,
   });
   await refreshHistory().catch((error) => log(`已填入，但刷新记录失败：${error.message}`));
-  log(`已填入小红书发布页，但自动提交未确认：${data.message || "平台未返回发布确认"}。\n请到小红书页面人工检查：已发出就点「到笔记管理核验」；未发出可手动点击发布后再核验，或点「放弃待确认记录」。${warnings}`);
+  showPublishVerifyDialog(data.message, warnings);
+}
+
+// 把"到底哪里不一样"直接弹给用户，而不是只写一行日志
+function showPublishVerifyDialog(message, warnings = "") {
+  const text = `${message || "平台没有返回发布确认"}${warnings}`;
+  const dialog = $("publishVerifyDialog");
+  if (!dialog) {
+    log(`已填入小红书发布页，但自动提交未确认：${text}`);
+    return;
+  }
+  const box = $("publishVerifyIssues");
+  if (box) box.textContent = text;
+  if (!dialog.open) dialog.showModal();
+  log(`已填入小红书发布页，但自动提交被拦下：${message || "平台未返回发布确认"}`);
+}
+
+// 用户看过差异、选择忽略：由软件直接点发布，不用他再动手
+async function ignoreVerifyAndPublish() {
+  const pending = state.manualPublishes.get(state.activeProfile);
+  if (!pending?.id) throw new Error("没有找到待提交记录，请重新填入发布页");
+  const button = $("publishVerifyIgnore");
+  const label = button?.textContent || "忽略差异，直接发布";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "正在提交…";
+  }
+  try {
+    await api("/api/xhs/click-publish-ignore", {
+      profile_dir: state.activeProfile,
+      history_id: pending.id,
+    });
+    setManualPending(state.activeProfile, null);
+    $("publishVerifyDialog")?.close();
+    await refreshHistory().catch(() => {});
+    log("已忽略差异并提交发布。点「到笔记管理核验」确认平台结果；确认已发布后，素材文件夹会自动改名为「原名-已发布+日期时间」。");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
 }
 
 async function publishScheduled(skipConfirm = false) {
@@ -1496,6 +1688,7 @@ function loadQueueItem(idx) {
     materialMode: p.material_mode || "mixed",
   };
   state.excluded = new Set();
+  syncMaterialFolderPreview();
   state.styleCopies = {};
   state.styleLoading = {};
   state.copyEpoch += 1;
@@ -1554,6 +1747,7 @@ function profileModelLabel(profile = {}) {
 
 function formatCopyEngine(copy = {}) {
   const engine = String(copy.engine || "");
+  if (engine === "fixed-template") return "固定模板";
   if (engine === "local-template" || (!copy.ai_used && !copy.provider_label && !copy.model)) return engine === "local-template" ? "本地模板" : engine || "本地模板";
   if (copy.provider_label || copy.model) {
     return `${copy.provider_label || "AI"} · ${copy.model || "未设置模型"}`;
@@ -1732,6 +1926,7 @@ function renderManualPending() {
   state.manualPublish = pending;
   $("confirmManualPublishBtn").hidden = !pending;
   $("discardManualPublishBtn").hidden = !pending;
+  if ($("markPublishedBtn")) $("markPublishedBtn").hidden = !pending;
   for (const id of ["prefillPublishBtn", "publishBtn"]) {
     $(id).disabled = !!pending;
     $(id).title = pending ? "当前账号还有待确认的发布页面，请先确认已发布或放弃该记录。" : "";
@@ -2021,10 +2216,12 @@ async function loadConfig(expectedProfile = null) {
   state.publishingResources = data.config.publishing_resources || {};
   $("rootPath").value = data.config.root_path || "";
   state.batchRootPath = data.config.root_path || "";
+  applyFolderOrder(data.config.folder_order);
   if ($("batchFolderPath")) {
     $("batchFolderPath").value = data.config.root_path || "";
     $("batchFolderPath").title = data.config.root_path || "";
   }
+  syncBatchFolderPreview();
   $("defaultAlbum").value = data.config.default_album || "";
   $("defaultLocation").value = data.config.default_location || "";
   const scheduleWindows = data.config.schedule_windows || [];
@@ -2246,14 +2443,14 @@ function currentText() {
 }
 
 async function generateCopy(style = state.style, opts = { apply: true }) {
-  if (!aiCopyEnabled()) throw new Error("AI 文案已关闭，请先开启 AI 文案开关");
+  if (!aiCopyEnabled() && !fixedTemplateEnabled()) throw new Error("AI 文案已关闭，请先开启 AI 文案或固定模板");
   if ($("randomStyleChk").checked && opts.apply && opts.randomize !== false) {
     const styles = ["praise", "professional", "process", "opinion", "story", "painpoint", "knowledge", "advantage"];
     style = styles[Math.floor(Math.random() * styles.length)];
   }
   if (!state.current) throw new Error("请先推荐一组素材");
   if (opts.apply) state.style = style;
-  const useVision=document.querySelector('#xhsVision [data-vision-use]')?.checked===true;
+  const useVision=fixedTemplateEnabled() ? false : document.querySelector('#xhsVision [data-vision-use]')?.checked===true;
   if (!useVision && state.styleCopies[style]) {
     if (opts.apply) applyCopy(style);
     return state.styleCopies[style];
@@ -2267,6 +2464,7 @@ async function generateCopy(style = state.style, opts = { apply: true }) {
     log(`正在调用文案引擎生成「${styleLabel(style)}」…`);
     const data = await api(useVision?"/api/vision/generate":"/api/generate", {
       style, profile_dir: state.activeProfile,
+      folder_name: state.current?.name || "",
       ...(useVision?{platform:'xhs',use_vision:true,files:currentPayload().images,tags:currentPayload().tags}:{}),
       model_name: $("modelName").value.trim(), notes: $("notes").value.trim(),
       copy_engine: $("copyEngineSelect").value,
@@ -2284,7 +2482,7 @@ async function generateCopy(style = state.style, opts = { apply: true }) {
   try { return await pending; }
   finally {
     if (state.styleLoading[style] === pending) delete state.styleLoading[style];
-    if (opts.apply && button && copyContext() === origin) { button.disabled = false; button.textContent = "重新生成"; }
+    if (opts.apply && button && copyContext() === origin) { button.disabled = false; button.textContent = fixedTemplateEnabled() ? "套用模板" : "重新生成"; }
   }
 }
 
@@ -2348,6 +2546,10 @@ function applyCopy(style) {
   if (!copy) return;
   $("titleInput").value = copy.title;
   $("contentInput").value = copy.content;
+  if (copy.engine === "fixed-template" && Array.isArray(copy.tags)) {
+    $("tagsInput").value = copy.tags.map((tag) => `#${tag}`).join(" ");
+    $("tagsInput").dispatchEvent(new Event("input", { bubbles: true }));
+  }
   $("copyEngine").textContent = formatCopyEngine(copy);
   $("contentCount").textContent = copy.content.length;
   const tp = $("tagPreview");
@@ -2461,6 +2663,18 @@ async function publishNow(skipConfirm = false) {
   });
 }
 
+// 软件在笔记管理匹配不到时，由你亲眼确认后标注已发布，并触发素材改名
+async function markPublishedManually() {
+  const pending = state.manualPublishes.get(state.activeProfile);
+  if (!pending?.id) throw new Error("没有待确认的记录");
+  if (!confirm("确认这条笔记已经在小红书官方页面发布成功？\n确认后软件会把素材文件夹改名为「原名-已发布+日期时间」，并按已发布归档。")) return;
+  const data = await api("/api/history/mark-published", { id: pending.id, profile_dir: state.activeProfile });
+  setManualPending(state.activeProfile, null);
+  renderManualPending();
+  await refreshHistory().catch(() => {});
+  log(`已按你的确认标注为已发布。${data.archive_result || ""}`);
+}
+
 async function confirmPublished(id, snapshot = null) {
   if (!confirm("软件将到小红书笔记管理核验这条记录的真实状态。只有管理页确认已发布才会归档素材；审核中或定时待发布不会归档。继续核验吗？")) return;
   const data = await api("/api/history/confirm", {id, profile_dir: state.activeProfile});
@@ -2525,13 +2739,45 @@ async function loadProfile() {
   if (requestId !== state.profileLoadId || origin !== state.activeProfile || data.profile_dir !== origin) return;
   state.profiles.set(origin, data.profile || null);
   state.profilePrompts.set(origin, data.prompts || {});
+  state.profileSamples.set(origin, Array.isArray(data.samples) ? data.samples : []);
   displayProfile();
+}
+
+function samplesFromEditor() {
+  return $("promptSamples").value.split(/-{3,}/).map(item => item.trim()).filter(Boolean).slice(0, 5);
+}
+
+function samplesToEditor(samples) {
+  $("promptSamples").value = (Array.isArray(samples) ? samples : []).join("\n\n---\n\n");
+}
+
+function updateSamplesStatus(count) {
+  $("samplesStatus").textContent = count
+    ? `已保存 ${count} 条，生成文案时会一起发送`
+    : "尚未保存风格样本";
+}
+
+async function saveSamples() {
+  const origin = state.activeProfile;
+  if (!origin) return;
+  $("saveSamplesBtn").disabled = true;
+  try {
+    const data = await api("/api/profile/samples", {profile_dir: origin, samples: samplesFromEditor()});
+    if (state.activeProfile !== origin) return;
+    state.profileSamples.set(origin, data.samples || []);
+    samplesToEditor(data.samples);
+    updateSamplesStatus((data.samples || []).length);
+    log(`风格样本已保存 ${(data.samples || []).length} 条。`);
+  } finally {
+    $("saveSamplesBtn").disabled = false;
+  }
 }
 
 function profileFields() {
   return { manual_keywords: $("profileKeywords").value, manual_topics: $("profileTopics").value, manual_notes: $("profileNotes").value,
     source_mode: $("profileSourceMode").value || "recent",
-    prompts: {generate:$("promptGenerate").value, regenerate:$("promptRegenerate").value, natural:$("promptNatural").value} };
+    prompts: {generate:$("promptGenerate").value, regenerate:$("promptRegenerate").value, natural:$("promptNatural").value},
+    samples: samplesFromEditor() };
 }
 
 function displayProfile() {
@@ -2546,6 +2792,9 @@ function displayProfile() {
   $("promptGenerate").value = prompts.generate || "";
   $("promptRegenerate").value = prompts.regenerate || "";
   $("promptNatural").value = prompts.natural || "";
+  const samples = draft.samples || state.profileSamples.get(origin) || [];
+  samplesToEditor(samples);
+  updateSamplesStatus(samples.length);
   $("profileApplied").value = profile ? [
     ["账号定位", profile.positioning], ["赛道", profile.track], ["受众", profile.audience],
     ["风格", profile.content_style], ["表现好的规律", profile.best_performing], ["关键词", profile.manual_keywords],
@@ -2569,6 +2818,7 @@ async function saveProfile() {
   const data = await api("/api/profile/save", {profile_dir:origin, ...fields, schedule_windows: windows});
   state.profiles.set(origin, data.profile);
   state.profilePrompts.set(origin, data.prompts);
+  state.profileSamples.set(origin, Array.isArray(data.samples) ? data.samples : []);
   if (JSON.stringify(profileFields()) === JSON.stringify(fields) && state.activeProfile === origin) state.profileDrafts.delete(origin);
   if (state.activeProfile === origin) {
     displayProfile();
@@ -2599,6 +2849,7 @@ async function generateProfile() {
     await saveConfig();
     const saved = await api("/api/profile/save", {profile_dir:origin, ...fields});
     state.profilePrompts.set(origin, saved.prompts || {});
+    state.profileSamples.set(origin, Array.isArray(saved.samples) ? saved.samples : []);
     const data = await api("/api/profile", {
       max_count: 20,
       profile_dir: origin,
@@ -3644,14 +3895,21 @@ function switchRightTab(tab) {
 }
 
 function setPublishScope(scope) {
-  state.publishScope = scope === "batch" ? "batch" : "single";
+  state.publishScope = scope === "batch" ? "batch" : (scope === "host" ? "host" : "single");
   $("publishScopeSingle")?.classList.toggle("active", state.publishScope === "single");
   $("publishScopeBatch")?.classList.toggle("active", state.publishScope === "batch");
+  $("publishScopeHost")?.classList.toggle("active", state.publishScope === "host");
   if ($("planBar")) $("planBar").hidden = state.publishScope !== "batch";
+  if ($("hostPanel")) $("hostPanel").hidden = state.publishScope !== "host";
+  const isHost = state.publishScope === "host";
+  // 自动托管模式下隐藏图片编辑器和底部发布按钮，避免误操作；托管由面板自己的按钮控制。
+  if ($("bottomBar")) $("bottomBar").hidden = isHost;
+  const imagePanel = $("imagePanel");
+  if (imagePanel) imagePanel.style.display = isHost ? "none" : "";
   const videoTab = $("mediaTabVideo");
   if (videoTab) {
-    videoTab.disabled = state.publishScope === "batch";
-    videoTab.title = state.publishScope === "batch" ? "批量发布目前只支持图文" : "";
+    videoTab.disabled = state.publishScope === "batch" || isHost;
+    videoTab.title = (state.publishScope === "batch" || isHost) ? "批量/自动托管目前只支持图文" : "";
   }
   if (state.publishScope === "batch") {
     showMedia("image");
@@ -3661,7 +3919,12 @@ function setPublishScope(scope) {
       $("batchFolderPath").title = folder;
     }
     updatePlanBar();
+    syncBatchFolderPreview();
     loadQueue(state.activeProfile).catch((e) => log(e.message));
+  } else if (isHost) {
+    showMedia("image");
+    syncHostFolderPreview();
+    window.loadHost?.(true);
   } else if (state.queuePreview) {
     leaveQueuePreview();
   }
@@ -3679,6 +3942,7 @@ async function chooseBatchFolder() {
     $("batchFolderPath").title = chosen.path;
   }
   await saveConfig();
+  syncBatchFolderPreview();
   log(`批量发布素材文件夹已选择：${chosen.path}`);
 }
 
@@ -3702,13 +3966,18 @@ async function handleBatchPublishButton() {
 }
 
 async function performPublishAction(skipConfirm = false) {
+  const includeXhs = $("syncXhs")?.checked !== false;
   const targets = [
     ...(document.getElementById("syncDouyin")?.checked ? ["douyin"] : []),
     ...(document.getElementById("syncChannels")?.checked ? ["channels"] : []),
   ];
   const video = $("mediaTabVideo").classList.contains("active");
-  if (targets.length || video) {
-    window.platformWorkspace.fromXhs(targets, currentPayload(), video)
+  if (!includeXhs && !targets.length) {
+    window.alert("请至少勾选一个发布平台。");
+    return;
+  }
+  if (targets.length || video || !includeXhs) {
+    window.platformWorkspace.fromXhs(targets, currentPayload(), video, false, includeXhs)
       .catch((e) => { log(e.message); window.alert(e.message); });
     return;
   }
@@ -3739,6 +4008,7 @@ function bindEvents() {
   $("mediaTabVideo").addEventListener("click", () => showMedia("video"));
   $("publishScopeSingle").addEventListener("click", () => setPublishScope("single"));
   $("publishScopeBatch").addEventListener("click", () => setPublishScope("batch"));
+  $("publishScopeHost").addEventListener("click", () => setPublishScope("host"));
   $("batchChooseFolderBtn").addEventListener("click", () => chooseBatchFolder().catch((e) => log(e.message)));
   $("batchAiCopyChk").addEventListener("change", () => {
     try { localStorage.setItem("xhs.batchAiCopy", $("batchAiCopyChk").checked ? "1" : "0"); } catch (_) {}
@@ -3820,6 +4090,8 @@ function bindEvents() {
   });
   $("recommendBtn").addEventListener("click", () => recommend().catch((e) => log(e.message)));
   $("chooseMaterialFolderBtn").addEventListener("click", () => chooseMaterialFolder().catch((e) => log(e.message)));
+  $("folderOrderSelect")?.addEventListener("change", (e) => changeFolderOrder(e.target.value));
+  $("host_folder_order")?.addEventListener("change", (e) => changeFolderOrder(e.target.value));
   bindMaterialDropZone();
   $("checkUpdatesBtn").addEventListener("click", () => checkForUpdates(false));
   $("installUpdateBtn").addEventListener("click", () => installUpdate());
@@ -3847,6 +4119,23 @@ function bindEvents() {
     }
   });
   $("generateBtn")?.addEventListener("click", () => { delete state.styleCopies[state.style]; generateCopy(state.style, {apply:true, randomize:false}).catch((e) => log(e.message)); });
+  $("fixedTemplateChk")?.addEventListener("change", () => {
+    const enabled = $("fixedTemplateChk").checked;
+    saveFixedTemplate({ enabled })
+      .then(() => {
+        invalidateCopies();
+        if (enabled && state.current) generateCopy(state.style, { apply: true, randomize: false }).catch((e) => log(e.message));
+      })
+      .catch((e) => {
+        if ($("fixedTemplateChk")) $("fixedTemplateChk").checked = fixedTemplateEnabled();
+        if ($("fixedTemplateStatus")) $("fixedTemplateStatus").textContent = "保存失败：" + e.message;
+        log(e.message);
+      });
+  });
+  $("saveFixedTemplateBtn")?.addEventListener("click", () => saveFixedTemplate({}).catch((e) => log(e.message)));
+  ["fixedTitlePrefix", "fixedContent", "fixedTags"].forEach((id) => {
+    $(id)?.addEventListener("input", updateFixedTitlePreview);
+  });
   $("polishBtn")?.addEventListener("click", () => polishCurrentCopy().catch((e) => log(e.message)));
   ["notes", "modelName", "copyEngineSelect", "deepseekModel", "pptokenModel", "textProvider"].forEach((id) => {
     $(id)?.addEventListener("change", invalidateCopies);
@@ -3874,8 +4163,13 @@ function bindEvents() {
   });
   $("prefillPublishBtn").addEventListener("click", () => {
     const video = $("mediaTabVideo").classList.contains("active");
+    const includeXhs = $("syncXhs")?.checked !== false;
     const targets = ["douyin","channels"].filter((name,i)=>$(["syncDouyin","syncChannels"][i]).checked);
-    if (video || targets.length) window.platformWorkspace.fromXhs(targets,currentPayload(),video,true).catch(e=>{log(e.message);window.alert(e.message);});
+    if (!includeXhs && !targets.length) {
+      window.alert("请至少勾选一个发布平台。");
+      return;
+    }
+    if (video || targets.length || !includeXhs) window.platformWorkspace.fromXhs(targets,currentPayload(),video,true,includeXhs).catch(e=>{log(e.message);window.alert(e.message);});
     else fillPublish().catch((e) => {
       log(e.message);
       window.alert(e.message);
@@ -3885,7 +4179,17 @@ function bindEvents() {
     const pending = state.manualPublish;
     if (pending) confirmPublished(pending.id, pending.snapshot).catch((e) => log(e.message));
   });
+  $("publishVerifyIgnore")?.addEventListener("click", () => ignoreVerifyAndPublish().catch((e) => log(e.message)));
+  $("publishVerifyManual")?.addEventListener("click", () => {
+    $("publishVerifyDialog")?.close();
+    log("已保留这条待确认记录。回到小红书页面确认无误后自己点发布，发完再点「到笔记管理核验」。");
+  });
+  $("publishVerifyDiscard")?.addEventListener("click", () => {
+    $("publishVerifyDialog")?.close();
+    discardManualPublish().catch((e) => log(e.message));
+  });
   $("discardManualPublishBtn").addEventListener("click", () => discardManualPublish().catch((e) => log(e.message)));
+  $("markPublishedBtn")?.addEventListener("click", () => markPublishedManually().catch((e) => log(e.message)));
   $("mentionFocusBtn").addEventListener("click", () => $("mentionsInput").focus());
   $("nextQueueBtn").addEventListener("click", () => loadNextQueue().catch((e) => log(e.message)));
   $("clearCurrentQueueBtn").addEventListener("click", () => clearCurrentQueue().catch((e) => log(e.message)));
@@ -3908,6 +4212,7 @@ function bindEvents() {
   });
   $("genProfileBtn").addEventListener("click", () => generateProfile().catch((e) => log(e.message)));
   $("saveProfileBtn").addEventListener("click", () => saveProfile().catch((e) => log(e.message)));
+  $("saveSamplesBtn").addEventListener("click", () => saveSamples().catch((e) => { $("samplesStatus").textContent = "保存失败：" + e.message; log(e.message); }));
   $("momentsBtn").addEventListener("click", () => log("朋友圈同步即将支持。"));
 
   // 拼图（旧入口，阶段3替换为新编辑器）
@@ -4287,10 +4592,16 @@ function resetAccountWorkspaceUi() {
     $("batchFolderPath").value = "";
     $("batchFolderPath").title = "";
   }
+  syncBatchFolderPreview();
+  syncHostFolderPreview();
   state.publishScope = "single";
   $("publishScopeSingle")?.classList.add("active");
   $("publishScopeBatch")?.classList.remove("active");
+  $("publishScopeHost")?.classList.remove("active");
   if ($("planBar")) $("planBar").hidden = true;
+  if ($("hostPanel")) $("hostPanel").hidden = true;
+  if ($("bottomBar")) $("bottomBar").hidden = false;
+  if ($("imagePanel")) $("imagePanel").style.display = "";
   if ($("mediaTabVideo")) $("mediaTabVideo").disabled = false;
   $("dailyLimit").value = "3";
   $("scheduleWindowList").value = "";
@@ -4374,6 +4685,15 @@ async function initAccountBar() {
   refreshAccountIdentity(true);
   const syncBtn = $("accountSyncBtn");
   if (syncBtn) syncBtn.addEventListener("click", () => refreshAccountIdentity());
+  const loginCancel = $("accountLoginCancel");
+  if (loginCancel) loginCancel.addEventListener("click", () => stopAccountLogin("已停止检测登录。"));
+  const loginDialog = $("accountLoginDialog");
+  if (loginDialog) loginDialog.addEventListener("close", () => {
+    if (!accountLoginTimer) return;
+    clearInterval(accountLoginTimer);
+    accountLoginTimer = null;
+    api("/api/accounts/login/cancel", {}).catch(() => {});
+  });
 }
 
 function renderAccountMenu(data) {
@@ -4397,6 +4717,7 @@ function renderAccountMenu(data) {
     <div class="account-sep"></div>
     <button class="account-item" id="checkLoginBtn" type="button">检测小红书登录状态</button>
     <button class="account-item" id="accountRefreshBtn" type="button" ${state.accountBusy ? "disabled" : ""}>刷新当前浏览器账号（读取实际登录）</button>
+    <button class="account-item" id="accountLoginBtn" type="button" ${state.accountBusy ? "disabled" : ""}>登录 / 切换小红书账号（自动检测）</button>
     <button class="account-item" id="accountProfileBtn" type="button">管理当前账号画像</button>
     <button class="account-item" id="accountLogoutBtn" type="button" ${state.accountBusy ? "disabled" : ""}>退出当前小红书账号（清登录态）</button>
     <div class="account-tip">每个 Chrome 用户资料独立保存登录态。未连接的账号显示已缓存资料；在 Chrome 手动更换小红书账号后，请刷新资料。添加账号请先在 Chrome 新建用户资料并登录小红书。</div>
@@ -4406,6 +4727,7 @@ function renderAccountMenu(data) {
   });
   $("checkLoginBtn").addEventListener("click", () => checkLogin().catch((error) => log(error.message)));
   $("accountRefreshBtn").addEventListener("click", () => refreshAccountIdentity());
+  $("accountLoginBtn").addEventListener("click", () => startAccountLogin());
   $("accountProfileBtn").addEventListener("click", () => { closeAccountMenu(); showView("profile"); });
   const logout = $("accountLogoutBtn");
   if (logout) logout.addEventListener("click", logoutAccount);
@@ -4506,6 +4828,68 @@ async function refreshAccountIdentity(silent = false) {
     displayProfile();
     renderAccountMenu({ profiles: state.accounts, active: state.activeProfile });
   }
+}
+
+let accountLoginTimer = null;
+
+function stopAccountLogin(message) {
+  if (accountLoginTimer) {
+    clearInterval(accountLoginTimer);
+    accountLoginTimer = null;
+  }
+  api("/api/accounts/login/cancel", {}).catch(() => {});
+  const dialog = $("accountLoginDialog");
+  if (dialog && dialog.open) dialog.close();
+  if (message) log(message);
+}
+
+async function startAccountLogin() {
+  if (state.accountBusy) return;
+  closeAccountMenu();
+  const dialog = $("accountLoginDialog");
+  const statusEl = $("accountLoginStatus");
+  if (!dialog || !statusEl) return;
+  statusEl.textContent = "正在打开小红书页面…";
+  if (!dialog.open) dialog.showModal();
+  try {
+    await api("/api/accounts/login", {});
+  } catch (error) {
+    statusEl.textContent = `打开失败：${error.message}`;
+    log(`打开小红书登录页失败：${error.message}`);
+    return;
+  }
+  statusEl.textContent = "已打开小红书官方页面。请在那里先退出旧账号，再登录新账号；登录成功后这里会自动识别。";
+  let polls = 0;
+  if (accountLoginTimer) clearInterval(accountLoginTimer);
+  accountLoginTimer = setInterval(async () => {
+    polls += 1;
+    if (polls > 300) {
+      stopAccountLogin("等了 10 分钟没检测到新账号，已停止检测。可以再点一次，或直接点「刷新账号」。");
+      return;
+    }
+    let data;
+    try {
+      data = await api("/api/accounts/login/status");
+    } catch (error) {
+      statusEl.textContent = `检测失败：${error.message}`;
+      return;
+    }
+    if (data.state === "bound") {
+      if (accountLoginTimer) {
+        clearInterval(accountLoginTimer);
+        accountLoginTimer = null;
+      }
+      dialog.close();
+      await refreshAccountLabel().catch(() => {});
+      log(`已检测到登录账号变化，软件现在绑定的是「${data.identity?.nickname || "新账号"}」。`);
+      return;
+    }
+    if (data.state === "idle" || data.state === "expired" || data.state === "failed") {
+      stopAccountLogin(data.detail || "检测已结束，请重新点一次。");
+      return;
+    }
+    if (data.detail) statusEl.textContent = data.detail;
+  }, 2000);
 }
 
 function showAccountInactiveNotice(title, message) {

@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from publishing_policy import PLAN_LEAD_MINUTES, require_schedule_lead, schedule_epoch
+from publishing_policy import PLAN_LEAD_MINUTES, require_schedule_lead, schedule_epoch, natural_path_key
 
 import imagefx
 import mac_notifications as notifications
@@ -76,7 +76,7 @@ class AutomationEngine:
             row = db.execute("SELECT * FROM automation_plans WHERE profile_dir=?", (profile,)).fetchone()
         if row:
             result = dict(row)
-            result["config"] = {**DEFAULT_PLAN, **json.loads(result["config"])}
+            result["config"] = {**DEFAULT_PLAN, **json.loads(result["config"]), "selection":"ordered"}
             return result
         config = {**DEFAULT_PLAN, "root_path": self.app.account_setting("root_path", "", profile),
                   "visibility": self.app.account_setting("visibility", "公开可见", profile),
@@ -103,7 +103,8 @@ class AutomationEngine:
             ZoneInfo(config["timezone"])
             if config["mode"] not in {"review", "automatic"} or config["layout"] not in {"original", "2x2", "3x3", "collage_only"}:
                 raise ValueError("运行模式或拼图方式无效")
-            if config["copy_mode"] not in {"local", "ai", "library", "manual"} or config["selection"] not in {"ordered", "random"}:
+            config["selection"] = "ordered"
+            if config["copy_mode"] not in {"local", "ai", "library", "manual"}:
                 raise ValueError("选图或文案方式无效")
             if config["copy_mode"] == "manual" and config["mode"] == "automatic":
                 raise ValueError("「我自己写」只适用于先生成草稿的模式，请改为审核后发布")
@@ -289,7 +290,41 @@ class AutomationEngine:
                 return random.choice(candidates)
         return None
 
-    def build_batch(self, profile, limit=10, now=None):
+    @staticmethod
+    def _used_folder_paths(db, profile):
+        """该账号已被占用的素材文件夹集合。
+
+        包含：计划登记过的、任何模式（单发 / 批量 / 全自动）已入队未取消的、
+        以及历史上已成功发布的。这样全自动扫描会跳过手动发过的文件夹，
+        单发和全自动互不抢同一组素材。
+        """
+        used = {
+            r[0] for r in db.execute(
+                "SELECT folder_path FROM automation_materials WHERE profile_dir=?", (profile,)
+            )
+            if r[0]
+        }
+        used.update(
+            r[0]
+            for r in db.execute(
+                "SELECT json_extract(payload,'$.folder_path') FROM publish_jobs "
+                "WHERE profile_dir=? AND status!='cancelled'",
+                (profile,),
+            )
+            if r[0]
+        )
+        used.update(
+            r[0]
+            for r in db.execute(
+                "SELECT folder_path FROM publish_history "
+                "WHERE profile_dir=? AND status IN ('published','scheduled','accepted','reviewing') AND folder_path!=''",
+                (profile,),
+            )
+            if r[0]
+        )
+        return used
+
+    def build_batch(self, profile, limit=10, now=None, *, preview=False):
         now = now or datetime.now(timezone.utc)
         with self.lock:
             plan = self.get_plan(profile)
@@ -299,16 +334,16 @@ class AutomationEngine:
             if config["mode"] == "automatic":
                 config["daily_count"] = max(1, min(2, int(config["daily_count"] or 1)))
             with self.app.db_connection() as db:
-                used = {r[0] for r in db.execute("SELECT folder_path FROM automation_materials WHERE profile_dir=?", (profile,))}
-                used.update(r[0] for r in db.execute("SELECT json_extract(payload,'$.folder_path') FROM publish_jobs WHERE profile_dir=? AND status!='cancelled' AND json_extract(payload,'$.automation')=1", (profile,)))
-            candidates = [f for f in self.app.scan_folders(config["root_path"]) if f.path not in used]
+                used = self._used_folder_paths(db, profile)
+            candidates = [f for f in self.app.scan_folders(config["root_path"], profile=profile) if f.path not in used]
+            candidates = self.app.order_candidates(candidates, self.app.folder_order_mode(), profile)
             created = []
             for folder in candidates[:max(1, min(30, int(limit)))]:
                 slot = self.slot(profile, config, now)
                 if not slot:
                     break
                 payload = self.make_payload(profile, config, folder, slot)
-                status = "queued" if plan["enabled"] and config["mode"] == "automatic" else "draft"
+                status = "queued" if not preview and plan["enabled"] and config["mode"] == "automatic" else "draft"
                 job = self.app.enqueue_job(payload, payload["schedule_time"], status=status)
                 with self.app.db_connection() as db:
                     db.execute("INSERT INTO automation_materials(profile_dir,folder_path,job_id,created_at) VALUES(?,?,?,?)", (profile, folder.path, job["id"], self.app.now_iso()))
@@ -316,7 +351,12 @@ class AutomationEngine:
             with self.app.db_connection() as db:
                 db.execute("UPDATE automation_plans SET last_scan_at=?,state=? WHERE profile_dir=?", (self.app.now_iso(), "running" if plan["enabled"] else "paused", profile))
             if not candidates and plan["enabled"]:
-                notifications.add_alert(self.app, profile, profile, "materials_empty", "素材已用完，等待你补充新子文件夹；计划仍会定期扫描。")
+                notice = (
+                    self.app.FOLDER_ORDER_LATEST_EMPTY
+                    if self.app.folder_order_mode() == self.app.FOLDER_ORDER_LATEST
+                    else "素材已用完，等待你补充新子文件夹；计划仍会定期扫描。"
+                )
+                notifications.add_alert(self.app, profile, profile, "materials_empty", notice)
             elif candidates:
                 with self.app.db_connection() as db:
                     db.execute("UPDATE automation_alerts SET acknowledged_at=? WHERE profile_dir=? AND kind='materials_empty' AND acknowledged_at IS NULL", (self.app.now_iso(), profile))
@@ -329,10 +369,7 @@ class AutomationEngine:
         source_images = list(folder.images)
         if len(source_images) < config["min_images"]:
             raise ValueError(f"素材组“{folder.name}”只有 {len(source_images)} 张图片，少于规则要求的 {config['min_images']} 张")
-        if config["selection"] == "random":
-            random.shuffle(source_images)
-        count = random.randint(config["min_images"], config["max_images"])
-        selected = source_images[:count]
+        selected = source_images[:config["max_images"]]
         if not selected:
             raise ValueError("素材组没有可用图片")
         task_dir = self.app.APP_ROOT / "data" / "tasks" / uuid.uuid4().hex
@@ -354,8 +391,12 @@ class AutomationEngine:
             self.app.validate_note_image_count(images, require_one=True)
             style = random.choice(config["styles"]) if config["styles"] else ""
             recent = copy_quality.recent_copies(self.app, profile)
+            fixed_template = self.app.get_fixed_template()
+            fixed_mode = bool(fixed_template["enabled"]) and config["copy_mode"] != "manual"
             if config["copy_mode"] == "manual":
                 copy = {"title": "", "content": "", "engine": "manual", "ai_used": False}
+            elif fixed_mode:
+                copy = self.app.build_fixed_copy(folder.name, fixed_template)
             elif config["copy_mode"] == "library":
                 copy = random.choice(config["copy_library"])
             else:
@@ -373,9 +414,9 @@ class AutomationEngine:
             if config["copy_mode"] != "manual":
                 self.validate_copy(copy)
                 # Review drafts remain editable; unattended publishing must stop on repetition.
-                if config["mode"] == "automatic":
+                if config["mode"] == "automatic" and not fixed_mode:
                     copy_quality.ensure_distinct(copy, recent)
-            tags = list(dict.fromkeys(config["tags"]))[:10]
+            tags = list(dict.fromkeys(copy.get("tags") or []))[:10] if fixed_mode else list(dict.fromkeys(config["tags"]))[:10]
             schedule_time = slot.strftime("%Y-%m-%dT%H:%M")
             schedule_epoch = slot.timestamp()
             if datetime.fromtimestamp(schedule_epoch, tz=slot.tzinfo).strftime("%Y-%m-%dT%H:%M") != schedule_time:
@@ -485,15 +526,14 @@ class AutomationEngine:
                 config["expected_user_id"] = identity["user_id"]
             now = datetime.now(timezone.utc)
             with self.app.db_connection() as db:
-                used = {r[0] for r in db.execute("SELECT folder_path FROM automation_materials WHERE profile_dir=?", (profile,))}
-                used.update(r[0] for r in db.execute(
-                    "SELECT json_extract(payload,'$.folder_path') FROM publish_jobs WHERE profile_dir=? AND status!='cancelled' AND json_extract(payload,'$.automation')=1",
-                    (profile,),
-                ))
-            candidates = [f for f in self.app.scan_publish_units(config["root_path"], keyword) if f.path not in used]
-            # 批量审核队列按素材时间从早到晚处理，优先消化最早拍的文件夹。
-            candidates.sort(key=lambda c: (c.latest_mtime, c.relative_path))
+                used = self._used_folder_paths(db, profile)
+            candidates = [f for f in self.app.scan_publish_units(config["root_path"], keyword, profile=profile) if f.path not in used]
+            # 顺序模式按文件夹自然顺序；最新优先模式只留没发过的，按加入时间倒序。
+            candidates.sort(key=lambda c: natural_path_key(c.relative_path))
+            candidates = self.app.order_candidates(candidates, self.app.folder_order_mode(), profile)
             if not candidates:
+                if self.app.folder_order_mode() == self.app.FOLDER_ORDER_LATEST:
+                    raise ValueError(self.app.FOLDER_ORDER_LATEST_EMPTY)
                 raise ValueError("素材文件夹里没有新的子文件夹；每个直接放图片的子文件夹只会用一次")
             created = []
             skipped = []
@@ -592,6 +632,7 @@ class AutomationEngine:
             if not row or row[0] not in {"draft", "queued", "paused", "failed"}:
                 raise ValueError("只能取消尚未提交的任务；状态不明的任务需要先核对")
             db.execute("UPDATE publish_jobs SET status='cancelled',updated_at=? WHERE id=?", (self.app.now_iso(), int(job_id)))
+            db.execute("DELETE FROM media_claims WHERE owner=?", (f"job:{int(job_id)}",))
             db.execute("DELETE FROM automation_materials WHERE profile_dir=? AND job_id=?", (profile, int(job_id)))
 
     def resolve(self, profile, job_id, accepted):

@@ -9,6 +9,7 @@ function workspace() {
   const get = (id) => {
     if (!elements.has(id)) elements.set(id, {
       value: "", textContent: "", innerHTML: "", className: "", style: {}, hidden: false,
+      open: false, showModal() { this.open = true; }, close() { this.open = false; },
       listeners: {}, replaceChildren(...nodes) { this.children = nodes; },
       classList: { toggle() {} }, querySelectorAll: () => [], setAttribute() {}, removeAttribute() {},
       addEventListener(name, listener) { (this.listeners[name] ||= []).push(listener); },
@@ -432,6 +433,8 @@ test("scheduled publish fills and submits directly without the queue", async () 
   assert.ok(calls.includes("/api/xhs/submit-publish"));
   assert.equal(calls.includes("/api/queue/enqueue"),false);
   assert.equal(app.state.manualPublishes.get("Default").id,31);
+  assert.equal(app.get("publishVerifyDialog").open,true);
+  assert.match(app.get("publishVerifyIssues").textContent,/平台未确认/);
   assert.equal(app.get("titleInput").value,"标题");
 });
 
@@ -456,6 +459,8 @@ test("immediate publish fills and submits directly without the queue", async () 
   assert.equal(submitted.schedule_time,"");
   assert.ok(calls.includes("/api/xhs/submit-publish"));
   assert.equal(calls.includes("/api/xhs/publish-now"),false);
+  assert.equal(app.get("publishVerifyDialog").open,true);
+  assert.match(app.get("publishVerifyIssues").textContent,/平台未确认/);
   assert.equal(app.get("titleInput").value,"标题");
 });
 

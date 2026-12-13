@@ -238,7 +238,11 @@ async function officialPage(p) {
       return {url:location.origin+location.pathname,media_type:kind(),ready:!!ed,account,fields,radios,image_count:images.length,media,media_ready,video:video?{src:video.currentSrc||video.src,duration:Number.isFinite(video.duration)?video.duration:null}:null,errors,risky,buttons,has_private:vis('label').some(e=>text(e)==='仅自己可见'),summary:text(body).slice(0,8500)};
     }
     case 'management': {
-      const cards=p.platform==='channels'?vis('.post-feed-item,.feed-item,.feed-card'):vis('[class^=video-card-content-],[class*=content-item],[class*=content-card]');
+      // 抖音作品管理改版后卡片类名是 creator-work-card-*，老选择器匹配不到任何作品，
+      // 会让「已发布」永远核不出来。新老类名都收，并去掉被卡片包含的子节点。
+      const selector=p.platform==='channels'?'.post-feed-item,.feed-item,.feed-card':'[class*=creator-work-card],[class^=video-card-content-],[class*=video-card-v2],[class*=content-item],[class*=content-card]';
+      const raw=vis(selector);
+      const cards=raw.filter(e=>!raw.some(other=>other!==e&&other.contains(e)));
       return cards.map(e=>{
         let post=e.__vue__?.$props?.post||{};
         if(p.platform==='douyin'){
