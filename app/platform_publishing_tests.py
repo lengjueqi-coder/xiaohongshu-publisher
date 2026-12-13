@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from platform_publishing import Publisher, TZ, compare, file_stats, validate
+from platform_publishing import Publisher, TZ, channels_short_title, compare, file_stats, validate
 
 
 class PlatformPublishingTests(unittest.TestCase):
@@ -48,6 +48,15 @@ class PlatformPublishingTests(unittest.TestCase):
     def test_channels_does_not_fabricate_private_mode(self):
         self.payload.update(platform='channels',declaration='无需标注')
         with self.assertRaisesRegex(ValueError,'没有私密'):validate(self.payload)
+
+    def test_channels_short_title_symbols_are_replaced_before_filling(self):
+        video = Path(self.tmp.name) / 'clip.mp4'
+        video.write_bytes(b'video')
+        payload = {**self.payload, 'platform': 'channels', 'media_type': 'video', 'files': [str(video)],
+                   'declaration': '无需标注', 'visibility': 'public', 'allow_download': True,
+                   'short_title': '27届艺考生 × 张薷心'}
+        self.assertEqual(validate(payload)['short_title'], '27届艺考生 张薷心')
+        self.assertEqual(channels_short_title('27届艺考生 × 张薷心'), '27届艺考生 张薷心')
 
     def test_long_title_is_not_truncated(self):
         self.payload['title']='中'*21
@@ -225,6 +234,17 @@ class PlatformPublishingTests(unittest.TestCase):
             P.return_value.dom.return_value=[dict(title=self.payload['content'],text=self.payload['content']+' 定时视频验证 #摄影',id='native-work',created_at=1001,native_status=1)]
             result=pub.read_result('channels',{**self.payload,'media_type':'video'},1000)
         self.assertEqual(result['status'],'published');rpc.assert_not_called()
+
+    def test_channels_scheduled_work_is_not_reported_as_published(self):
+        pub=self.publisher()
+        b={**pub.binding('douyin'),'platform':'channels'}
+        with pub.app.db_connection() as db:db.execute('INSERT INTO platform_bindings VALUES (?,?)',('channels',json.dumps(b)))
+        row=dict(title=self.payload['content'],text='处理中\n一路顺风\n将于2026年12月14日 02:00发表\n修改并重新发表\n删除',id='native-work',created_at=1001,native_status=1)
+        with patch('platform_publishing.Page') as P,patch('platform_publishing.rpc') as rpc:
+            P.return_value.snapshot.return_value={**self.snapshot,'url':'https://channels.weixin.qq.com/platform/post/list'}
+            P.return_value.dom.return_value=[row]
+            result=pub.read_result('channels',{**self.payload,'media_type':'video','publish_mode':'scheduled','schedule_time':'2026-12-14 02:00'},1000)
+        self.assertEqual(result['status'],'scheduled');rpc.assert_not_called()
 
     def test_open_channels_reuses_empty_authenticated_form(self):
         pub=self.publisher()

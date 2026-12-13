@@ -217,7 +217,11 @@
         if(video)delete d.music;
         if(!dy){
           delete d.hotspot;delete d.allow_download;
-          if(video)d.short_title=x.title.length<=16&&x.title.length>=6?x.title:d.short_title;
+          if(video){
+            // 视频号短标题遇到 × 等符号会让“发表”置灰，自动带入前先换成空格。
+            const st=(x.title||'').replace(/[^0-9A-Za-z\u4e00-\u9fff 《》“”‘’"':：+？?%℃]+/g,' ').replace(/\s+/g,' ').trim();
+            if(st.length>=6&&st.length<=16)d.short_title=st;
+          }
           if(d.declaration==='内容为转载')d.repost_source=x.repost_source;
           if(d.declaration==='内容为自行拍摄')d.shoot_date=x.shooting_date||d.shoot_date;
         }

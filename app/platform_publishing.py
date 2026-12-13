@@ -25,6 +25,14 @@ DECLARATIONS={
 }
 FIELDS={'platform','media_type','title','short_title','content','tags','files','visibility','allow_download','publish_mode','schedule_time','declaration','location','collection','activity','music','hotspot','native_settings','shoot_date','shoot_region','repost_source','repost_origin'}
 EMPTY_OPTIONS={'collection':'不选择合集','location':'不显示位置','activity':'不参与活动','music':'不添加音乐','hotspot':'不关联热点'}
+# 视频号短标题只接受这些字符；出现 × 等符号时官方“发表”按钮会直接置灰。
+CHANNELS_SHORT_TITLE_ALLOWED=re.compile(r"[0-9A-Za-z\u4e00-\u9fff 《》“”‘’\"':：+？?%℃]")
+
+
+def channels_short_title(value):
+    """把标题转成视频号短标题可用的写法；不可用符号换成空格。"""
+    text=''.join(ch if CHANNELS_SHORT_TITLE_ALLOWED.match(ch) else ' ' for ch in str(value or ''))
+    return re.sub(r'\s+',' ',text).strip()
 
 
 def option_fields(platform, kind):
@@ -56,7 +64,10 @@ def validate(payload, now=None, *, defer_size=False):
     title=d.get('title',''); short=d.get('short_title',''); content=d.get('content','')
     max_title=(20 if media=='image' else 30) if platform=='douyin' else (22 if media=='image' else 30)
     if len(title)>max_title:raise ValueError(f'{NAMES[platform]}标题不能超过 {max_title} 个字符，软件不会自动截断')
-    if platform=='channels' and media=='video' and short and not 6<=len(short)<=16:raise ValueError('视频号短标题请填写 6～16 个字符，或留空')
+    if platform=='channels' and media=='video' and short:
+        # 官方短标题遇到 × 等符号会直接把“发表”置灰：先换成空格再核对长度。
+        short=channels_short_title(short);d['short_title']=short
+        if short and not 6<=len(short)<=16:raise ValueError('视频号短标题请填写 6～16 个字符，或留空')
     tags=d.get('tags',[])
     if not isinstance(tags,list) or any(not isinstance(t,str) or not t or t!=t.strip() or re.search(r'[\s#@]',t) for t in tags):raise ValueError('话题请逐个填写，不带空格、# 或 @')
     if len(tags)!=len(set(tags)):raise ValueError('话题重复，请先去重')
@@ -607,9 +618,11 @@ class Publisher:
         if len(matches)!=1:return {'status':'unknown','message':'官方列表没有找到唯一对应作品，请人工核对；不会重新发布','candidates':len(matches)}
         row=matches[0];text=row['text']
         status_text=row.get('status_text',text)
-        if platform=='channels' and row.get('native_status')==1 and row.get('id'):state='published';message='已在官方作品管理找到对应作品及作品 ID'
-        elif re.search('未通过|审核失败|发布失败|已删除',status_text):state='unknown';message='官方作品存在异常，请人工处理'
-        elif re.search('将于|定时|待发表',status_text):state='scheduled';message='已在官方列表找到定时作品：'+text[:500]
+        # 定时作品在视频号列表里也会带 status=1，且文案常含“处理中”；必须先用
+        # 列表上的定时字样判定，不能因为原生状态就把“将于…发表”写成已发布。
+        if re.search('未通过|审核失败|发布失败|已删除',status_text):state='unknown';message='官方作品存在异常，请人工处理'
+        elif re.search(r'将于[^\n]{0,30}发表|待发表|定时发表|定时发布',status_text):state='scheduled';message='已在官方列表找到定时作品：'+text[:500]
+        elif platform=='channels' and row.get('native_status')==1 and row.get('id'):state='published';message='已在官方作品管理找到对应作品及作品 ID'
         elif re.search('审核中|处理中',status_text):state='submitted';message='官方作品正在审核或处理'
         elif re.search('已发布|发布成功',status_text):state='published';message='官方列表明确显示已发布'
         elif platform=='douyin' and re.search(r'播放\s*\d|播放量',text):

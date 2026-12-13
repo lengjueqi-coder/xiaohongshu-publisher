@@ -15,7 +15,7 @@ from pathlib import Path
 import copy_quality
 import material_catalog
 import vision_service
-from platform_publishing import DECLARATIONS, TZ, file_stats, profile_scope, validate
+from platform_publishing import DECLARATIONS, TZ, channels_short_title, file_stats, profile_scope, validate
 
 DEFAULT = {
     'root_path': '', 'targets': ['douyin'], 'daily_count': 1, 'times': ['21:00'],
@@ -315,7 +315,9 @@ class DailyPlans:
                 settings.pop('allow_download', None)
                 settings.pop('hotspot', None)
                 if video:
-                    settings['short_title'] = str(content.get('short_title') or (title if 6 <= len(title) <= 16 else ''))
+                    # 短标题含 × 等符号会让视频号“发表”按钮置灰，这里先换成空格再判断长度。
+                    short = channels_short_title(content.get('short_title') or title)
+                    settings['short_title'] = short if 6 <= len(short) <= 16 else ''
             d = {'declaration': DECLARATIONS[platform][0], 'visibility': 'public', **settings, **common,
                  'platform': platform, 'media_type': group['kind'], 'files': group['files']}
             # 同一份素材先经小红书压缩，抖音/视频号拿到的是压缩成品，大小在入队时复核。

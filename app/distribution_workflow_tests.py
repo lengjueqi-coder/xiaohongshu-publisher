@@ -51,6 +51,14 @@ class DistributionWorkflowTests(unittest.TestCase):
         self.publisher.prepare.assert_not_called()
         self.publisher.submit.assert_not_called()
 
+    def test_channels_video_short_title_drops_symbols_that_grey_out_publish(self):
+        self.add_media('张薷心/成片.mp4')
+        result = self.plans.build_many('profile', self.fixed(
+            targets=['channels'], kind='video', fixed_title='27届艺考生 × {客户名}',
+            fixed_content='一路顺风'), 1)
+        payload = result['batches'][0]['steps'][0]['payload']
+        self.assertEqual(payload['short_title'], '27届艺考生 张薷心')
+
     def test_one_per_day_explains_partial_batch_and_skips_reserved_slots(self):
         for index in range(15):
             self.add_media(f'{index}/photo.jpg')
