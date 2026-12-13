@@ -95,7 +95,8 @@
     const video=p.video_path||(p.media_type==='video'?files[0]:'');
     const source=b.source||{};
     const material=video?'视频 · '+esc((source.files?.[0]||video).split('/').pop()):files.length+' 张图片';
-    const cover=video&&source.cover?'<p>已识别独立封面 '+esc(source.cover.split('/').pop())+'。不会自动上传该封面，最终使用平台默认封面。</p>':'';
+    const coverPath=p.cover||source.cover||'';
+    const cover=video&&coverPath?'<p>已识别独立封面 '+esc(coverPath.split('/').pop())+'。会随视频上传并在官方封面弹窗裁剪确认；回读不一致会停止，不会用默认帧顶替。</p>':'';
     const thumbs=video?'':files.map(path=>`<a href="/api/image?path=${encodeURIComponent(path)}" target="_blank" rel="noopener"><img src="/api/image/thumb?path=${encodeURIComponent(path)}" alt="${esc(path.split('/').pop())}" loading="lazy" style="width:60px;height:60px;object-fit:cover;border-radius:6px"></a>`).join('');
     return `<p>${esc(source.name||p.folder_name||'')}${source.name||p.folder_name?' · ':''}${material} · ${p.schedule_time?'北京时间 '+esc(p.schedule_time.replace('T',' ')):'立即发布'}</p>${cover}
       ${thumbs?`<div style="display:flex;flex-wrap:wrap;gap:5px">${thumbs}</div>`:''}

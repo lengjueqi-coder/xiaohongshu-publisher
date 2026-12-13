@@ -1,5 +1,5 @@
 """Regression coverage for irreversible publish boundaries and durable recovery."""
-import contextlib,json,sqlite3,tempfile,threading,unittest,time
+import contextlib,hashlib,json,sqlite3,tempfile,threading,unittest,time
 from pathlib import Path
 from unittest.mock import Mock,patch
 import platform_publishing_tests as publishing_fixtures
@@ -55,6 +55,17 @@ class DurableBatches(unittest.TestCase):
         first=self.create();self.image.write_bytes(b'changed by editor')
         second=self.create()
         self.assertEqual(first['id'],second['id']);frozen=Path(first['steps'][0]['payload']['files'][0]);self.assertEqual(frozen.read_bytes(),b'original')
+
+    def test_confirmation_freezes_independent_cover(self):
+        video=self.root/'clip.mp4';video.write_bytes(b'video')
+        cover=self.root/'clip-cover.jpg';cover.write_bytes(b'cover')
+        payload={**self.payload,'media_type':'video','files':[str(video)],'cover':str(cover)}
+        batch=self.service.create({'request_id':'cover','targets':{'douyin':dict(payload)},'paused':True})['batches'][0]
+        step=batch['steps'][0]['payload']
+        frozen=Path(step['cover'])
+        self.assertNotEqual(frozen,cover)
+        self.assertEqual(frozen.read_bytes(),b'cover')
+        self.assertTrue(frozen.is_file())
 
     def test_sync_preserves_reviewed_files_through_directory_alias(self):
         import server
@@ -146,6 +157,20 @@ class DurableBatches(unittest.TestCase):
         self.service.cancel(first['id'])
         again=self.create(id='three')
         self.assertEqual(again['state'],'paused')
+
+    def test_cancel_releases_reserved_schedule_slot(self):
+        with self.app.db_connection() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS distribution_slots (profile TEXT NOT NULL,slot TEXT NOT NULL,batch_id TEXT NOT NULL,PRIMARY KEY(profile,slot))')
+            db.execute('CREATE TABLE IF NOT EXISTS distribution_materials (profile TEXT, fingerprint TEXT, folder TEXT, batch_id TEXT, PRIMARY KEY(profile,fingerprint))')
+            db.execute('CREATE TABLE IF NOT EXISTS distribution_assets (profile TEXT, sha256 TEXT, batch_id TEXT)')
+        group={'fingerprint':'fp-1','folder':str(self.root),'hashes':[hashlib.sha256(self.image.read_bytes()).hexdigest()],'slot':'2026-12-20 10:00'}
+        batch=self.service.create({'request_id':'slot','targets':{'douyin':dict(self.payload)},'paused':True},
+                                   reservation=group)['batches'][0]
+        with self.app.db_connection() as db:
+            self.assertEqual(db.execute('SELECT slot FROM distribution_slots').fetchall(),[('2026-12-20 10:00',)])
+        self.service.cancel(batch['id'])
+        with self.app.db_connection() as db:
+            self.assertEqual(db.execute('SELECT slot FROM distribution_slots').fetchall(),[])
 
     def test_result_check_never_pulls_a_queued_batch_back(self):
         item=self.create(paused=False);self.pub.prepare.return_value={'verified':True,'receipt':'token'}

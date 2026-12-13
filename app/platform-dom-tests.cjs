@@ -94,3 +94,22 @@ test('Channels selects a track with the row action without triggering preview', 
   await fn({action:'activate', platform:'channels', field:'music', option:'测试曲'});
   assert.equal(selected, true);
 });
+
+test('Channels cover confirm picks the official primary button when the wrapper also matches', async () => {
+  const button = (className, rect) => ({
+    innerText: '确认', className, getClientRects: () => [{}], scrollIntoView() {},
+    getBoundingClientRect: () => rect,
+  });
+  const dialog = {
+    outerHTML: '', getClientRects: () => [{}], innerText: '编辑封面',
+    querySelectorAll: s => s === 'button' ? [
+      button('weui-desktop-btn_wrp', {left:1,top:1,width:10,height:10}),
+      button('weui-desktop-btn weui-desktop-btn_primary', {left:100,top:200,width:60,height:30}),
+    ] : [],
+  };
+  const shadow = {querySelector:()=>dialog, querySelectorAll:()=>[dialog]};
+  const root = {querySelector:s=>s==='wujie-app'?{shadowRoot:shadow}:null, querySelectorAll:()=>[]};
+  const fn = vm.runInNewContext('('+source+')', {document:root, getComputedStyle:()=>({visibility:'visible'}), URL});
+  const point = await fn({action:'cover_confirm_point', platform:'channels'});
+  assert.equal(point.x,130);assert.equal(point.y,215);
+});

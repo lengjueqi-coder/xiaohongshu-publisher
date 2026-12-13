@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from platform_publishing import Publisher, TZ, channels_short_title, compare, file_stats, validate
+from platform_publishing import Publisher, TZ, channels_short_title, compare, file_stats, media_stamp, validate
 
 
 class PlatformPublishingTests(unittest.TestCase):
@@ -18,6 +18,30 @@ class PlatformPublishingTests(unittest.TestCase):
         self.file=(Path(self.tmp.name)/'image.jpg').resolve();self.file.write_bytes(b'media')
         self.payload=dict(platform='douyin',media_type='image',files=[str(self.file)],title='原始标题',content='第一行。\n第二行。',tags=['摄影'],declaration='无需添加自主声明',visibility='private',allow_download=False,publish_mode='immediate',schedule_time='')
         self.snapshot=dict(ready=True,url='https://creator.douyin.com/creator-micro/content/post/image',media_type='image',account='本人',account_id='test-account-1',fields=dict(title='原始标题',content='第一行。\n第二行。  #摄影 ',tags=['#摄影'],declaration='无需添加自主声明',collection='不选择合集',location='不显示位置',music='不添加音乐',activity='不参与活动',hotspot='不关联热点'),image_count=1,media_ready=True,media=['blob:one'],video=None,radios=['仅自己可见','不允许','不同时发布','立即发布'],errors=[])
+
+    def test_cover_preview_never_counts_as_media_fingerprint(self):
+        first={'images':[],'video':{'src':'https://preview/a.jpg','preview':True}}
+        second={'images':[],'video':{'src':'https://preview/b.jpg','preview':True}}
+        self.assertEqual(media_stamp(first),media_stamp(second))
+        # 上传中的 blob: 地址在换封面后就消失了，也不能当成“素材被替换”。
+        self.assertEqual(media_stamp({'images':[],'video':{'src':'blob:https://creator/x'}}),
+                         media_stamp(second))
+        self.assertNotEqual(media_stamp({'images':[],'video':{'src':'https://v/1.mp4'}}),
+                            media_stamp({'images':[],'video':{'src':'https://v/2.mp4'}}))
+
+    def test_video_without_decoded_duration_relies_on_official_submit_button(self):
+        video=(Path(self.tmp.name)/'clip.mp4').resolve();video.write_bytes(b'video')
+        payload={**self.payload,**dict(platform='douyin',media_type='video',files=[str(video)],cover=str(self.file))}
+        base={**self.snapshot,**dict(media_type='video',video={'src':'https://v.douyin.com/x.mp4','duration':None},
+              cover={'src':'https://cover/1.jpg'},radios=['公开','允许','不同时发布','立即发布'],
+              buttons=[{'text':'发布','disabled':False}])}
+        payload['native_cover']={'src':'https://cover/1.jpg'}
+        payload['visibility']='public';payload['allow_download']=True
+        checks=compare(payload,base)
+        ok=all(x['ok'] for x in checks)
+        self.assertTrue(ok,[x for x in checks if not x['ok']])
+        blocked={**base,'buttons':[{'text':'发布','disabled':True}]}
+        self.assertFalse(all(x['ok'] for x in compare(payload,blocked)))
 
     def test_exact_caption_and_real_topics_pass(self):
         self.assertTrue(all(x['ok'] for x in compare(self.payload,self.snapshot)))
@@ -78,6 +102,52 @@ class PlatformPublishingTests(unittest.TestCase):
     def test_media_replacement_blocks_verification(self):
         checks=compare(self.payload,self.snapshot,{'images':['blob:other'],'video':''})
         self.assertFalse(next(x['ok'] for x in checks if x['field']=='素材未被替换'))
+
+    def test_video_cover_is_validated_and_compared(self):
+        video=Path(self.tmp.name)/'clip.mp4';video.write_bytes(b'video')
+        cover=Path(self.tmp.name)/'cover.jpg';cover.write_bytes(b'cover')
+        payload={**self.payload,'media_type':'video','files':[str(video)],'cover':str(cover),
+                 'native_cover':{'src':'https://cdn/new-cover.jpg'}}
+        self.assertEqual(validate(payload)['cover'],str(cover.resolve()))
+        with self.assertRaisesRegex(ValueError,'只支持视频'):
+            validate({**self.payload,'cover':str(cover)})
+        with self.assertRaisesRegex(ValueError,'封面图片不存在'):
+            validate({**payload,'cover':str(Path(self.tmp.name)/'missing.jpg')})
+        snapshot={**self.snapshot,'media_type':'video','video':{'src':'blob:video','duration':8},
+                  'cover':{'src':'https://cdn/new-cover.jpg'}}
+        checks=compare(payload,snapshot)
+        self.assertTrue(next(x['ok'] for x in checks if x['field']=='独立封面与任务一致'))
+        snapshot['cover']={'src':'https://cdn/default-frame.jpg'}
+        checks=compare(payload,snapshot)
+        self.assertFalse(next(x['ok'] for x in checks if x['field']=='独立封面与任务一致'))
+
+    def test_cover_editor_confirms_and_reads_back_official_cover(self):
+        class FakePage:
+            def __init__(self,states,ready):
+                self.states=list(states);self.ready=list(ready);self.actions=[]
+            def background_input(self):self.actions.append('background')
+            def dom(self,action,**params):
+                self.actions.append(action)
+                if action=='cover_state':return self.states.pop(0) if len(self.states)>1 else self.states[0]
+                if action=='cover_editor_ready':return self.ready.pop(0)
+                if action=='open_cover_editor':return True
+                if action=='cover_confirm_point':return {'x':12,'y':34}
+                raise AssertionError(action)
+            def call(self,action,**params):
+                self.actions.append((action,params))
+                return True if action=='evaluate' else None
+        pub=self.publisher()
+        with patch('platform_publishing.time.sleep'):
+            page=FakePage([{'src':'https://cdn/default.jpg'},
+                           {'src':'https://cdn/new.jpg','check':'封面检测通过\n暂未发现封面低质问题'}],[False,True,False])
+            payload={'platform':'douyin','cover':'/tmp/cover.jpg'}
+            pub._ensure_cover(page,payload)
+            self.assertEqual(payload['native_cover']['src'],'https://cdn/new.jpg')
+            self.assertIn('files',[a[0] if isinstance(a,tuple) else a for a in page.actions])
+            self.assertIn('evaluate',[a[0] if isinstance(a,tuple) else a for a in page.actions])
+            page=FakePage([{'src':'https://cdn/default.jpg'},{'src':'https://cdn/default.jpg'}],[False,True,False])
+            with self.assertRaisesRegex(ValueError,'封面回读失败'):
+                pub._ensure_cover(page,{'platform':'douyin','cover':'/tmp/cover.jpg'})
 
     def publisher(self):
         database=Path(self.tmp.name)/'test.sqlite3'

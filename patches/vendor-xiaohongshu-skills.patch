@@ -1456,10 +1456,10 @@ index 0000000..497f4b2
 +  });
 +})()
 diff --git a/scripts/xhs/publish.py b/scripts/xhs/publish.py
-index 3863d67..c16667f 100644
+index 3863d67..d1a299b 100644
 --- a/scripts/xhs/publish.py
 +++ b/scripts/xhs/publish.py
-@@ -9,6 +9,8 @@ import re
+@@ -9,12 +9,13 @@ import re
  import time
  
  from .cdp import Page
@@ -1468,7 +1468,13 @@ index 3863d67..c16667f 100644
  from .errors import ContentTooLongError, PublishError, TitleTooLongError, UploadTimeoutError
  from .selectors import (
      CONTENT_EDITOR,
-@@ -54,7 +56,7 @@ def publish_image_content(page: Page, content: PublishImageContent) -> None:
+     CONTENT_LENGTH_ERROR,
+     CREATOR_TAB,
+-    DATETIME_INPUT,
+     FILE_INPUT,
+     IMAGE_PREVIEW,
+     ORIGINAL_SWITCH,
+@@ -54,7 +55,7 @@ def publish_image_content(page: Page, content: PublishImageContent) -> None:
      click_publish_button(page)
  
  
@@ -1477,7 +1483,7 @@ index 3863d67..c16667f 100644
      """填写图文发布表单，不点击发布按钮。
  
      Args:
-@@ -70,15 +72,23 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
+@@ -70,15 +71,23 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
      if not content.image_paths:
          raise PublishError("图片不能为空")
  
@@ -1503,7 +1509,7 @@ index 3863d67..c16667f 100644
  
      # 标签截取
      tags = content.tags[:10] if len(content.tags) > 10 else content.tags
-@@ -86,13 +96,18 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
+@@ -86,13 +95,18 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
          logger.warning("标签数量超过10，截取前10个")
  
      logger.info(
@@ -1523,7 +1529,7 @@ index 3863d67..c16667f 100644
      )
  
      # 填写表单（不点击发布）
-@@ -104,39 +119,108 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
+@@ -104,39 +118,123 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
          content.schedule_time,
          content.is_original,
          content.visibility,
@@ -1581,6 +1587,21 @@ index 3863d67..c16667f 100644
 +        PublishError: 找不到提交控件、提交被拒绝或平台未返回确认。
      """
 -    clicked = page.evaluate(
++    guard = page.evaluate(
++        r"""(() => {
++            const modal = document.querySelector('.r-captcha-modal, .captcha-modal, .verify-modal');
++            const visible = !!modal && modal.getBoundingClientRect().width > 0;
++            return {visible: visible, text: visible ? (modal.innerText || '').slice(0, 80) : ''};
++        })()"""
++    )
++    if isinstance(guard, dict) and guard.get("visible"):
++        # 实机确认：平台会先弹“扫码验证”，此时派发 publish 事件没有任何反应。
++        # 必须先让用户本人扫码；这里直接停发，避免把验证拦截误判成“已提交、状态不明”。
++        raise PublishError(
++            "小红书要求安全验证（" + (guard.get("text") or "扫码验证").replace("\n", " ")
++            + "），请先用小红书 App 扫码通过验证；本次没有提交，不会产生重复笔记"
++        )
++
 +    initial_url = str(page.evaluate("location.href") or "")
 +    dispatched = page.evaluate(
          """
@@ -1651,7 +1672,7 @@ index 3863d67..c16667f 100644
  
  
  def save_as_draft(page: Page) -> None:
-@@ -156,7 +240,7 @@ def save_as_draft(page: Page) -> None:
+@@ -156,7 +254,7 @@ def save_as_draft(page: Page) -> None:
          """
      )
      if clicked:
@@ -1660,7 +1681,7 @@ index 3863d67..c16667f 100644
          logger.info("已点击「暂存离开」，内容已保存到草稿箱")
      else:
          logger.warning("未找到「暂存离开」按钮")
-@@ -168,11 +252,30 @@ def save_as_draft(page: Page) -> None:
+@@ -168,11 +266,30 @@ def save_as_draft(page: Page) -> None:
  
  def _navigate_to_publish_page(page: Page) -> None:
      """导航到发布页面。"""
@@ -1693,7 +1714,7 @@ index 3863d67..c16667f 100644
  
  
  def _click_publish_tab(page: Page, tab_name: str) -> None:
-@@ -183,26 +286,35 @@ def _click_publish_tab(page: Page, tab_name: str) -> None:
+@@ -183,26 +300,35 @@ def _click_publish_tab(page: Page, tab_name: str) -> None:
          found = page.evaluate(
              f"""
              (() => {{
@@ -1744,7 +1765,7 @@ index 3863d67..c16667f 100644
                      }}
                  }}
                  
-@@ -210,12 +322,8 @@ def _click_publish_tab(page: Page, tab_name: str) -> None:
+@@ -210,12 +336,8 @@ def _click_publish_tab(page: Page, tab_name: str) -> None:
                  const allElements = document.querySelectorAll('*');
                  for (const el of allElements) {{
                      if (el.children.length === 0 && el.textContent.trim() === {json.dumps(tab_name)}) {{
@@ -1759,7 +1780,7 @@ index 3863d67..c16667f 100644
                          return 'clicked';
                      }}
                  }}
-@@ -232,7 +340,7 @@ def _click_publish_tab(page: Page, tab_name: str) -> None:
+@@ -232,7 +354,7 @@ def _click_publish_tab(page: Page, tab_name: str) -> None:
              # 尝试移除弹窗
              _remove_pop_cover(page)
  
@@ -1768,7 +1789,7 @@ index 3863d67..c16667f 100644
  
      # 调试：输出页面信息
      debug_info = page.evaluate("""
-@@ -263,36 +371,95 @@ def _remove_pop_cover(page: Page) -> None:
+@@ -263,36 +385,95 @@ def _remove_pop_cover(page: Page) -> None:
  # ========== 图片上传 ==========
  
  
@@ -1874,7 +1895,7 @@ index 3863d67..c16667f 100644
  
  
  # ========== 表单提交 ==========
-@@ -334,8 +501,16 @@ def _fill_publish_form(
+@@ -334,8 +515,16 @@ def _fill_publish_form(
      schedule_time: str | None,
      is_original: bool,
      visibility: str,
@@ -1891,7 +1912,7 @@ index 3863d67..c16667f 100644
      # 从正文末尾提取 hashtag 并合并到 tags
      content, tags = _extract_hashtags_from_content(content, tags)
  
-@@ -346,44 +521,350 @@ def _fill_publish_form(
+@@ -346,44 +535,350 @@ def _fill_publish_form(
      if title_len > 20:
          raise TitleTooLongError(str(title_len), "20")
  
@@ -1978,7 +1999,8 @@ index 3863d67..c16667f 100644
          except Exception as e:
 -            logger.warning("设置原创声明失败: %s", e)
 +            logger.warning("设置内容来源声明失败: %s", e)
-+
+ 
+-    logger.info("表单填写完成，等待确认发布")
 +    logger.info("表单填写完成，耗时 %.1fs，等待确认发布", time.monotonic()-started)
 +
 +
@@ -2192,8 +2214,7 @@ index 3863d67..c16667f 100644
 +        except Exception:
 +            pass
 +        return
- 
--    logger.info("表单填写完成，等待确认发布")
++
 +    try:
 +        page.trusted_click_at(search["x"], search["y"])
 +    except Exception:
@@ -2253,7 +2274,7 @@ index 3863d67..c16667f 100644
  
  
  def _find_content_element(page: Page) -> str:
-@@ -444,7 +925,7 @@ def _check_content_max_length(page: Page) -> None:
+@@ -444,7 +939,7 @@ def _check_content_max_length(page: Page) -> None:
  
  def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
      """输入标签。"""
@@ -2262,7 +2283,7 @@ index 3863d67..c16667f 100644
  
      # 先记录当前段落数（insertParagraph 之前），之后用于精确定位正文最后一段
      # 注意：必须在 insertParagraph 之前记录，否则 para_count_before 会包含新增的 tags 行
-@@ -470,7 +951,7 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
+@@ -470,7 +965,7 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
          }})()
          """
      )
@@ -2271,7 +2292,7 @@ index 3863d67..c16667f 100644
  
      for tag in tags:
          tag = tag.lstrip("#")
-@@ -498,44 +979,253 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
+@@ -498,65 +993,432 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
          }})()
          """
      )
@@ -2523,9 +2544,9 @@ index 3863d67..c16667f 100644
  # ========== 定时发布 ==========
  
  
-+def _set_schedule_enabled(page: Page, enabled: bool) -> None:
-+    def read_state():
-+        return page.evaluate(r"""(() => {
++def _schedule_enabled(page: Page):
++    """读取官方“定时发布”开关的当前状态；读不到返回 None。"""
++    return page.evaluate(r"""(() => {
 +          const e = document.querySelector('.post-time-wrapper .d-switch');
 +          if (!e) return null;
 +          const input = e.querySelector('input[type="checkbox"]');
@@ -2536,121 +2557,212 @@ index 3863d67..c16667f 100644
 +          return false;
 +        })()""")
 +
-+    current = read_state()
++
++def _set_schedule_enabled(page: Page, enabled: bool) -> None:
++    current = _schedule_enabled(page)
 +    if current is None:
 +        raise PublishError("无法确认发布页定时开关状态，请检查页面")
 +    if current != enabled:
 +        page.click_element(SCHEDULE_SWITCH)
 +        sleep_random(350, 700)
-+        if read_state() != enabled:
++        if _schedule_enabled(page) != enabled:
 +            raise PublishError("发布页定时开关未切换到所选模式")
 +
 +
++def _schedule_read_value(page: Page) -> str:
++    """读取官方排期输入框里平台真正生效的时间。"""
++    value = page.evaluate(
++        r"""(() => {const e = document.querySelector('.date-picker-container input');return e ? e.value : '';})()"""
++    )
++    return str(value or "")
++
++
++def _schedule_panel_visible(page: Page) -> bool:
++    return bool(page.evaluate(r"""!!document.querySelector('.d-datepicker-body')"""))
++
++
++def _open_schedule_panel(page: Page) -> None:
++    """打开官方日期面板；普通点击无效时再用真实鼠标点击兜底。"""
++    for _ in range(12):
++        if _schedule_panel_visible(page):
++            return
++        page.evaluate(
++            r"""(() => {
++                const input = document.querySelector('.date-picker-container input');
++                if (!input) throw new Error('未找到定时日期控件');
++                input.scrollIntoView({block: 'center'});
++                input.click();
++                input.focus();
++            })()"""
++        )
++        time.sleep(0.6)
++        if _schedule_panel_visible(page):
++            return
++        point = page.evaluate(
++            r"""(() => {
++                const wrapper = document.querySelector('.date-picker-container .d-datepicker-wrapper');
++                if (!wrapper) return null;
++                wrapper.scrollIntoView({block: 'center'});
++                const rect = wrapper.getBoundingClientRect();
++                if (rect.width <= 0 || rect.height <= 0) return null;
++                return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
++            })()"""
++        )
++        if isinstance(point, dict) and isinstance(point.get("x"), (int, float)):
++            page.trusted_click_at(point["x"], point["y"])
++            time.sleep(0.6)
++    raise PublishError("小红书定时日期面板没有打开，已停止设置排期")
++
++
++def _schedule_month(page: Page) -> tuple[int, int] | None:
++    values = page.evaluate(
++        r"""(() => Array.from(document.querySelectorAll('.d-datepicker-selector h6')).slice(0, 2)
++            .map((e) => (e.innerText || '').replace(/[^0-9]/g, '')))()"""
++    )
++    try:
++        return int(values[0]), int(values[1])
++    except (TypeError, ValueError, IndexError):
++        return None
++
++
++def _goto_schedule_month(page: Page, year: int, month: int) -> None:
++    for _ in range(24):
++        current = _schedule_month(page)
++        if current == (year, month):
++            return
++        # 头部 4 个图标依次是：上一年、上一月、下一月、下一年。
++        index = 1 if current and current > (year, month) else 2
++        clicked = page.evaluate(
++            f"""(() => {{
++                const icons = document.querySelectorAll('.d-datepicker-header .d-icon');
++                if (icons.length < 4) return false;
++                icons[{index}].click();
++                return true;
++            }})()"""
++        )
++        if not clicked:
++            raise PublishError("小红书定时面板没有月份切换按钮，无法选择目标日期")
++        time.sleep(0.4)
++    raise PublishError(f"小红书定时面板无法翻到 {year} 年 {month} 月")
++
++
++def _click_schedule_day(page: Page, day: int) -> None:
++    clicked = page.evaluate(
++        f"""(() => {{
++            const cells = Array.from(document.querySelectorAll('.d-datepicker-cell'))
++                .filter((e) => !/disabled/.test(e.className) && e.getBoundingClientRect().width > 0);
++            const cell = cells.find((e) => (e.innerText || '').trim() === {json.dumps(str(day))});
++            if (!cell) return false;
++            cell.scrollIntoView({{block: 'center'}});
++            // 实机确认：再点一次已选中的日期等于取消选择，官方会把定时开关弹回关闭。
++            if (/picked/.test(cell.className)) return true;
++            cell.click();
++            return true;
++        }})()"""
++    )
++    if not clicked:
++        raise PublishError(f"小红书定时面板没有可选的 {day} 日，已停止设置排期")
++    time.sleep(0.6)
++
++
++def _click_schedule_time(page: Page, column: int, value: int, label: str) -> None:
++    clicked = page.evaluate(
++        f"""(() => {{
++            const bars = document.querySelectorAll('.d-timepicker-timebar');
++            if (bars.length < 2) return false;
++            const cell = Array.from(bars[{column}].querySelectorAll('.d-timepicker-time'))
++                .find((e) => (e.innerText || '').replace(/[^0-9]/g, '') === {json.dumps(f'{value:02d}')});
++            if (!cell) return false;
++            cell.scrollIntoView({{block: 'center'}});
++            cell.click();
++            return true;
++        }})()"""
++    )
++    if not clicked:
++        raise PublishError(f"小红书定时面板没有找到{label} {value:02d}，已停止，不会替用户改时间")
++    time.sleep(0.5)
++
++
++def _schedule_time_ready(page: Page) -> bool:
++    """官方时间列是否还开着。
++
++    实机确认：点日期、点分钟都会让面板自动收起；此时必须重新点开输入框，
++    否则会把“面板已关闭”误判成“找不到 06 时”，从而停发。
++    """
++    return bool(
++        page.evaluate(
++            """(() => document.querySelectorAll('.d-timepicker-timebar').length >= 2)()"""
++        )
++    )
++
++
++def _close_schedule_panel(page: Page) -> None:
++    if not _schedule_panel_visible(page):
++        return
++    page.evaluate(
++        """(() => {
++            const title = document.querySelector('div.d-input input');
++            if (title) title.click();
++        })()"""
++    )
++    time.sleep(0.5)
++    if _schedule_panel_visible(page):
++        page.press_key("Escape")
++        time.sleep(0.4)
++
++
  def _set_schedule_publish(page: Page, schedule_time: str) -> None:
-     """设置定时发布。"""
+-    """设置定时发布。"""
++    """通过官方日期面板点选日期/小时/分钟，并回读平台真正生效的排期。"""
      from datetime import datetime
-@@ -546,15 +1236,92 @@ def _set_schedule_publish(page: Page, schedule_time: str) -> None:
+ 
+-    # 解析 ISO8601 时间
+     try:
+-        dt = datetime.fromisoformat(schedule_time)
++        dt = datetime.fromisoformat(str(schedule_time).replace(" ", "T"))
      except ValueError as e:
          raise PublishError(f"定时发布时间格式错误: {e}") from e
  
 -    # 点击定时发布开关
 -    page.click_element(SCHEDULE_SWITCH)
 -    time.sleep(0.8)
-+    _set_schedule_enabled(page, True)
-+
-+    # Native ``datetime-local`` inputs only accept the ``T`` separator.  Older
-+    # custom inputs accept a space, so try both and verify the value the page
-+    # actually retained instead of trusting a successful typing call.
-+    datetime_str = dt.strftime("%Y-%m-%dT%H:%M")
-+    legacy_datetime_str = dt.strftime("%Y-%m-%d %H:%M")
-+    expected_prefix = legacy_datetime_str
- 
+-
 -    # 设置日期时间
 -    datetime_str = dt.strftime("%Y-%m-%d %H:%M")
 -    page.select_all_text(DATETIME_INPUT)
 -    page.input_text(DATETIME_INPUT, datetime_str)
 -    time.sleep(0.5)
-+    def read_datetime_value() -> str:
-+        value = page.evaluate(
-+            f"""
-+            (() => {{
-+                const selector = {json.dumps(DATETIME_INPUT)};
-+                const visible = (el) => {{
-+                    const r = el.getBoundingClientRect();
-+                    const s = getComputedStyle(el);
-+                    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-+                }};
-+                const inputs = Array.from(document.querySelectorAll('input')).filter(visible);
-+                const input = document.querySelector(selector)
-+                    || inputs.find((el) => el.type === 'datetime-local' || el.type === 'date')
-+                    || inputs.find((el) => /日期|时间/.test(el.placeholder || ''))
-+                    || inputs.at(-1);
-+                return input ? (input.value || '') : '';
-+            }})()
-+            """
-+        )
-+        return str(value or "")
++    _set_schedule_enabled(page, True)
++    _open_schedule_panel(page)
++    # 实机确认的顺序：先点小时、再点分钟，最后点日期。点分钟会让面板自动收起，
++    # 点日期时如果当前时间是官方默认的“1 小时后”，官方还会把定时开关弹回关闭。
++    # 因此每一步之后都重新点开面板，最后回读开关和输入框，不一致就停发。
++    _click_schedule_time(page, 0, dt.hour, "小时")
++    if not _schedule_time_ready(page):
++        _open_schedule_panel(page)
++    _click_schedule_time(page, 1, dt.minute, "分钟")
++    if not _schedule_time_ready(page):
++        _open_schedule_panel(page)
++    _goto_schedule_month(page, dt.year, dt.month)
++    _click_schedule_day(page, dt.day)
++    _close_schedule_panel(page)
++    if not _schedule_enabled(page):
++        raise PublishError("小红书定时开关在设置排期后被平台取消，已停止，不会按未定时发布")
 +
-+    def matches_expected(value: str) -> bool:
-+        return value.replace("T", " ").startswith(expected_prefix)
-+
-+    def set_datetime_with_script(value: str) -> bool:
-+        result = page.evaluate(
-+            f"""
-+            (() => {{
-+                const selector = {json.dumps(DATETIME_INPUT)};
-+                const visible = (el) => {{
-+                    const r = el.getBoundingClientRect();
-+                    const s = getComputedStyle(el);
-+                    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-+                }};
-+                const inputs = Array.from(document.querySelectorAll('input')).filter(visible);
-+                const input = document.querySelector(selector)
-+                    || inputs.find((el) => el.type === 'datetime-local' || el.type === 'date')
-+                    || inputs.find((el) => /日期|时间/.test(el.placeholder || ''))
-+                    || inputs.at(-1);
-+                if (!input) return false;
-+                const nextValue = {json.dumps(value)};
-+                const proto = Object.getPrototypeOf(input);
-+                const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-+                if (desc && desc.set) desc.set.call(input, nextValue);
-+                else input.value = nextValue;
-+                input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-+                input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-+                return true;
-+            }})()
-+            """
-+        )
-+        return bool(result)
-+
-+    input_written = False
-+    for value, use_script in (
-+        (datetime_str, False),
-+        (datetime_str, True),
-+        (legacy_datetime_str, False),
-+        (legacy_datetime_str, True),
-+    ):
-+        try:
-+            if use_script:
-+                set_datetime_with_script(value)
-+            else:
-+                page.select_all_text(DATETIME_INPUT)
-+                page.input_text(DATETIME_INPUT, value)
-+        except Exception:
-+            continue
-+        if matches_expected(read_datetime_value()):
-+            input_written = True
-+            break
-+    if not input_written:
-+        actual = read_datetime_value()
++    # 只有输入框里平台真正保留的时间才算数；不一致就停发，不能按错误时间发布。
++    expected = dt.strftime("%Y-%m-%d %H:%M")
++    actual = _schedule_read_value(page).replace("T", " ").strip()[:16]
++    if actual != expected:
 +        raise PublishError(
-+            f"定时发布时间未写入输入框（期望 {datetime_str}，实际 {actual or '空'}）"
++            f"小红书定时排期回读不一致：期望 {expected}，官方页面为 {actual or '空'}，已停止，不会按错误时间发布"
 +        )
-+    sleep_random(350, 700)
  
-     logger.info("已设置定时发布: %s", datetime_str)
+-    logger.info("已设置定时发布: %s", datetime_str)
++    logger.info("已通过官方日期面板设置定时发布: %s", expected)
  
-@@ -564,11 +1331,10 @@ def _set_schedule_publish(page: Page, schedule_time: str) -> None:
+ 
+ # ========== 可见范围 ==========
+@@ -564,11 +1426,10 @@ def _set_schedule_publish(page: Page, schedule_time: str) -> None:
  
  def _set_visibility(page: Page, visibility: str) -> None:
      """设置可见范围。"""
@@ -2664,7 +2776,7 @@ index 3863d67..c16667f 100644
      if visibility not in supported:
          raise PublishError(
              f"不支持的可见范围: {visibility}，支持: 公开可见、仅自己可见、仅互关好友可见"
-@@ -576,7 +1342,7 @@ def _set_visibility(page: Page, visibility: str) -> None:
+@@ -576,7 +1437,7 @@ def _set_visibility(page: Page, visibility: str) -> None:
  
      # 点击下拉框
      page.click_element(VISIBILITY_DROPDOWN)
@@ -2673,7 +2785,7 @@ index 3863d67..c16667f 100644
  
      # 查找并点击目标选项
      clicked = page.evaluate(
-@@ -598,13 +1364,225 @@ def _set_visibility(page: Page, visibility: str) -> None:
+@@ -598,13 +1459,225 @@ def _set_visibility(page: Page, visibility: str) -> None:
          raise PublishError(f"未找到可见范围选项: {visibility}")
  
      logger.info("已设置可见范围: %s", visibility)
@@ -2901,7 +3013,7 @@ index 3863d67..c16667f 100644
      """设置原创声明。"""
      # 查找原创声明卡片并点击开关
      result = page.evaluate(
-@@ -616,7 +1594,10 @@ def _set_original(page: Page) -> None:
+@@ -616,7 +1689,10 @@ def _set_original(page: Page) -> None:
                  const sw = card.querySelector({json.dumps(ORIGINAL_SWITCH)});
                  if (!sw) continue;
                  const input = sw.querySelector('input[type="checkbox"]');
@@ -2913,7 +3025,7 @@ index 3863d67..c16667f 100644
                  sw.click();
                  return 'clicked';
              }}
-@@ -625,22 +1606,22 @@ def _set_original(page: Page) -> None:
+@@ -625,22 +1701,22 @@ def _set_original(page: Page) -> None:
          """
      )
  
@@ -2943,7 +3055,7 @@ index 3863d67..c16667f 100644
  
      # 勾选 checkbox
      page.evaluate(
-@@ -656,7 +1637,7 @@ def _confirm_original_declaration(page: Page) -> None:
+@@ -656,7 +1732,7 @@ def _confirm_original_declaration(page: Page) -> None:
          })()
          """
      )
@@ -2952,14 +3064,14 @@ index 3863d67..c16667f 100644
  
      # 点击声明原创按钮
      result = page.evaluate(
-@@ -687,4 +1668,4 @@ def _confirm_original_declaration(page: Page) -> None:
+@@ -687,4 +1763,4 @@ def _confirm_original_declaration(page: Page) -> None:
          raise PublishError("声明原创按钮仍处于禁用状态")
  
      logger.info("已成功点击声明原创按钮")
 -    time.sleep(0.3)
 +    sleep_random(200, 450)
 diff --git a/scripts/xhs/publish_video.py b/scripts/xhs/publish_video.py
-index 35277d0..c6a04b6 100644
+index 35277d0..323a1e8 100644
 --- a/scripts/xhs/publish_video.py
 +++ b/scripts/xhs/publish_video.py
 @@ -3,8 +3,10 @@
@@ -3022,6 +3134,158 @@ index 35277d0..c6a04b6 100644
      logger.info("视频上传/处理完成")
  
  
+@@ -171,3 +193,151 @@ def _js_str(s: str) -> str:
+     import json
+ 
+     return json.dumps(s)
++
++
++# ========== 独立封面 ==========
++
++COVER_EDITOR = ".main-cover-editor-modal"
++
++
++def _cover_background(page: Page) -> str:
++    """读取官方封面区当前展示的封面图（自定义封面会换成新图）。"""
++    value = page.evaluate(
++        r"""(() => {
++            const area = document.querySelector('.publish-page-content-cover');
++            if (!area) return '';
++            const def = area.querySelector('.default');
++            const bg = def ? (getComputedStyle(def).backgroundImage || '') : '';
++            const img = area.querySelector('img');
++            const src = img ? (img.getAttribute('src') || '') : '';
++            return bg && bg !== 'none' ? bg : src;
++        })()"""
++    )
++    return str(value or "")
++
++
++def set_video_cover(page: Page, cover_path: str) -> dict:
++    """上传独立封面，在官方封面弹窗确认，并回读平台真正生效的封面。"""
++    path = Path(cover_path).expanduser()
++    if not path.is_file() or path.suffix.lower() not in ('.jpg', '.jpeg', '.png', '.webp'):
++        raise PublishError("请选择有效的封面图片（jpg/png/webp）")
++
++    before = _cover_background(page)
++
++    opened = False
++    for _ in range(60):
++        if page.evaluate(f"!!document.querySelector({json.dumps(COVER_EDITOR)})"):
++            opened = True
++            break
++        opened = page.evaluate(
++            """(() => {
++                const entry = Array.from(document.querySelectorAll('.cover-edit-entry'))
++                    .find((e) => /编辑封面/.test(e.innerText || ''));
++                if (!entry) return false;
++                entry.scrollIntoView({block: 'center'});
++                entry.click();
++                return true;
++            })()"""
++        )
++        if opened:
++            break
++        time.sleep(0.5)
++    if not opened:
++        raise PublishError("小红书视频页没有找到“编辑封面”入口，已停止，不会用默认帧顶替")
++
++    for _ in range(30):
++        if page.evaluate(f"!!document.querySelector({json.dumps(COVER_EDITOR)})"):
++            break
++        time.sleep(0.5)
++    else:
++        raise PublishError("小红书封面编辑窗口没有打开，已停止")
++
++    for _ in range(20):
++        if page.evaluate("""Boolean(document.querySelector('input[type=file][accept*="image"]'))"""):
++            break
++        page.evaluate(
++            f"""(() => {{
++                const modal = document.querySelector({json.dumps(COVER_EDITOR)});
++                if (!modal) return;
++                const button = Array.from(modal.querySelectorAll('button'))
++                    .find((e) => /上传/.test(e.innerText || ''));
++                if (button) button.click();
++            }})()"""
++        )
++        time.sleep(0.5)
++    page.set_file_input('input[type=file][accept*="image"]', [str(path)])
++
++    for _ in range(60):
++        ready = page.evaluate(
++            f"""(() => {{
++                const modal = document.querySelector({json.dumps(COVER_EDITOR)});
++                if (!modal) return false;
++                const buttons = Array.from(modal.querySelectorAll('button'))
++                    .filter((e) => e.getBoundingClientRect().width > 0 && (e.innerText || '').trim() === '完成');
++                return buttons.length === 1 && !buttons[0].disabled;
++            }})()"""
++        )
++        if ready:
++            break
++        time.sleep(0.5)
++    else:
++        raise PublishError("封面图片上传未完成，已停止，不会用默认帧顶替")
++
++    if not page.evaluate(
++        f"""(() => {{
++            const modal = document.querySelector({json.dumps(COVER_EDITOR)});
++            if (!modal) return false;
++            const button = Array.from(modal.querySelectorAll('button'))
++                .find((e) => e.getBoundingClientRect().width > 0 && (e.innerText || '').trim() === '完成');
++            if (!button) return false;
++            button.click();
++            return true;
++        }})()"""
++    ):
++        raise PublishError("小红书封面弹窗没有“完成”按钮，已停止")
++
++    evidence = ""
++    for _ in range(40):
++        evidence = str(
++            page.evaluate(
++                """(() => Array.from(document.querySelectorAll('.cover-plugin-detect'))
++                    .map((e) => (e.innerText || '').trim()).filter(Boolean).join(' '))()"""
++            )
++            or ""
++        )
++        if evidence:
++            break
++        time.sleep(0.5)
++    _close_cover_editor(page)
++
++    after = _cover_background(page)
++    if not evidence or not after or after == before:
++        raise PublishError("小红书封面回读不一致：官方页面没有换成独立封面，已停止")
++    logger.info("已设置小红书独立封面：%s", evidence[:60])
++    return {"src": after[:300], "evidence": evidence[:200]}
++
++
++def _close_cover_editor(page: Page) -> None:
++    """完成封面后关闭官方弹窗；有“关闭后不保留”确认时选择确定关闭。"""
++    page.evaluate(
++        f"""(() => {{
++            const modal = document.querySelector({json.dumps(COVER_EDITOR)});
++            const icon = modal ? modal.querySelector('.close-icon') : null;
++            if (icon) icon.click();
++        }})()"""
++    )
++    time.sleep(0.8)
++    closed = page.evaluate(
++        """(() => {
++            const dialog = document.querySelector('.cover-close-modal');
++            if (!dialog) return true;
++            const button = Array.from(dialog.querySelectorAll('button'))
++                .find((e) => (e.innerText || '').trim() === '确定');
++            if (!button) return false;
++            button.click();
++            return true;
++        })()"""
++    )
++    if not closed:
++        page.press_key("Escape")
++    time.sleep(0.6)
 diff --git a/scripts/xhs/selectors.py b/scripts/xhs/selectors.py
 index 66cbc0c..b098544 100644
 --- a/scripts/xhs/selectors.py

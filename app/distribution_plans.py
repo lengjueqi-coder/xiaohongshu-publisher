@@ -303,6 +303,8 @@ class DailyPlans:
                      'expected_user_id': c['expected_accounts'][platform]}
                 if video:
                     d['video_path'] = group['files'][0]
+                    if group.get('cover'):
+                        d['cover'] = group['cover']
                     d.pop('allow_copy', None)
                 targets[platform] = {'media_type': group['kind'], 'payload': d}
                 continue
@@ -320,6 +322,8 @@ class DailyPlans:
                     settings['short_title'] = short if 6 <= len(short) <= 16 else ''
             d = {'declaration': DECLARATIONS[platform][0], 'visibility': 'public', **settings, **common,
                  'platform': platform, 'media_type': group['kind'], 'files': group['files']}
+            if group['kind'] == 'video' and group.get('cover'):
+                d['cover'] = group['cover']
             # 同一份素材先经小红书压缩，抖音/视频号拿到的是压缩成品，大小在入队时复核。
             targets[platform] = validate(d, defer_size='xhs' in group['targets'] and group['kind'] == 'image')
         return targets

@@ -98,6 +98,11 @@ FORM_STATE = r"""(() => {
     visibility:text(document.querySelector('div.permission-card-wrapper div.d-select-content')),
     schedule:document.querySelector('.date-picker-container input')?.value||'',
     schedule_on:isOn(document.querySelector('.post-time-wrapper .d-switch')),
+    cover:(()=>{const area=document.querySelector('.publish-page-content-cover');if(!area)return null;
+      const def=area.querySelector('.default');const bg=def?(getComputedStyle(def).backgroundImage||''):'';
+      const img=area.querySelector('img');const src=img?(img.getAttribute('src')||''):'';
+      return {src:(bg&&bg!=='none'?bg:src).slice(0,300),
+        evidence:Array.from(area.querySelectorAll('.cover-plugin-detect')).map(e=>(e.innerText||'').trim()).filter(Boolean).join(' ').slice(0,200)};})(),
     original:isOn(card?.querySelector('.d-switch')),alerts,
     allow_copy:isOn(Array.from(document.querySelectorAll('.custom-switch-card')).find(e=>text(e)==='允许正文复制')?.querySelector('.d-switch')),
     source_note:text(document.querySelector('.publish-page-content-setting-content .wrapper .notation')),
@@ -150,6 +155,11 @@ def validate_state(state, payload):
         if not video.get('duration') and state.get('submit_ready') is not True:
             raise ValueError('视频尚未上传或转码完成，请稍后重新核对')
         if payload.get('native_video_src') and payload['native_video_src']!=video['src']:raise ValueError('官方视频在核对后发生变化')
+        if payload.get('cover'):
+            cover=state.get('cover') or {}
+            if not cover.get('src'):raise ValueError('小红书封面尚未设置或无法读取，已暂停')
+            if payload.get('native_cover') and payload['native_cover']!=cover['src']:
+                raise ValueError('小红书独立封面在核对后发生变化，请重新填写')
     if expected_images and int(state.get("image_count") or 0) != expected_images:
         raise ValueError(f"发布页图片数量不一致：期望 {expected_images} 张，页面 {int(state.get('image_count') or 0)} 张（可能还在上传）")
     if expected_images and "native_image_refs" in payload:

@@ -23,7 +23,7 @@ DECLARATIONS={
  'douyin':['无需添加自主声明','内容由AI生成','内容为个人观点或见解','内容为转载信息','内容含营销推广信息','虚构演绎，仅供娱乐'],
  'channels':['无需标注','含AI生成内容','内容为虚构剧情，仅供娱乐','个人观点，仅供参考','内容包含营销广告','内容为自行拍摄','内容为转载'],
 }
-FIELDS={'platform','media_type','title','short_title','content','tags','files','visibility','allow_download','publish_mode','schedule_time','declaration','location','collection','activity','music','hotspot','native_settings','shoot_date','shoot_region','repost_source','repost_origin'}
+FIELDS={'platform','media_type','title','short_title','content','tags','files','cover','native_cover','visibility','allow_download','publish_mode','schedule_time','declaration','location','collection','activity','music','hotspot','native_settings','shoot_date','shoot_region','repost_source','repost_origin'}
 EMPTY_OPTIONS={'collection':'不选择合集','location':'不显示位置','activity':'不参与活动','music':'不添加音乐','hotspot':'不关联热点'}
 # 视频号短标题只接受这些字符；出现 × 等符号时官方“发表”按钮会直接置灰。
 CHANNELS_SHORT_TITLE_ALLOWED=re.compile(r"[0-9A-Za-z\u4e00-\u9fff 《》“”‘’\"':：+？?%℃]")
@@ -105,6 +105,19 @@ def validate(payload, now=None, *, defer_size=False):
             # 小红书同组分发会先压缩再上传，这里不拦原始大图；压缩后的成品会在入队时再校验。
             if not defer_size:raise ValueError('素材大小不符合平台要求：'+f.name)
         d['files'].append(str(f))
+    if d.get('cover'):
+        if media!='video':raise ValueError('独立封面目前只支持视频；图文的第一张图就是封面')
+        raw=d['cover']
+        if not isinstance(raw,str):raise ValueError('封面路径无效')
+        cover=Path(raw).expanduser().resolve()
+        if not cover.is_file() or cover.suffix.lower() not in {'.jpg','.jpeg','.png','.webp'}:
+            raise ValueError('封面图片不存在或类型不支持：'+cover.name)
+        if not 0<cover.stat().st_size<=20*1024**2:raise ValueError('封面图片不能超过 20MB：'+cover.name)
+        d['cover']=str(cover)
+    else:d.pop('cover',None)
+    if d.get('native_cover') is not None and not isinstance(d['native_cover'],dict):
+        raise ValueError('封面回读快照格式错误')
+    elif not d.get('native_cover'):d.pop('native_cover',None)
     mode=d.get('publish_mode','immediate')
     if mode not in ('immediate','scheduled'):raise ValueError('发布方式无效')
     if mode=='scheduled' and platform=='douyin' and d.get('visibility','public')!='public':raise ValueError('抖音选择定时会恢复为公开；私密或好友可见请使用立即发布')
@@ -118,6 +131,14 @@ def validate(payload, now=None, *, defer_size=False):
     if not isinstance(d.get('native_settings',{}),dict):raise ValueError('官方设置快照格式错误')
     if d.get('native_settings'):raise ValueError('未识别的官方附加设置，请在官方页面核对')
     return d
+
+
+def submit_ready(snapshot):
+    """官方提交按钮是否可用；抖音读不到视频时长时用它作为转码完成的证据。"""
+    return any(
+        str(b.get('text') or '').strip() in ('发布', '立即发布', '发表') and not b.get('disabled')
+        for b in snapshot.get('buttons') or []
+    )
 
 
 def compare(payload, snapshot, expected_media=None):
@@ -142,9 +163,21 @@ def compare(payload, snapshot, expected_media=None):
         check('图片数量',len(payload['files']),snapshot.get('image_count'))
         check('图片处理完成',True,snapshot.get('media_ready',False))
     else:
-        check('视频就绪',True,bool(snapshot.get('video') and snapshot['video'].get('src')))
-        duration=(snapshot.get('video') or {}).get('duration')
-        check('视频时长符合要求',True,isinstance(duration,(int,float)) and 0<duration<=(3 if p=='douyin' else 8)*3600)
+        video=snapshot.get('video') or {}
+        check('视频就绪',True,bool(video.get('src')))
+        duration=video.get('duration')
+        limit=(3 if p=='douyin' else 8)*3600
+        if isinstance(duration,(int,float)) and duration>0:
+            check('视频时长符合要求',True,duration<=limit)
+        else:
+            # 抖音改版后页面不再渲染 <video>，读不到时长；官方转码没完成时提交按钮是灰的，
+            # 所以用官方按钮状态作为“已转码可用”的证据，不假装读过时长。
+            check('视频时长符合要求（以官方提交按钮为准）',True,submit_ready(snapshot))
+    if payload.get('cover'):
+        native=(payload.get('native_cover') or {}).get('src')
+        actual=(snapshot.get('cover') or {}).get('src')
+        check('独立封面已设置',True,bool(native))
+        check('独立封面与任务一致',native or '',actual or '')
     if expected_media is not None:check('素材未被替换',True,expected_media==media_stamp(snapshot))
     radio=snapshot.get('radios',[])
     if p=='douyin':
@@ -164,7 +197,67 @@ def compare(payload, snapshot, expected_media=None):
 
 
 def media_stamp(snapshot):
-    return {'images':snapshot.get('media',[]),'video':(snapshot.get('video') or {}).get('src','')}
+    video=snapshot.get('video') or {}
+    src=str(video.get('src') or '')
+    # 抖音改版后页面不再渲染 <video>：上传过程中拿到的是 blob: 临时地址，换独立封面后
+    # 只剩封面预览图。两者都不是稳定的素材指纹，素材一致性改由上传文件的大小和摘要保证。
+    if video.get('preview') or src.startswith(('blob:','data:')):src=''
+    return {'images':snapshot.get('media',[]),'video':src}
+
+
+def apply_cover(page, d):
+    """在官方封面弹窗上传、裁剪确认并回读；不一致就停，不用默认帧顶替。"""
+    native=(d.get('native_cover') or {}).get('src','')
+    current=page.dom('cover_state') or {}
+    if native and native==current.get('src'):return
+    page.background_input()
+    page.dom('open_cover_editor')
+    for _ in range(40):
+        time.sleep(.25)
+        if page.dom('cover_editor_ready'):break
+    else:raise ValueError('封面编辑弹窗没有打开，已停止，不会用默认帧顶替')
+    expr=("document.querySelector('wujie-app').shadowRoot.querySelector('.edit-cover-dialog input[type=file]')"
+          if d['platform']=='channels' else
+          'document.querySelector(\'.dy-creator-content-modal input[type=file][accept*="image"]\')')
+    page.call('files',expression=expr,files=[d['cover']])
+    if d['platform']=='channels':
+        for _ in range(120):
+            time.sleep(.25)
+            if page.dom('cover_upload_ready'):break
+        else:raise ValueError('封面图片没有进入官方裁剪框，已停止，不会用默认帧顶替')
+    else:
+        time.sleep(6)
+    if d['platform']=='douyin':
+        confirmed=page.call('evaluate',expression="""(() => {
+            const modal=document.querySelector('.dy-creator-content-modal');
+            if(!modal)return false;
+            const buttons=[...modal.querySelectorAll('button')].filter((e)=>e.getClientRects().length>0&&(e.innerText||'').trim()==='完成');
+            if(buttons.length!==1)return false;
+            buttons[0].click();
+            return true;
+        })()""")
+        if not confirmed:raise ValueError('抖音封面弹窗没有“完成”按钮，已停止')
+    else:
+        point=None
+        for _ in range(60):
+            point=page.dom('cover_confirm_point')
+            if point:break
+            time.sleep(.25)
+        if not point:raise ValueError('封面弹窗没有可用的确认按钮，已停止')
+        page.call('click',**point)
+    after={}
+    evidence=''
+    for _ in range(80):
+        time.sleep(.25)
+        after=page.dom('cover_state') or {}
+        if d['platform']=='channels':
+            evidence=str(page.dom('cover_toast') or '')
+            if '封面已更新' in evidence or (after.get('src') and after.get('src')!=current.get('src')):break
+        elif after.get('src') and after.get('src')!=current.get('src'):break
+    if not after.get('src') or after.get('src')==current.get('src'):
+        raise ValueError('封面回读失败：官方页面没有换成独立封面，已停止')
+    d['native_cover']={**after,'evidence':evidence}
+    return d['native_cover']
 
 
 def profile_scope(publisher, profile):
@@ -377,7 +470,7 @@ class Publisher:
             s=page.snapshot()
             if s.get('risky') or s.get('errors'):raise ValueError('官方上传提示：'+'；'.join(s.get('errors') or ['请先处理安全验证']))
             media=media_stamp(s)
-            complete=s['ready'] and ((kind=='image' and s['image_count']==len(files) and s.get('media_ready')) or (kind=='video' and s.get('video') and s['video'].get('src') and s['video'].get('duration')))
+            complete=s['ready'] and ((kind=='image' and s['image_count']==len(files) and s.get('media_ready')) or (kind=='video' and s.get('video') and s['video'].get('src') and (s['video'].get('duration') or submit_ready(s))))
             stable=stable+1 if complete and previous==media else 0
             previous=media
             if stable>=3:
@@ -414,8 +507,18 @@ class Publisher:
                 page.choose(field,value)
         if d.get('publish_mode')=='scheduled':page.schedule(d['schedule_time'])
         else:page.radio('立即发布' if platform=='douyin' else '不定时')
+        if d.get('cover'):
+            apply_cover(page,d)
+            # 换独立封面会改变官方页的视频预览（抖音直接不再渲染 <video>），
+            # 所以素材指纹要在封面处理完之后再记一次，避免把自家改封面当成“素材被替换”。
+            uploaded=self.uploads.get(self._upload_key(platform,page.tab_id))
+            if uploaded:uploaded['media']=media_stamp(page.snapshot())
         time.sleep(.4)
         return self.verify(d)
+
+    def _ensure_cover(self,page,d):
+        """兼容旧调用；实现见模块级 apply_cover。"""
+        apply_cover(page,d)
 
     def prepare(self, request):
         """Create/upload only when needed, preserving previously verified drafts."""
@@ -456,6 +559,7 @@ class Publisher:
         if payload['platform']=='douyin' or payload['media_type']=='image':effective.pop('short_title',None)
         if payload['platform']=='channels' and payload['media_type']=='video':effective.pop('title',None)
         effective.pop('native_settings',None)
+        effective.pop('native_cover',None)
         effective.pop('files',None)
         return digest({'platform':payload['platform'],'account':binding.get('account_id') or binding.get('account',''),'payload':effective,'files':[s[-1] for s in file_stats(payload['files'])]})
 

@@ -60,6 +60,7 @@ def prepare(app, request):
     if not identity.get('user_id'):raise ValueError('请先在小红书模块识别当前账号')
     if len(payload.get('tags',[]))>10:raise ValueError('小红书最多 10 个话题')
     files=[payload.get('video_path')] if request['media_type']=='video' else payload.get('images',[])
+    if request['media_type']=='video' and payload.get('cover'):files=files+[payload['cover']]
     if not files or any(not isinstance(f,str) or not f for f in files):raise ValueError('请选择小红书视频或图片素材')
     payload['media_type']=request['media_type']
     binding={'profile_dir':profile,'user_id':identity['user_id'],'files':file_stats(files)}
@@ -137,6 +138,7 @@ def submit(app, request):
     payload,prepared,binding=[json.loads(v) for v in row[:3]]
     app.require_active_profile(payload)
     files=[payload.get('video_path')] if payload.get('media_type')=='video' else payload.get('images',[])
+    if payload.get('media_type')=='video' and payload.get('cover'):files=files+[payload['cover']]
     if file_stats(files)!=binding['files']:raise ValueError('小红书素材已变化，已阻止提交')
     pending=app.manual_pending(binding['profile_dir']) or {}
     if pending.get('history_id')!=prepared['history_id']:raise ValueError('小红书待确认页面已变化，请重新核对')
@@ -160,7 +162,12 @@ def submit(app, request):
             app.clear_manual_pending(prepared['history_id'],binding['profile_dir'])
             status='submitted';message='小红书已收到平台提交确认，最终审核状态请到笔记管理查看'
         else:
-            status='unknown';message=result.get('message') or '小红书已尝试提交，结果待核对，请勿重复发布'
+            detail=str(result.get('message') or '')
+            if '安全验证' in detail:
+                # 平台先弹扫码验证，此时 publish 事件没有任何反应，官方没有收到提交。
+                status='failed';message='小红书要求扫码验证，已停发：'+detail
+            else:
+                status='unknown';message=detail or '小红书已尝试提交，结果待核对，请勿重复发布'
     except Exception as exc:
         status='unknown';message='小红书提交结果待核对：'+str(exc)
     with app.db_connection() as db:db.execute('UPDATE platform_xhs_receipts SET status=?,message=? WHERE id=?',(status,message,token))

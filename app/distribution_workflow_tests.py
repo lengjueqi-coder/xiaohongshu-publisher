@@ -140,6 +140,18 @@ class DistributionWorkflowTests(unittest.TestCase):
         self.assertEqual(groups[0]['files'], [str(video)])
         self.assertEqual(groups[0]['cover'], str(cover))
 
+    def test_independent_cover_reaches_all_three_platform_targets(self):
+        self.add_media('one/短片.mp4')
+        cover = self.add_media('one/短片-封面.jpg')
+        config = self.plans._checked_config(self.fixed(
+            kind='video', order='latest', targets=['xhs', 'douyin', 'channels']))
+        group = self.plans.scan('profile', config)[0]
+        config = {**config, 'expected_accounts': {'xhs': 'xhs-one', 'douyin': 'douyin-one', 'channels': 'channels-one'}}
+        targets = self.plans._targets('profile', config, group, {'title': '标题', 'content': '正文'}, '')
+        self.assertEqual(targets['xhs']['payload']['cover'], str(cover))
+        self.assertEqual(targets['douyin']['cover'], str(cover))
+        self.assertEqual(targets['channels']['cover'], str(cover))
+
     def test_append_missing_platform_for_legacy_folder_mark(self):
         self.add_media('11月/张三-已发布26.11.3/精修/a.jpg')
         c = self.plans._checked_config(self.fixed(keyword='张三', targets=['xhs', 'douyin']))

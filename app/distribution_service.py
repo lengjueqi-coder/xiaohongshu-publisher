@@ -159,6 +159,15 @@ class DistributionService:
                         files.append(frozen[str(path)])
                     d[key]=files
                     if video:d['video_path']=files[0];d['images']=[]
+                    if d.get('cover'):
+                        cover=Path(d['cover']).expanduser().resolve()
+                        if str(cover) not in frozen:
+                            before=file_stats([str(cover)])
+                            target=folder/(f'{len(frozen)+1:02d}'+cover.suffix.lower())
+                            shutil.copy2(cover,target)
+                            if before!=file_stats([str(cover)]):raise ValueError('复制过程中封面发生变化，请等待文件保存完成')
+                            frozen[str(cover)]=str(target)
+                        d['cover']=frozen[str(cover)]
                 if reservation and set(asset_hashes)!=set(reservation['hashes']):raise ValueError('生成文案期间素材发生变化，请等待保存完成后重新制作')
                 now=time.time()
                 with self.app.db_connection() as db:
@@ -367,6 +376,9 @@ class DistributionService:
                     db.execute('DELETE FROM distribution_assets WHERE batch_id=?',(batch,))
                 # Only a batch with no attempt at all may return its sources to the pool.
                 db.execute("DELETE FROM media_claims WHERE owner=?",('batch:'+batch,))
+                # 取消后必须把排期占用一起释放，否则这一天的时段会一直算作已用。
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='distribution_slots'").fetchone():
+                    db.execute('DELETE FROM distribution_slots WHERE batch_id=?',(batch,))
             for step in item[0]['steps']:
                 if step['platform']=='xhs' and step['receipt']:
                     with self.app.db_connection() as db:

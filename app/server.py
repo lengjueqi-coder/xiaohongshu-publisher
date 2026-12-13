@@ -3159,6 +3159,13 @@ def click_publish(history_id: int | None = None) -> dict[str, Any]:
         if history_id:
             update_history_status(history_id, "unknown")
         return {"ok": False, "uncertain": True, "message": message, "result": result}
+    failure = result.get("json") if isinstance(result.get("json"), dict) else {}
+    reason = str(failure.get("error") or failure.get("message") or result.get("stderr") or "")
+    if "安全验证" in reason:
+        # 平台先弹扫码验证，publish 事件没有任何反应，官方没有收到这次提交。
+        if history_id:
+            update_history_status(history_id, "failed")
+        return {"ok": False, "message": reason.strip(), "result": result}
     if history_id:
         update_history_status(history_id, "unknown")
     return {"ok": False, "result": result}

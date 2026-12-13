@@ -51,6 +51,46 @@ async function officialPage(p) {
     return text(e);
   }
   function radio(value) {return vis('label').filter(e=>text(e)===value&&e.querySelector('input[type=radio],input[type=checkbox]'));}
+  function coverState() {
+    if(p.platform==='douyin'){
+      const srcs=vis('.coverControl-CjlzqC img').map(e=>e.getAttribute('src')||'');
+      return {src:srcs[0]||'',horizontal:srcs[1]||'',check:text(root.querySelector('.cover-check')||document.querySelector('.cover-check'))};
+    }
+    const img=root.querySelector('.cover-preview-wrap .vertical-img-wrap img');
+    return {src:img?(img.getAttribute('src')||''):'',horizontal:'',check:''};
+  }
+  function coverEditor() {
+    if(p.platform==='douyin')return vis('.dy-creator-content-modal').at(0)||null;
+    return vis('.edit-cover-dialog').at(-1)||null;
+  }
+  function coverConfirmPoint() {
+    const dialog=coverEditor();
+    if(!dialog)return null;
+    const label=p.platform==='douyin'?'完成':'确认';
+    // 视频号改版后弹窗里“确认”会同时出现外层 weui-desktop-btn_wrp 和内层按钮，
+    // 旧逻辑要求恰好一个按钮，于是一直判成“没有确认按钮”。这里优先取官方主按钮。
+    const buttons=all('button',dialog).filter(visible).filter(e=>text(e)===label);
+    if(!buttons.length)return null;
+    const button=buttons.find(e=>/weui-desktop-btn_primary|primary/.test(String(e.className)))||buttons.at(-1);
+    button.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+    const rect=button.getBoundingClientRect();
+    const x=rect.left+rect.width/2,y=rect.top+rect.height/2;
+    if(rect.width<=0||rect.height<=0)return null;
+    return {x,y};
+  }
+  function coverUploadReady() {
+    if(p.platform!=='channels')return true;
+    const dialog=coverEditor();
+    if(!dialog)return false;
+    const image=dialog.querySelector('.cr-image,img[alt=preview],.crop-image-container img');
+    if(!image)return false;
+    if(image.tagName==='CANVAS')return image.width>0&&image.height>0;
+    return !!(image.getAttribute('src')||image.currentSrc);
+  }
+  function coverToast() {
+    if(p.platform!=='channels')return '';
+    return [...all('[class*=toast]',root),...all('[class*=toast]',document)].filter(visible).map(text).join(' ');
+  }
   function findTarget() {
     if (p.radio) return one(radio(p.radio),p.radio);
     if (p.selector) {
@@ -147,6 +187,23 @@ async function officialPage(p) {
       return true;
     }
     case 'exists':return vis(p.selector).length>0;
+    case 'cover_state':return coverState();
+    case 'cover_editor_ready':return !!coverEditor();
+    case 'cover_upload_ready':return coverUploadReady();
+    case 'cover_toast':return coverToast();
+    case 'cover_confirm_point':return coverConfirmPoint();
+    case 'open_cover_editor': {
+      if(p.platform==='douyin'){
+        const control=vis('.coverControl-CjlzqC .cover-Jg3T4p').at(0);
+        if(!control)throw Error('抖音页面没有找到封面入口');
+        control.click();
+        return true;
+      }
+      const entry=vis('.cover-preview-wrap .edit-btn').at(0);
+      if(!entry)throw Error('视频号页面没有找到封面编辑入口');
+      entry.click();
+      return true;
+    }
     case 'calendar_month': {const es=vis('.weui-desktop-picker__panel__label');return es.slice(0,2).map(e=>parseInt(text(e),10));}
     case 'wheel_selected': {
       const wheel=one(vis('.semi-scrolllist-item-wheel.undefined-list-'+p.name),'时间滚轮');
@@ -217,7 +274,13 @@ async function officialPage(p) {
       if(ed&&p.platform==='douyin'&&ed.querySelector('[data-mention=activity]'))fields.content=all('.ace-line',ed).map(line=>{const copy=line.cloneNode(true);copy.querySelectorAll('[data-mention=activity]').forEach(e=>e.remove());return clean(copy.textContent);}).join('\n');
       fields.tags=ed?all('[data-mention="#"],[data-type=topic],a',ed).map(text):[];
       const images=p.platform==='douyin'?vis('div[draggable=true][class*="img-"]'):vis('.thumb-item');
-      const video=vis('video').at(0);
+      let video=vis('video').at(0);
+      if(!video&&p.platform==='douyin'&&/重新上传/.test(text(body))){
+        // 抖音改版后视频预览不再渲染 <video>，只剩官方“重新上传”和封面预览图。
+        const bg=vis('[class*=preview-cover-bg],[class*=preview-container] img,[class*=uploaderWrapper] img')
+          .map(e=>{const s=getComputedStyle(e).backgroundImage;return s&&s!=='none'?s:(e.currentSrc||e.src||'');}).find(Boolean)||'';
+        if(bg)video={src:bg,duration:null,preview:true};
+      }
       const media=images.map(e=>{const bg=getComputedStyle(e).backgroundImage;return bg&&bg!=='none'?bg:(e.querySelector('img')?.getAttribute('src')||'');});
       const media_ready=images.length>0&&images.every((e,i)=>media[i]&&!/^(none|data:)/.test(media[i])&&!e.querySelector('[class*=loading],[class*=progress]')&&Array.from(e.querySelectorAll('img')).every(img=>img.complete&&img.naturalWidth>0));
       const errors=vis('.semi-form-field-error-message,.weui-desktop-form__tips_error').map(text).filter(Boolean);
@@ -235,7 +298,7 @@ async function officialPage(p) {
         const images=vis('input[type=file][accept*="image"]'),videos=vis('input[type=file][accept*="video"]');
         return images.length&&!videos.length?'image':'video';
       };
-      return {url:location.origin+location.pathname,media_type:kind(),ready:!!ed,account,fields,radios,image_count:images.length,media,media_ready,video:video?{src:video.currentSrc||video.src,duration:Number.isFinite(video.duration)?video.duration:null}:null,errors,risky,buttons,has_private:vis('label').some(e=>text(e)==='仅自己可见'),summary:text(body).slice(0,8500)};
+      return {url:location.origin+location.pathname,media_type:kind(),ready:!!ed,account,fields,radios,image_count:images.length,media,media_ready,video:video?{src:video.currentSrc||video.src,duration:Number.isFinite(video.duration)?video.duration:null}:null,errors,risky,buttons,has_private:vis('label').some(e=>text(e)==='仅自己可见'),cover:coverState(),summary:text(body).slice(0,8500)};
     }
     case 'management': {
       // 抖音作品管理改版后卡片类名是 creator-work-card-*，老选择器匹配不到任何作品，

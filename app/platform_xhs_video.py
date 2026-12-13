@@ -11,6 +11,9 @@ def prepare(app,payload):
     if app.manual_pending(profile):raise ValueError('小红书已有待确认页面，请先核实或放弃旧草稿')
     path=Path(payload.get('video_path','')).expanduser().resolve()
     if not path.is_file() or path.suffix.lower() not in ('.mp4','.mov','.m4v','.webm'):raise ValueError('请选择有效的视频文件')
+    cover=Path(payload.get('cover','')).expanduser().resolve() if payload.get('cover') else None
+    if cover and (not cover.is_file() or cover.suffix.lower() not in ('.jpg','.jpeg','.png','.webp')):
+        raise ValueError('请选择有效的独立封面图片（jpg/png/webp）')
     if payload.get('schedule_time'):app.require_schedule_lead(payload)
     with tempfile.TemporaryDirectory(prefix='xhs-video-text-') as folder:
         title=Path(folder)/'title.txt';body=Path(folder)/'body.txt'
@@ -26,6 +29,11 @@ def prepare(app,payload):
     _set_original(page,bool(payload.get('original',True)))
     if payload.get('album'):_set_album_best_effort(page,payload['album'])
     if payload.get('location'):_set_location_best_effort(page,payload['location'])
+    notes=[]
+    if cover:
+        from xhs.publish_video import set_video_cover
+        cover_state=set_video_cover(page,str(cover))
+        notes.append('独立封面已在官方弹窗确认：'+cover_state['evidence'][:60])
     effective={**payload,'media_type':'video','images':[]}
     from publish_checks import apply_extra_settings
     apply_extra_settings(app.XHS_SKILL_DIR,effective)
@@ -34,5 +42,9 @@ def prepare(app,payload):
     video=state.get('video') or {}
     if not video.get('src'):raise ValueError('小红书视频尚未上传完成')
     effective['native_video_src']=state['video']['src']
-    history_id=app.record_history(effective,'prefilled',['小红书视频；原视频保留在固定任务目录'])
+    if cover:
+        native=(state.get('cover') or {}).get('src') or ''
+        if not native:raise ValueError('小红书封面回读失败：官方页面没有显示独立封面，已停止')
+        effective['native_cover']=native
+    history_id=app.record_history(effective,'prefilled',['小红书视频；原视频保留在固定任务目录',*notes])
     return {'history_id':history_id,'verification_payload':effective,'payload':effective}

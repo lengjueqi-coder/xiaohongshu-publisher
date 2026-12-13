@@ -131,6 +131,83 @@ class PreviewCopyTests(unittest.TestCase):
         with self.assertRaisesRegex(form.PublishError, "无法确认"):
             form._set_schedule_enabled(page, True)
 
+    def test_click_publish_stops_when_platform_asks_for_captcha(self):
+        page = Mock()
+        page.evaluate.return_value = {"visible": True, "text": "扫码验证\n为保护账号安全"}
+        with self.assertRaisesRegex(form.PublishError, "安全验证"):
+            form.click_publish_button(page)
+
+    def test_schedule_drives_official_picker_and_reads_back_exact_time(self):
+        page = Mock(); order = []
+        with patch.object(form, "_set_schedule_enabled") as enable, \
+                patch.object(form, "_open_schedule_panel") as open_panel, \
+                patch.object(form, "_goto_schedule_month", side_effect=lambda *a: order.append("month")) as month, \
+                patch.object(form, "_click_schedule_day", side_effect=lambda *a: order.append("day")) as day, \
+                patch.object(form, "_click_schedule_time", side_effect=lambda *a: order.append("clock")) as clock, \
+                patch.object(form, "_close_schedule_panel") as close, \
+                patch.object(form, "_schedule_time_ready", return_value=True), \
+                patch.object(form, "_schedule_enabled", return_value=True), \
+                patch.object(form, "_schedule_read_value", return_value="2026-12-16T04:30"):
+            form._set_schedule_publish(page, "2026-12-16 04:30")
+        enable.assert_called_once_with(page, True)
+        open_panel.assert_called_once_with(page)
+        month.assert_called_once_with(page, 2026, 12)
+        day.assert_called_once_with(page, 16)
+        self.assertEqual([c.args[1:] for c in clock.call_args_list], [(0, 4, "小时"), (1, 30, "分钟")])
+        # 实机顺序：先小时、再分钟、最后日期，否则点日期会把定时开关弹回关闭。
+        self.assertEqual(order, ["clock", "clock", "month", "day"])
+        close.assert_called_once_with(page)
+
+    def test_schedule_reopens_panel_because_official_panel_collapses(self):
+        page = Mock()
+        with patch.object(form, "_set_schedule_enabled"), \
+                patch.object(form, "_open_schedule_panel") as open_panel, \
+                patch.object(form, "_goto_schedule_month"), patch.object(form, "_click_schedule_day"), \
+                patch.object(form, "_click_schedule_time"), patch.object(form, "_close_schedule_panel"), \
+                patch.object(form, "_schedule_time_ready", side_effect=[False, True]), \
+                patch.object(form, "_schedule_enabled", return_value=True), \
+                patch.object(form, "_schedule_read_value", return_value="2026-12-16 04:30"):
+            form._set_schedule_publish(page, "2026-12-16 04:30")
+        # 第一次打开 + 分钟后面板收起后重新打开
+        self.assertEqual(open_panel.call_count, 2)
+
+    def test_schedule_stops_when_platform_switches_off_after_picking_date(self):
+        page = Mock()
+        with patch.object(form, "_set_schedule_enabled"), patch.object(form, "_open_schedule_panel"), \
+                patch.object(form, "_goto_schedule_month"), patch.object(form, "_click_schedule_day"), \
+                patch.object(form, "_click_schedule_time"), patch.object(form, "_close_schedule_panel"), \
+                patch.object(form, "_schedule_time_ready", return_value=True), \
+                patch.object(form, "_schedule_enabled", return_value=False):
+            with self.assertRaisesRegex(form.PublishError, "定时开关在设置排期后被平台取消"):
+                form._set_schedule_publish(page, "2026-12-16 04:30")
+
+    def test_schedule_stops_when_platform_keeps_another_time(self):
+        page = Mock()
+        with patch.object(form, "_set_schedule_enabled"), patch.object(form, "_open_schedule_panel"), \
+                patch.object(form, "_goto_schedule_month"), patch.object(form, "_click_schedule_day"), \
+                patch.object(form, "_click_schedule_time"), patch.object(form, "_close_schedule_panel"), \
+                patch.object(form, "_schedule_time_ready", return_value=True), \
+                patch.object(form, "_schedule_enabled", return_value=True), \
+                patch.object(form, "_schedule_read_value", return_value="2026-12-16 04:31"):
+            with self.assertRaisesRegex(form.PublishError, "回读不一致"):
+                form._set_schedule_publish(page, "2026-12-16 04:30")
+
+    def test_schedule_month_clicks_header_icon_and_fails_closed(self):
+        page = Mock(); page.evaluate.side_effect = [(2026, 11), True, (2026, 12)]
+        with patch.object(form, "time"):
+            form._goto_schedule_month(page, 2026, 12)
+        self.assertIn("icons[2]", page.evaluate.call_args_list[1].args[0])
+        page = Mock(); page.evaluate.side_effect = [(2026, 11), False]
+        with self.assertRaisesRegex(form.PublishError, "月份切换"):
+            form._goto_schedule_month(page, 2026, 12)
+
+    def test_schedule_time_and_day_missing_options_stop_instead_of_guessing(self):
+        page = Mock(); page.evaluate.return_value = False
+        with self.assertRaisesRegex(form.PublishError, "没有找到分钟"):
+            form._click_schedule_time(page, 1, 30, "分钟")
+        with self.assertRaisesRegex(form.PublishError, "没有可选的 16 日"):
+            form._click_schedule_day(page, 16)
+
 
 if __name__ == "__main__":
     unittest.main()

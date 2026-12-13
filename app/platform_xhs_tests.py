@@ -122,6 +122,16 @@ class XHSDistributionTests(unittest.TestCase):
         self.app.click_publish.assert_called_once()
         self.app.clear_manual_pending.assert_not_called()
 
+    def test_captcha_blocks_submit_without_marking_unknown(self):
+        r=self.prepare()
+        self.app.click_publish.return_value={'ok':False,'message':'小红书要求安全验证（扫码验证），请先用小红书 App 扫码通过验证；本次没有提交，不会产生重复笔记'}
+        with patch('publish_checks.verify'):
+            result=platform_xhs.submit(self.app,r)
+        self.assertEqual(result['status'],'failed')
+        self.assertIn('扫码验证',result['message'])
+        with self.app.db_connection() as db:
+            self.assertEqual(db.execute('SELECT status FROM platform_xhs_receipts WHERE id=?',(r['receipt'],)).fetchone()[0],'failed')
+
     def test_changed_media_blocks_before_click(self):
         r=self.prepare();self.image.write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError,'素材已变化'):platform_xhs.submit(self.app,r)
