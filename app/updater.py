@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import json
+import unicodedata
+import lifecycle
+import background_service
 import hashlib
 import os
 import re
@@ -47,6 +52,16 @@ FORBIDDEN_PARTS = {
     "data",
     "config",
     "logs",
+}
+
+
+VENDOR = "app/vendor/xiaohongshu-skills/"
+OBSOLETE = {
+    VENDOR + "extension/content.js": {
+        "342f5282fc87dced1cdd83a7672bcb4aaeccad63f90b587bb8cc82a94edd62e6",
+        "9b1bb9fad0a888556de93e7f8f000ca86128c485bbf93bf77f82194ac1e9105d",
+    },
+    VENDOR + "scripts/xhs/cookies.py": {"f89d2acfb2b3b1c20d346e4279814ca06abe02134a30ebcde4aac111879fa5b7"},
 }
 
 
@@ -128,15 +143,17 @@ def _member_path(name: str) -> PurePosixPath | None:
     if not name or "\\" in name:
         raise UpdateInstallError("更新包包含无效路径")
     path = PurePosixPath(name)
-    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+    if not path.parts or path.is_absolute() or path.as_posix() != name or any(part.startswith(".") for part in path.parts):
         raise UpdateInstallError("更新包包含越界路径")
-    if any(part in FORBIDDEN_PARTS for part in path.parts):
+    if any(part.casefold() in FORBIDDEN_PARTS for part in path.parts):
         raise UpdateInstallError("更新包试图覆盖本地数据或运行环境")
     if path.parts[0] not in ALLOWED_ROOTS and not (
         len(path.parts) == 1 and path.parts[0] in ALLOWED_ROOT_FILES
     ):
         raise UpdateInstallError(f"更新包包含非应用文件：{name}")
-    if path.as_posix() == "moments/calibration.json":
+    if path.as_posix().casefold() in {name.casefold() for name in OBSOLETE}:
+        raise UpdateInstallError("更新包含已停用的扩展脚本")
+    if path.as_posix().casefold() == "moments/calibration.json":
         raise UpdateInstallError("更新包不能覆盖本机坐标校准")
     return path
 
@@ -160,9 +177,10 @@ def validate_archive(package_path: Path) -> list[str]:
                 if path is None:
                     continue
                 relative = path.as_posix()
-                if relative in seen:
+                key = unicodedata.normalize("NFD", relative).casefold()
+                if key in seen:
                     raise UpdateInstallError(f"更新包包含重复文件：{relative}")
-                seen.add(relative)
+                seen.add(key)
                 total_size += info.file_size
                 if total_size > MAX_UNPACKED_BYTES:
                     raise UpdateInstallError("更新包解压后的总大小超过允许范围")
@@ -204,13 +222,39 @@ def _safe_target(app_root: Path, relative: str) -> Path:
     return target
 
 
+def digest_file(path):
+    if not path.exists():
+        return None
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_root(root):
+    if not root.is_dir() or root.is_symlink() or (root / "data").is_symlink():
+        raise UpdateInstallError("安装路径无效或含符号链接")
+    if any((p / ".git").exists() for p in (root, *root.parents, root / VENDOR)):
+        raise UpdateInstallError("工作树只读，请使用独立安装副本")
+
+
 def install_archive(package_path: Path, app_root: Path, backup_root: Path) -> list[str]:
+    check_root(app_root)
     names = validate_archive(package_path)
     app_root = app_root.resolve()
     backup_root.mkdir(parents=True, exist_ok=True)
     installed: list[str] = []
     backed_up: set[str] = set()
     try:
+        # 只退役已知旧文件。来源不明的同名文件拦截整次更新。
+        for relative, approved in OBSOLETE.items():
+            target = _safe_target(app_root, relative)
+            if target.exists():
+                if digest_file(target) not in approved:
+                    raise UpdateInstallError("旧脚本存在本地修改，未执行升级")
+                backup = backup_root / "original" / relative
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(target, backup)
+                backed_up.add(relative)
+                installed.append(relative)
         with zipfile.ZipFile(package_path) as archive:
             for relative in sorted(names):
                 path = _member_path(relative)
@@ -251,7 +295,9 @@ def rollback_archive(
     for relative in reversed(list(installed)):
         target = _safe_target(app_root, relative)
         backup = backup_root / "original" / PurePosixPath(relative)
-        if relative in backed_up and backup.is_file():
+        if relative in backed_up:
+            if not backup.is_file() or backup.is_symlink():
+                raise UpdateInstallError("缺少原始备份，停止回退")
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(backup, target)
         else:
@@ -284,114 +330,215 @@ def install_changed_requirements(app_root: Path, backup_root: Path) -> None:
         raise UpdateInstallError("更新 Python 依赖失败；旧版程序文件将恢复，请查看 data/update.log")
 
 
-def server_version() -> str | None:
-    request = urllib.request.Request(
-        "http://127.0.0.1:5818/api/version",
-        headers={"Cache-Control": "no-cache"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=1.5) as response:
-            import json
-
-            return str(json.loads(response.read().decode("utf-8")).get("version") or "")
-    except Exception:
-        return None
+DATABASE = "data/assistant.sqlite3"
 
 
-def wait_for_version(expected: str, timeout: float = 35) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if server_version() == expected:
-            return True
-        time.sleep(0.5)
-    return False
+def package_version(package):
+    with zipfile.ZipFile(package) as archive:
+        source = ast.parse(archive.read("app/server.py").decode("utf-8"))
+        for item in source.body:
+            if isinstance(item, ast.Assign) and any(getattr(t, "id", "") == "APP_VERSION" for t in item.targets):
+                return str(ast.literal_eval(item.value))
+    raise UpdateInstallError("缺少版本号")
 
 
-def start_server(app_root: Path, log_path: Path) -> subprocess.Popen[bytes]:
-    python = Path(sys.executable)
-    server_script = app_root / "app" / "server.py"
+def start_server(app_root, log_path, *, port=5818, fd=None, check_only=False):
+    args = [sys.executable, "-B", str(app_root / "app/server.py"), "--port", str(port)]
+    if check_only:
+        args.append("--check-upgrade")
+    if fd is not None:
+        args.extend(("--maintenance-fd", str(fd)))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("ab") as log_file:
-        return subprocess.Popen(
-            [str(python), str(server_script), "--port", "5818"],
-            cwd=str(app_root),
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
+        return subprocess.Popen(args, cwd=str(app_root), stdin=subprocess.DEVNULL,
+                                stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True,
+                                pass_fds=() if fd is None else (fd,))
 
 
-def run_update(
-    asset_url: str,
-    checksum_url: str,
-    version: str,
-    parent_pid: int,
-    app_root: Path,
-) -> None:
-    app_root = app_root.resolve()
-    log_path = app_root / "data" / "update.log"
-
-    with tempfile.TemporaryDirectory(prefix=".xhs-update-", dir=app_root) as temp_name:
-        workspace = Path(temp_name)
-        package_path = workspace / PACKAGE_ASSET
-        checksum_path = workspace / f"{PACKAGE_ASSET}.sha256"
-        backup_root = workspace / "transaction"
-        download(asset_url, package_path)
-        download(checksum_url, checksum_path, max_bytes=4096)
-        verify_sha256(package_path, read_expected_sha256(checksum_path))
-        validate_archive(package_path)
-        log("SHA-256 校验通过，正在安全检查更新包")
-
-        wait_for_process_exit(parent_pid)
-        log(f"开始安装版本 {version}")
-
-        installed: list[str] = []
-        backed_up: set[str] = set()
-        process: subprocess.Popen[bytes] | None = None
+def stop_child(process):
+    if process and process.poll() is None:
+        process.terminate()
         try:
-            installed = install_archive(package_path, app_root, backup_root)
-            backed_up = {
-                relative
-                for relative in installed
-                if (backup_root / "original" / PurePosixPath(relative)).is_file()
-            }
-            install_changed_requirements(app_root, backup_root)
-            process = start_server(app_root, log_path)
-            if not wait_for_version(version):
-                raise UpdateInstallError("新版本启动失败，正在恢复旧版本")
-        except Exception:
-            if process and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-            if installed:
-                try:
-                    rollback_archive(app_root, backup_root, installed, backed_up)
-                except Exception as rollback_error:
-                    log(f"恢复旧版文件失败：{rollback_error}")
+            process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=8)
+
+
+def verify_start(root, version, port, fd, *, check_only):
+    process = start_server(root, root / "data/update.log", port=port, fd=fd, check_only=check_only)
+    try:
+        until = time.monotonic() + 35
+        while time.monotonic() < until and process.poll() is None:
+            owner, info = background_service.probe(root, process.pid, port=port)
+            if owner == "ours" and info.get("version") == version:
+                if check_only and process.wait(timeout=8) != 0:
+                    break
+                return process
+            if owner != "free":
+                break
+            time.sleep(.1)
+        raise UpdateInstallError("新服务未通过本安装、进程和版本检查")
+    except BaseException:
+        stop_child(process)
+        raise
+
+
+def offline(root, port):
+    import fcntl
+    if background_service.probe(root, port=port)[0] != "free":
+        raise UpdateInstallError("端口非空闲，请先核对并退出原服务")
+    lock = _safe_target(root, "data/assistant.scheduler.lock")
+    if lock.exists():
+        with lock.open("rb") as lease:
             try:
-                start_server(app_root, log_path)
-            except Exception as restart_error:
-                log(f"恢复旧版本启动失败：{restart_error}")
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise UpdateInstallError("本安装仍有调度器运行") from None
+    for suffix in ("-wal", "-shm", "-journal"):
+        file = _safe_target(root, DATABASE + suffix)
+        if file.exists():
+            raise UpdateInstallError("数据库仍有事务文件，请先正常关闭服务")
+
+
+def fingerprint(root, names):
+    return {n: digest_file(_safe_target(root, n)) for n in names}
+
+
+def _backup_folder(root, name):
+    if not re.fullmatch(r"v[0-9.]+-[a-z0-9_]+", name):
+        raise UpdateInstallError("回退编号无效")
+    return _safe_target(root, "data/update-backups/" + name)
+
+
+def rollback_local(root, name, port):
+    check_root(root)
+    with lifecycle.maintenance(root, recovery=True):
+        offline(root, port)
+        backup = _backup_folder(root, name)
+        ticket = json.loads(_safe_target(backup, "installed.json").read_text())
+        installed = ticket["installed"]
+        original = ticket["original"]
+        if (ticket["installation"] != background_service.identity(root)["installation"]
+                or set(installed) != set(original) or DATABASE not in original):
+            raise UpdateInstallError("回退记录与本安装不符")
+        for n in original:
+            if n not in OBSOLETE and n != DATABASE:
+                _member_path(n)
+        pending = lifecycle.marker(root)
+        if pending.exists() and pending.read_text() != name:
+            raise UpdateInstallError("另一次升级未结束")
+        current = fingerprint(root, installed)
+        if current != installed:
+            raise UpdateInstallError("升级后程序或数据库已有变化，禁止用旧备份覆盖")
+        saved = {n for n, digest in original.items() if digest is not None}
+        if fingerprint(backup / "original", saved) != {n: original[n] for n in saved}:
+            raise UpdateInstallError("备份缺失或内容已变化")
+        if not pending.exists():
+            with pending.open("x") as stream:
+                stream.write(name)
+        rollback_archive(root, backup, installed, saved)
+        if fingerprint(root, original) != original:
+            raise UpdateInstallError("恢复后摘要不同，请保留现场")
+        pending.unlink()
+        (backup / "installed.json").rename(backup / "rolled-back.json")
+
+
+def install_checked(package, root, version, port, fd, *, live=False, before=None):
+    """调用方已持有独占锁。先保存停机数据库，再让真实新服务以禁止调度的模式试启动。"""
+    check_root(root)
+    offline(root, port)
+    names = validate_archive(package)
+    if package_version(package) != version or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version):
+        raise UpdateInstallError("包内版本与指定版本不符")
+    with zipfile.ZipFile(package) as archive:
+        old = root / "requirements-mac.txt"
+        if old.exists() and old.read_bytes() != archive.read("requirements-mac.txt"):
+            raise UpdateInstallError("依赖发生变化，需先在独立环境验证，原环境未更改")
+    original = fingerprint(root, [*names, *OBSOLETE, DATABASE])
+    if before is not None:
+        for n in names + list(OBSOLETE):
+            if original[n] != before.get(n):
+                raise UpdateInstallError("安装文件有本地修改或与指定基线不符，未覆盖")
+    backups = _safe_target(root, "data/update-backups")
+    backups.mkdir(parents=True, exist_ok=True, mode=0o700)
+    backup = Path(tempfile.mkdtemp(dir=backups, prefix=f"v{version}-"))
+    db_copy = backup / "original" / DATABASE
+    if original[DATABASE] is not None:
+        db_copy.parent.mkdir(parents=True)
+        shutil.copy2(root / DATABASE, db_copy)
+        if digest_file(db_copy) != original[DATABASE]:
+            raise UpdateInstallError("数据库备份校验失败")
+    pending = lifecycle.marker(root)
+    with pending.open("x") as stream:
+        stream.write(backup.name)
+    installed = []
+    process = None
+    try:
+        installed = install_archive(package, root, backup)
+        verify_start(root, version, port, fd, check_only=True)
+        if live:
+            process = verify_start(root, version, port, fd, check_only=False)
+        after = fingerprint(root, original)
+        ticket = {"installation": background_service.identity(root)["installation"],
+                  "original": original, "installed": after}
+        (backup / "installed.json").write_text(json.dumps(ticket, ensure_ascii=False))
+        pending.unlink()
+        return backup.name
+    except BaseException:
+        stop_child(process)
+        if installed:
+            rollback_archive(root, backup, [*installed, DATABASE], {n for n,v in original.items() if v is not None})
+        if fingerprint(root, original) != original:
+            raise UpdateInstallError("未能完整回退，请保留备份并检查现场")
+        pending.unlink()
+        if not installed:
+            shutil.rmtree(backup)
+        else:
+            shutil.rmtree(backup / "staged", ignore_errors=True)
+        raise
+
+
+def run_update(asset_url, checksum_url, version, parent_pid, app_root, *, lock_fd=None, ready_fd=None):
+    root = app_root.resolve()
+    check_root(root)
+    with lifecycle.maintenance(root, inherited=lock_fd) as fd, tempfile.TemporaryDirectory(
+            prefix=".xhs-update-", dir=root) as temp_name:
+        package = Path(temp_name) / PACKAGE_ASSET
+        checksum = package.with_suffix(".zip.sha256")
+        download(asset_url, package)
+        download(checksum_url, checksum, max_bytes=4096)
+        verify_sha256(package, read_expected_sha256(checksum))
+        validate_archive(package)
+        if ready_fd is not None:
+            if package_version(package) != version:
+                raise UpdateInstallError("版本不一致，保留原服务")
+            os.write(ready_fd, b"1")
+            os.close(ready_fd)
+        wait_for_process_exit(parent_pid)
+        try:
+            name = install_checked(package, root, version, background_service.PORT, fd, live=True)
+        except Exception:
+            # 回退不完整时保留停机标识，禁止用混合版本拉起服务。
+            if not lifecycle.marker(root).exists() and background_service.port_owner(root) == "free":
+                start_server(root, root / "data/update.log", fd=fd)
             raise
+        log(f"更新完成 {version}，备份编号 {name}")
 
-    log(f"更新完成：{version}")
 
-
-def main() -> int:
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--asset-url", required=True)
     parser.add_argument("--checksum-url", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--parent-pid", type=int, required=True)
     parser.add_argument("--app-root", type=Path, required=True)
+    parser.add_argument("--lock-fd", type=int)
+    parser.add_argument("--ready-fd", type=int)
     args = parser.parse_args()
     try:
-        run_update(args.asset_url, args.checksum_url, args.version, args.parent_pid, args.app_root)
+        run_update(args.asset_url, args.checksum_url, args.version, args.parent_pid, args.app_root,
+                   lock_fd=args.lock_fd, ready_fd=args.ready_fd)
         return 0
     except Exception as exc:
         log(f"更新失败：{exc}")

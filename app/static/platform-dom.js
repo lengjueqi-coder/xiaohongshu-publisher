@@ -12,7 +12,10 @@ async function officialPage(p) {
   function fieldElement(field) {
     if (field==='title') return vis('input[placeholder*="作品标题"],input[placeholder*="填写标题"]').at(0);
     if (field==='short_title') return vis('input[placeholder*="短标题"]').at(0);
-    if (field==='schedule_time') return vis('input[placeholder="日期和时间"],input[placeholder="请选择发表时间"]').at(0);
+    if (field==='schedule_time') {
+      const inputs=vis('input[placeholder="日期和时间"],input[placeholder="请选择发表时间"]');
+      return inputs.length===1 ? inputs[0] : null;
+    }
     if (p.platform==='channels') {
       const row=vis('.form-item').find(e=>text(e.querySelector('.label'))===chLabels[field]);
       const selectors={location:'.position-display',collection:'.post-album-display',activity:'.activity-display',declaration:'.mark-tag-select',music:'.link-display-wrap',link:'.link-display-wrap'};
@@ -266,7 +269,7 @@ async function officialPage(p) {
     }
     case 'snapshot': {
       const body=root.querySelector('body')||root.body||root;
-      const radios=vis('label').filter(e=>e.querySelector('input:checked')).map(text);
+      const radios=vis('label').filter(e=>e.querySelector('input[type=radio]:checked,input[type=checkbox]:checked')).map(text);
       const fields={}; for(const key of ['title','short_title','schedule_time','location','collection','declaration','activity','music','hotspot'])fields[key]=readField(key);
       const ed=vis('[contenteditable]').find(e=>e.getAttribute('contenteditable')!=='false');
       fields.declaration_detail=text(root.querySelector('.mark-tag-summary'));
@@ -298,7 +301,7 @@ async function officialPage(p) {
         const images=vis('input[type=file][accept*="image"]'),videos=vis('input[type=file][accept*="video"]');
         return images.length&&!videos.length?'image':'video';
       };
-      return {url:location.origin+location.pathname,media_type:kind(),ready:!!ed,account,fields,radios,image_count:images.length,media,media_ready,video:video?{src:video.currentSrc||video.src,duration:Number.isFinite(video.duration)?video.duration:null}:null,errors,risky,buttons,has_private:vis('label').some(e=>text(e)==='仅自己可见'),cover:coverState(),summary:text(body).slice(0,8500)};
+      return {url:location.origin+location.pathname,media_type:kind(),ready:!!ed,account,fields,radios,image_count:images.length,media,media_ready,video:video?{src:video.currentSrc||video.src,preview:!!video.preview,duration:Number.isFinite(video.duration)?video.duration:null}:null,errors,risky,buttons,has_private:vis('label').some(e=>text(e)==='仅自己可见'),cover:coverState(),summary:text(body).slice(0,8500)};
     }
     case 'management': {
       // 抖音作品管理改版后卡片类名是 creator-work-card-*，老选择器匹配不到任何作品，
@@ -321,7 +324,16 @@ async function officialPage(p) {
         if(p.platform==='douyin'&&post.share_url){
           try{const share=new URL(post.share_url);if(share.protocol==='https:'&&/\/(?:video|share\/(?:video|note))\/\d+\/?$/.test(share.pathname))url=share.origin+share.pathname;}catch{}
         }
-        return {title,description:clean(post.desc),text:text(e),id:String(post.objectId||post.aweme_id||e.getAttribute('data-id')||''),created_at:Number(post.createTime||post.create_time||0),native_status:p.platform==='channels'?post.status:undefined,status_text:p.platform==='douyin'?text(e.querySelector('[class^=info-status-]')):text(e).replace(title,''),url};
+        const description=clean(post.desc)||text(e.querySelector('.post-desc,.feed-desc,[class^=info-desc-]'));
+        const statusNodes=all('[class^=info-status-],.post-status,.feed-status,[class*=visibility],[class*=permission]',e).filter(visible);
+        let status=Array.from(new Set(statusNodes.map(text))).join('\n');
+        if(!status&&p.platform==='douyin')status=text(e.querySelector('[class^=info-status-]'));
+        const status_source=status?'label':'card';
+        if(!status&&p.platform==='channels'){
+          status=text(e);
+          for(const part of new Set([title,description].filter(Boolean).sort((a,b)=>b.length-a.length)))status=status.replace(part,'\n');
+        }
+        return {title,description,text:text(e),id:String(post.objectId||post.aweme_id||e.getAttribute('data-id')||''),created_at:Number(post.createTime||post.create_time||0),native_status:p.platform==='channels'?post.status:undefined,status_text:status.trim(),status_source,url};
       });
     }
     case 'select_editor': {
@@ -338,14 +350,22 @@ async function officialPage(p) {
       return false;
     }
     case 'identity': {
+      // Only a stable operator ID; a nickname, user-editable handle or unsafe JSON number cannot identify an account.
+      const stable=value=>{
+        if(Number.isSafeInteger(value)&&value>0)return String(value);
+        return typeof value==='string' && /^[a-zA-Z0-9_.@-]{1,160}$/.test(value) && value!=='0' ? value : '';
+      };
       if (p.platform==='douyin') {
-        const response=await fetch('/aweme/v1/creator/user/info/',{credentials:'include'});
+        const response=await fetch('/aweme/v1/creator/user/info/',{cache:'no-store',credentials:'same-origin'});
         if(!response.ok)throw Error('无法读取抖音账号身份，请重新登录');
         const result=await response.json(),user=result.user_profile||{};
-        return {account_id:String(user.unique_id||''),account:clean(user.nick_name||user.nickname)};
+        if(result.status_code != null && Number(result.status_code)!==0) throw Error('无法核对抖音账号，请在官方页面确认登录和权限');
+        const stringId=stable(user.uid_str), numericId=stable(user.uid);
+        if(stringId && numericId && stringId!==numericId) return {account_id:'',conflict:true};
+        return {account_id:stringId||numericId, account:clean(user.nick_name||user.nickname)};
       }
       const finder=window._store?.userStore?.finder;
-      return {account_id:String(finder?.finderUsername||finder?.uniqId||''),account:clean(finder?.nickname)};
+      return {account_id:stable(finder?.finderUsername),account:clean(finder?.nickname)};
     }
     default:throw Error('未知页面操作');
   }

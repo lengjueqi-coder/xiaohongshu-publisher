@@ -13,6 +13,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 import certifi
+import lifecycle
+import select
 
 
 GITHUB_REPOSITORY = "lengjueqi-coder/xiaohongshu-publisher"
@@ -144,16 +146,23 @@ def launch_update(release: dict[str, Any], app_root: Path, parent_pid: int) -> N
         "--app-root",
         str(Path(app_root)),
     ]
-    try:
-        with log_path.open("ab") as log_file:
-            subprocess.Popen(
-                command,
-                cwd=str(app_root),
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
-            )
-    except Exception as exc:
-        raise UpdateError(f"无法启动独立更新程序：{exc}") from exc
+    # 旧服务退出前，子进程须已持有同一把锁并验证下载。下载失败不关闭原服务。
+    with lifecycle.maintenance(app_root) as fd, log_path.open("ab") as log_file:
+        reader, writer = os.pipe()
+        try:
+            try:
+                child = subprocess.Popen(
+                    [*command, "--lock-fd", str(fd), "--ready-fd", str(writer)],
+                    cwd=str(app_root), stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
+                    start_new_session=True, pass_fds=(fd, writer))
+            finally:
+                os.close(writer)
+            if not select.select([reader], [], [], 100)[0] or os.read(reader, 1) != b"1":
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=8)
+                raise UpdateError("下载或校验失败，原服务仍在运行，请检查更新日志")
+        except OSError as exc:
+            raise UpdateError("无法启动独立更新程序") from exc
+        finally:
+            os.close(reader)

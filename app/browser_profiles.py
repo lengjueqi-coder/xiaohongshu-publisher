@@ -11,7 +11,7 @@ from pathlib import Path
 from websockets.sync.client import connect
 
 BRIDGE_PORT = 9333
-BRIDGE_VERSION = 4
+BRIDGE_VERSION = 5
 BRIDGE_URL = f'ws://localhost:{BRIDGE_PORT}'
 
 
@@ -101,8 +101,6 @@ def supports(client_id, capability):
         return False
     caps = status.get('capabilities') or {}
     names = caps.get(client_id)
-    if names is None and len(caps) == 1:
-        names = next(iter(caps.values()))
     return capability in (names or [])
 
 
@@ -144,7 +142,7 @@ def pair(profile, skill_dir, seconds=25):
     chrome = CHROME
     if not chrome.exists():
         raise RuntimeError('未找到 Google Chrome')
-    subprocess.Popen([str(chrome), f'--profile-directory={profile}', '--new-window',
+    subprocess.Popen([str(chrome), f'--profile-directory={profile}', '--new-tab',
                       f'http://127.0.0.1:5818/bridge-pair?token={token}'],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic()+seconds

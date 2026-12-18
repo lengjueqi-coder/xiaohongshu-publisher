@@ -6,6 +6,7 @@ from contextvars import ContextVar
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from websockets.sync.client import connect
 import browser_profiles
 
@@ -42,9 +43,9 @@ def rpc(client, platform, action, **params):
         raise ValueError('不支持的平台')
     if not client:
         raise ValueError('请先连接官方页面')
-    if action in ('open_background','background_begin'):
+    if action in ('open_background','background_begin','close') or (action=='evaluate' and not params.get('readOnly') and not params.get('session')):
         capabilities = browser_profiles.control('ping_server').get('capabilities', {})
-        if 'platforms_background_v1' not in capabilities.get(client, []):
+        if not {'platforms_background_v1', 'quiet_tabs_v2'} <= set(capabilities.get(client, [])):
             raise ValueError('请在对应 Chrome 用户资料的扩展管理页重新加载新版 XHS Bridge，再继续后台发布')
     with connect(browser_profiles.BRIDGE_URL, open_timeout=3, close_timeout=1, proxy=None, max_size=32*1024*1024) as ws:
         ws.send(json.dumps({'role':'cli', 'client_id':client, 'method':'platform', 'params':dict(platform=platform, action=action, **params)}))
@@ -64,7 +65,9 @@ def tabs(only_client=None):
             continue
         for platform in URLS:
             for tab in rpc(client, platform, 'tabs'):
-                found.append(dict(tab, client_id=client, platform=platform))
+                url=urlsplit(tab.get('url') or '')
+                if url.scheme=='https' and url.netloc==urlsplit(URLS[platform]['image']).netloc and type(tab.get('id')) is int and tab['id']>0:
+                    found.append(dict(tab, client_id=client, platform=platform))
     return found
 
 
@@ -93,7 +96,7 @@ class Page:
 
     def dom(self, action, **params):
         source = DOM_PATH.read_text('utf-8')
-        return self.call('evaluate', expression='(' + source + ')(' + json.dumps(dict(platform=self.platform, action=action, **params), ensure_ascii=False) + ')')
+        return self.call('evaluate', readOnly=action in ('identity','snapshot','management'), expression='(' + source + ')(' + json.dumps(dict(platform=self.platform, action=action, **params), ensure_ascii=False) + ')')
 
     def click(self, **locator):
         self.dom('dismiss_guidance')
@@ -211,6 +214,12 @@ class Page:
         time.sleep(.2)
         if field == 'declaration' and self.platform == 'douyin':
             self.click(button='确定', dialog=True)
+            time.sleep(.4)
+            if self.dom('exists', selector='.semi-modal-content'):
+                # 等待后台页面自行反映结果，不激活用户窗口，也不重复确认弹窗。
+                time.sleep(1.2)
+                if self.dom('exists', selector='.semi-modal-content'):
+                    raise ValueError('抖音声明弹窗没有确认成功，请在官方页面点“确定”后重新核对')
         time.sleep(.15)
 
     def radio(self, value):
@@ -223,6 +232,8 @@ class Page:
         snapshot = self.dom('snapshot')
         # Read the authenticated account, never infer identity from old draft keys.
         cached = getattr(self, '_identity_cache', None)
+        if snapshot.get('risky') or 'login' in (snapshot.get('url') or '').lower():
+            return snapshot
         if fresh_identity or not cached or time.monotonic() - cached[0] > 15:
             identity = self.dom('identity')
             self._identity_cache = (time.monotonic(), identity)
@@ -269,7 +280,10 @@ class Page:
             if self.dom('exists', selector='.semi-datepicker-footer button'):
                 self.click(selector='.semi-datepicker-footer button', text='确定')
             else:
-                self.click(field='title')
+                # 新版抖音的时间面板没有“确定”按钮，失焦即提交；此时面板正好盖住标题，
+                # 不能再靠“点标题”收面板（会报官方控件被遮挡）。
+                self.call('key', key='Escape')
+                time.sleep(.3)
         else:
             for attempt in range(3):
                 month = self.dom('calendar_month')
@@ -285,7 +299,12 @@ class Page:
             self.click(field='title' if self.dom('exists',selector='input[placeholder*="填写标题"]') else 'short_title')
         time.sleep(.3)
         actual = self.dom('read_field', field='schedule_time')
-        if actual != value:
+        from publishing_policy import schedule_minute
+        mode = '定时发布' if self.platform == 'douyin' else '定时'
+        opposite = '立即发布' if self.platform == 'douyin' else '不定时'
+        if not self.dom('radio_checked',value=mode) or self.dom('radio_checked',value=opposite):
+            raise ValueError('无法确认定时开关，已停止提交')
+        if schedule_minute(actual) != schedule_minute(value):
             raise ValueError(f'定时读回不一致：期望 {value}，官方页面为 {actual}')
 
     def verify_repost_origin(self):

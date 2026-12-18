@@ -3,9 +3,11 @@ import contextlib,hashlib,json,sqlite3,tempfile,threading,unittest,time
 from pathlib import Path
 from unittest.mock import Mock,patch
 import platform_publishing_tests as publishing_fixtures
-from distribution_service import DistributionService
+import imagefx
+from distribution_service import DistributionService,GROUP_GAP
 from distribution_plans import DailyPlans,init_tables
 import vision_service
+import publish_guard
 
 class PublisherRegressions(unittest.TestCase):
     setUp=publishing_fixtures.PlatformPublishingTests.setUp
@@ -41,6 +43,8 @@ class DurableBatches(unittest.TestCase):
         outer=self
         class App:
             APP_ROOT=outer.root;BROWSER_LOCK=threading.RLock();PublishError=RuntimeError
+            # 03：图文一律经过托管加工步骤；测试账号没有保存水印/Logo，所以只复制，不读数据库。
+            freeze_payload=staticmethod(imagefx.hosted_freeze)
             @contextlib.contextmanager
             def db_connection(self):
                 db=sqlite3.connect(outer.db)
@@ -89,6 +93,50 @@ class DurableBatches(unittest.TestCase):
         server.verify_frozen_images(frozen)
         self.assertEqual(frozen['images'],dy['payload']['files'])
         self.assertEqual(list((alias/'data'/'distribution'/xhs['batch_id']).glob('*.jpg')),[])
+    def test_groups_are_paced_like_a_person(self):
+        item=self.create(paused=False);self.pub.prepare.return_value={'verified':True,'receipt':'token'}
+        self.pub.submit.return_value={'status':'submitted','message':'ok'}
+        self.assertEqual(self.service.next_group_in(),0)
+        self.service.execute(item['id'])
+        self.assertGreaterEqual(self.service.next_group_in(),GROUP_GAP[0]-60)
+        self.assertGreaterEqual(GROUP_GAP[0],480)
+        restarted=DistributionService(self.app,self.pub)
+        self.assertAlmostEqual(restarted.next_group_in(),self.service.next_group_in(),delta=1)
+
+    def test_a_platform_that_refused_to_submit_is_not_reported_as_submitted(self):
+        item=self.create(paused=False)
+        self.pub.prepare.return_value={'verified':True,'receipt':'token'}
+        self.pub.submit.return_value={'status':'failed','message':'小红书要求扫码验证，已停发：官方要求安全验证'}
+        self.service.execute(item['id'])
+        row=self.service.snapshot(batch_id=item['id'])['batches'][0]
+        self.assertEqual(row['state'],'attention')
+        self.assertIn('未提交平台',row['message'])
+        self.assertEqual(row['steps'][0]['state'],'failed')
+
+    def test_human_pause_waits_only_in_a_real_run(self):
+        with patch.object(self.service,'stop') as stop:
+            self.service._human_pause(3,6)
+            stop.wait.assert_not_called()
+            self.app.db_get_setting=lambda key,default=None:False
+            self.service._human_pause(3,6)
+            self.assertTrue(3<=stop.wait.call_args.args[0]<=6)
+            self.app.db_get_setting=lambda key,default=None:True
+            stop.wait.reset_mock()
+            self.service._human_pause(3,6)
+            stop.wait.assert_not_called()
+
+    def test_worker_waits_for_the_gap_before_the_next_group(self):
+        item=self.create(paused=False)
+        self.service.next_group_at=time.monotonic()+GROUP_GAP[1]
+        self.service.start()
+        self.addCleanup(self.service.stop.set)
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline and not self.service.thread.is_alive():time.sleep(.01)
+        time.sleep(.1)
+        self.pub.prepare.assert_not_called()
+        self.assertEqual(self.service.snapshot(batch_id=item['id'])['batches'][0]['state'],'queued')
+        self.assertGreater(self.service.next_group_in(),GROUP_GAP[0])
+
     def test_restart_does_not_repeat_inflight_click(self):
         item=self.create(paused=False);self.service.set_step(item['id'],'douyin','submitting')
         restarted=DistributionService(self.app,self.pub)
@@ -129,6 +177,72 @@ class DurableBatches(unittest.TestCase):
         self.service.resume(item['id'],remaining_only=True);self.service.execute(item['id'])
         self.pub.prepare.assert_not_called();self.pub.submit.assert_not_called()
         self.assertEqual(self.service.snapshot(batch_id=item['id'])['batches'][0]['state'],'attention')
+
+    def test_oversized_image_is_compressed_for_channels(self):
+        import os
+        from PIL import Image
+        big=self.root/'big.jpg'
+        Image.frombytes('RGB',(4800,3600),os.urandom(4800*3600*3)).save(big,'JPEG',quality=98)
+        self.assertGreater(big.stat().st_size,20*1024**2)
+        item=self.service.create({'request_id':'big','targets':{'douyin':{**self.payload,'files':[str(big)]}},'paused':True})['batches'][0]
+        frozen=Path(item['steps'][0]['payload']['files'][0])
+        self.assertLessEqual(frozen.stat().st_size,20*1024**2)
+        self.assertTrue(frozen.is_file())
+
+    def test_retry_recompresses_the_frozen_image_for_the_platform_limit(self):
+        import os
+        from PIL import Image
+        import distribution_service
+        big=self.root/'big2.jpg'
+        Image.frombytes('RGB',(4800,3600),os.urandom(4800*3600*3)).save(big,'JPEG',quality=98)
+        item=self.service.create({'request_id':'limit','targets':{'douyin':{**self.payload,'files':[str(big)]}},'paused':True})['batches'][0]
+        frozen=Path(item['steps'][0]['payload']['files'][0])
+        self.assertLessEqual(frozen.stat().st_size,20*1024**2)
+        self.service.set_step(item['id'],'douyin','failed');self.service.set_batch(item['id'],'attention')
+        # 平台上限下调后重试：同一张图先压到新的上限以内，加工记录跟着更新，仍然只有这一份成品。
+        lowered=frozen.stat().st_size//2
+        real=distribution_service.fit_image
+        with patch.object(distribution_service,'fit_image',side_effect=lambda path,limit=lowered:real(path,lowered)):
+            self.service.resume(item['id'],platforms=['douyin'])
+        snapshot=self.service.snapshot(batch_id=item['id'])['batches'][0]
+        step=snapshot['steps'][0]
+        self.assertLessEqual(Path(step['payload']['files'][0]).stat().st_size,lowered)
+        self.assertEqual(snapshot['render']['outputs'][0]['sha256'],hashlib.sha256(Path(step['payload']['files'][0]).read_bytes()).hexdigest())
+
+    def test_frozen_image_replaced_by_another_picture_blocks_retry(self):
+        # 03 返修：直接复制的成品同样按摘要核对。被换成别的图片后不能带着它补发，也不会被当成“大图”重新压缩。
+        import os
+        from PIL import Image
+        item=self.create(paused=False)
+        big=self.root/'big3.jpg'
+        Image.frombytes('RGB',(4800,3600),os.urandom(4800*3600*3)).save(big,'JPEG',quality=98)
+        frozen=Path(item['steps'][0]['payload']['files'][0])
+        frozen.write_bytes(big.read_bytes())
+        self.service.set_step(item['id'],'douyin','failed');self.service.set_batch(item['id'],'attention')
+        with self.assertRaisesRegex(ValueError,'与加工记录不一致'):
+            self.service.resume(item['id'],platforms=['douyin'])
+        self.service.set_batch(item['id'],'queued')
+        self.service.execute(item['id'])
+        self.assertEqual(self.service.snapshot(batch_id=item['id'])['batches'][0]['steps'][0]['state'],'failed')
+        self.pub.prepare.assert_not_called()
+
+    def test_retry_only_the_platform_that_failed(self):
+        item=self.create(paused=False)
+        self.service.set_step(item['id'],'douyin','failed')
+        self.service.set_batch(item['id'],'attention')
+        with self.assertRaisesRegex(ValueError,'没有这些平台'):
+            self.service.resume(item['id'],platforms=['xhs'])
+        self.service.resume(item['id'],platforms=['douyin'])
+        states={s['platform']:s['state'] for s in self.service.snapshot(batch_id=item['id'])['batches'][0]['steps']}
+        self.assertEqual(states['douyin'],'queued')
+
+    def test_retry_never_resends_a_platform_that_already_published(self):
+        item=self.create(paused=False)
+        self.service.set_step(item['id'],'douyin','published')
+        self.service.set_batch(item['id'],'attention')
+        with self.assertRaisesRegex(ValueError,'不会重发'):
+            self.service.resume(item['id'],platforms=['douyin'])
+        self.assertEqual(self.service.snapshot(batch_id=item['id'])['batches'][0]['steps'][0]['state'],'published')
 
     def test_manual_batch_approval_only_touches_checked_drafts(self):
         second_file=self.root/'two.jpg';second_file.write_bytes(b'second original')
@@ -258,6 +372,77 @@ class VisionProtocols(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'HTTP 429') as error:vision_service.invoke(self.configuration('openai'),'test')
         self.assertNotIn('private-key',str(error.exception))
 
+class OriginalProtection(unittest.TestCase):
+    """写库失败只能回收本次新建的临时目录；客户的原件目录一个字节都不能动。"""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name);self.db=self.root/'test.db'
+        outer=self
+        class App:
+            APP_ROOT=outer.root/'app';BROWSER_LOCK=threading.RLock();PublishError=RuntimeError
+            freeze_payload=staticmethod(imagefx.hosted_freeze)
+            @contextlib.contextmanager
+            def db_connection(self):
+                db=sqlite3.connect(outer.db)
+                try:yield db;db.commit()
+                except Exception:db.rollback();raise
+                finally:db.close()
+            def active_profile_dir(self):return 'profile'
+        self.app=App();self.app.APP_ROOT.mkdir()
+        self.pub=Mock();self.pub.binding.return_value={'platform':'douyin','account_id':'123','account':'test','client_id':'client','tab_id':1}
+        self.service=DistributionService(self.app,self.pub)
+        # 原件目录放在客户自己的位置，和软件的临时目录不在同一棵目录树里。
+        self.client=self.root/'客户原片'/'张三';self.client.mkdir(parents=True)
+        for name in ('a.jpg','b.jpg','发布文案.json'):(self.client/name).write_bytes(name.encode()*3)
+        self.payload={'platform':'douyin','media_type':'image','title':'测试','content':'内容','files':[str(self.client/'a.jpg'),str(self.client/'b.jpg')],'tags':[],'declaration':'无需添加自主声明','visibility':'public'}
+        # 之前批次留下的临时目录，不属于本次创建。
+        self.staging=self.app.APP_ROOT/'data'/'distribution';self.earlier=self.staging/'earlier-batch';self.earlier.mkdir(parents=True);(self.earlier/'keep.jpg').write_bytes(b'earlier')
+    def originals(self):return {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in self.client.iterdir()}
+    def create(self,**extra):return self.service.create({'request_id':'one','targets':{'douyin':dict(self.payload)},**extra})
+    def assert_only_this_staging_dir_was_reclaimed(self):
+        self.assertEqual(sorted(p.name for p in self.staging.iterdir()),['earlier-batch']);self.assertTrue((self.earlier/'keep.jpg').is_file())
+        with self.app.db_connection() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM distribution_batches').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM media_claims').fetchone()[0],0)
+    def test_failed_statement_keeps_originals_and_reclaims_only_this_staging_dir(self):
+        # 最后一句写库失败：这时原件目录已经参与来源识别，旧代码会把它当成临时目录整个删掉。
+        before=self.originals()
+        with self.app.db_connection() as db:
+            db.execute("CREATE TRIGGER fail_media_sources BEFORE INSERT ON media_sources BEGIN SELECT RAISE(ABORT,'模拟写库失败'); END")
+        with self.assertRaises(sqlite3.IntegrityError):self.create()
+        self.assertTrue(self.client.is_dir());self.assertEqual(self.originals(),before)
+        self.assert_only_this_staging_dir_was_reclaimed()
+    def test_failed_commit_keeps_originals_and_reclaims_only_this_staging_dir(self):
+        before=self.originals();real=self.app.db_connection
+        @contextlib.contextmanager
+        def locked():
+            with real() as db:
+                yield db
+                if db.in_transaction:raise sqlite3.OperationalError('database is locked')   # 有写入的事务在提交那一刻失败
+        self.app.db_connection=locked
+        with self.assertRaises(sqlite3.OperationalError):self.create()
+        self.assertTrue(self.client.is_dir());self.assertEqual(self.originals(),before)
+        self.assert_only_this_staging_dir_was_reclaimed()
+    def test_successful_create_keeps_originals_and_remembers_their_folder(self):
+        before=self.originals();item=self.create()['batches'][0]
+        self.assertEqual(self.originals(),before);self.assertEqual(item['state'],'queued')
+        # 来源识别照旧：没传 source_info 时按原件所在目录回推。
+        self.assertEqual(item['source']['folder'],str(self.client.resolve()));self.assertEqual([Path(p).name for p in item['source']['files']],['a.jpg','b.jpg'])
+        self.assertEqual(sorted(p.name for p in self.staging.iterdir()),sorted(['earlier-batch',item['id']]))
+        # 03 起成品统一放在本批次的 reviewed/post 里，不再直接放在批次目录下；原件照旧不动。
+        frozen=Path(item['steps'][0]['payload']['files'][0]);self.assertEqual(frozen.parent,self.staging/item['id']/'reviewed'/'post');self.assertEqual(frozen.read_bytes(),b'a.jpg'*3)
+    def test_source_info_from_the_plan_entry_is_kept_as_is(self):
+        before=self.originals();given={'folder':str(self.client),'files':['a.jpg','b.jpg'],'cover':'cover.jpg','client':'张三'}
+        item=self.create(source_info=given)['batches'][0]
+        self.assertEqual(item['source'],given);self.assertEqual(self.originals(),before)
+    def test_cleanup_only_takes_the_folder_named_after_this_batch(self):
+        inside=self.staging/'客户原片';inside.mkdir();(inside/'a.jpg').write_bytes(b'keep')   # 原件目录即使恰好放在临时根目录下
+        link=self.staging/'linked';link.symlink_to(inside,target_is_directory=True)
+        for not_mine in ('', '.', '..', '../distribution', 'earlier-batch/..'):DistributionService._discard_staging(self.staging,not_mine)
+        DistributionService._discard_staging(self.staging,'linked')
+        self.assertEqual([p.name for p in inside.iterdir()],['a.jpg']);self.assertTrue(link.is_symlink());self.assertTrue((self.earlier/'keep.jpg').is_file())
+        mine=self.staging/'ab12';mine.mkdir();(mine/'copy.jpg').write_bytes(b'copy')
+        DistributionService._discard_staging(self.staging,'ab12');self.assertFalse(mine.exists())
+
 if __name__=='__main__':unittest.main()
 
 class DailyPlanChecks(unittest.TestCase):
@@ -266,6 +451,7 @@ class DailyPlanChecks(unittest.TestCase):
         outer=self
         class App:
             APP_ROOT=outer.root;BROWSER_LOCK=threading.RLock();PublishError=RuntimeError
+            freeze_payload=staticmethod(imagefx.hosted_freeze)
             @contextlib.contextmanager
             def db_connection(self):
                 db=sqlite3.connect(outer.db)
@@ -361,8 +547,15 @@ class DailyPlanChecks(unittest.TestCase):
 
     def test_single_run_makes_exactly_one_group_and_never_enables_the_plan(self):
         self.plans.save('profile',{**self.config,'mode':'automatic'})
+        # 02A：没有本人确认过的自动提交授权时，单次运行只停在待确认，不自动提交。
+        self.assertFalse(publish_guard.auto_submit_allowed(self.app,'profile'))
         result=self.plans.build_once('profile')
         self.assertEqual(len(result['batches']),1)
+        self.assertEqual(result['batches'][0]['state'],'paused')
+        self.pub_submit_never()
+        self.service.cancel(result['batches'][0]['id'])
+        publish_guard.grant_auto_submit(self.app,'profile')
+        result=self.plans.build_once('profile')
         self.assertEqual(result['batches'][0]['state'],'queued')
         self.assertTrue(result['batches'][0]['steps'][0]['payload']['publish_mode']=='immediate')
         with self.assertRaisesRegex(ValueError,'仍在处理'):

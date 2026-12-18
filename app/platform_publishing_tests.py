@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from platform_publishing import Publisher, TZ, channels_short_title, compare, file_stats, media_stamp, validate
+from platform_publishing import Publisher, TZ, channels_short_title, compare, file_stats, media_stamp, validate, wait_submit_ready
 
 
 class PlatformPublishingTests(unittest.TestCase):
@@ -73,14 +73,30 @@ class PlatformPublishingTests(unittest.TestCase):
         self.payload.update(platform='channels',declaration='无需标注')
         with self.assertRaisesRegex(ValueError,'没有私密'):validate(self.payload)
 
+    def test_submit_waits_for_the_official_button_to_unlock(self):
+        from unittest.mock import Mock
+        page=Mock()
+        page.snapshot.side_effect=[{'buttons':[{'text':'发表','disabled':True}]},
+                                   {'buttons':[{'text':'发表','disabled':False}]}]
+        with patch('platform_publishing.time.sleep'):
+            snapshot=wait_submit_ready(page,'channels')
+        self.assertEqual(snapshot['buttons'][0]['text'],'发表')
+
+    def test_a_button_that_stays_disabled_is_never_clicked(self):
+        from unittest.mock import Mock
+        page=Mock();page.snapshot.return_value={'buttons':[{'text':'发表','disabled':True}]}
+        with self.assertRaisesRegex(ValueError,'仍在转码'):
+            wait_submit_ready(page,'channels',timeout=-1)
+        page.click.assert_not_called()
+
     def test_channels_short_title_symbols_are_replaced_before_filling(self):
         video = Path(self.tmp.name) / 'clip.mp4'
         video.write_bytes(b'video')
         payload = {**self.payload, 'platform': 'channels', 'media_type': 'video', 'files': [str(video)],
                    'declaration': '无需标注', 'visibility': 'public', 'allow_download': True,
-                   'short_title': '27届艺考生 × 张薷心'}
-        self.assertEqual(validate(payload)['short_title'], '27届艺考生 张薷心')
-        self.assertEqual(channels_short_title('27届艺考生 × 张薷心'), '27届艺考生 张薷心')
+                   'short_title': '27届艺考生 × 测试甲'}
+        self.assertEqual(validate(payload)['short_title'], '27届艺考生 测试甲')
+        self.assertEqual(channels_short_title('27届艺考生 × 测试甲'), '27届艺考生 测试甲')
 
     def test_long_title_is_not_truncated(self):
         self.payload['title']='中'*21
@@ -129,7 +145,7 @@ class PlatformPublishingTests(unittest.TestCase):
             def dom(self,action,**params):
                 self.actions.append(action)
                 if action=='cover_state':return self.states.pop(0) if len(self.states)>1 else self.states[0]
-                if action=='cover_editor_ready':return self.ready.pop(0)
+                if action=='cover_editor_ready':return self.ready.pop(0) if len(self.ready)>1 else (self.ready[0] if self.ready else False)
                 if action=='open_cover_editor':return True
                 if action=='cover_confirm_point':return {'x':12,'y':34}
                 raise AssertionError(action)
@@ -149,7 +165,7 @@ class PlatformPublishingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'封面回读失败'):
                 pub._ensure_cover(page,{'platform':'douyin','cover':'/tmp/cover.jpg'})
 
-    def publisher(self):
+    def publisher(self,bound=True):
         database=Path(self.tmp.name)/'test.sqlite3'
         class App:
             BROWSER_LOCK=threading.RLock()
@@ -160,9 +176,10 @@ class PlatformPublishingTests(unittest.TestCase):
                 finally:db.close()
         pub=Publisher(App());pub.init()
         binding=dict(platform='douyin',client_id='client',tab_id=1,account='本人',account_id='test-account-1')
-        with pub.app.db_connection() as db:
-            db.execute('INSERT INTO platform_bindings VALUES (?,?)',('douyin',json.dumps(binding)))
-        pub.uploads[('douyin',1)]=dict(files=[str(self.file)],stats=file_stats([str(self.file)]),media={'images':['blob:one'],'video':''})
+        if bound:
+            with pub.app.db_connection() as db:
+                db.execute('INSERT INTO platform_bindings VALUES (?,?)',('douyin',json.dumps(binding)))
+            pub.uploads[('douyin',1)]=dict(files=[str(self.file)],stats=file_stats([str(self.file)]),media={'images':['blob:one'],'video':''})
         return pub
 
     def test_verified_receipt_is_invalidated_when_next_check_fails(self):
@@ -216,6 +233,10 @@ class PlatformPublishingTests(unittest.TestCase):
             P.return_value.tab_id=1;P.return_value.snapshot.return_value=self.snapshot
             P.return_value.click.side_effect=RuntimeError('lost after click')
             first=pub.verify(self.payload);pub.submit({'receipt':first['receipt']})
+            # 结果不明后抖音停发：新的核对在碰发布页之前就被拒绝，直到本人核对并解除。
+            with self.assertRaisesRegex(ValueError,'已停发'):pub.verify(self.payload)
+            import publish_guard
+            publish_guard.release(pub.app,'','douyin',True)
             again=pub.verify(self.payload)
             with self.assertRaisesRegex(ValueError,'已经尝试提交'):pub.submit({'receipt':again['receipt']})
             self.assertEqual(P.return_value.click.call_count,1)
@@ -316,24 +337,153 @@ class PlatformPublishingTests(unittest.TestCase):
             result=pub.read_result('channels',{**self.payload,'media_type':'video','publish_mode':'scheduled','schedule_time':'2026-12-14 02:00'},1000)
         self.assertEqual(result['status'],'scheduled');rpc.assert_not_called()
 
-    def test_open_channels_reuses_empty_authenticated_form(self):
+    def channels_publisher(self):
         pub=self.publisher()
         b={**pub.binding('douyin'),'platform':'channels'}
         with pub.app.db_connection() as db:db.execute('INSERT INTO platform_bindings VALUES (?,?)',('channels',json.dumps(b)))
-        with patch('platform_publishing.tabs',return_value=[dict(platform='channels',client_id='client',id=1)]),patch.object(pub,'page') as page,patch.object(pub,'bind',return_value={'binding':b}) as bind,patch('platform_publishing.rpc') as rpc:
-            page.return_value.snapshot.return_value={'image_count':0,'video':None,'fields':{'content':''}}
-            pub.open({'platform':'channels','media_type':'image','client_id':'client'})
-            page.return_value.dom.assert_called_once_with('navigate_empty_channels',path='/platform/post/finderNewLifeCreate')
-            bind.assert_called_once_with({**b,'expected_account_id':b['account_id']});rpc.assert_not_called()
+        return pub,b
 
-    def test_open_channels_preserves_populated_draft(self):
-        pub=self.publisher()
-        b={**pub.binding('douyin'),'platform':'channels'}
-        with pub.app.db_connection() as db:db.execute('INSERT INTO platform_bindings VALUES (?,?)',('channels',json.dumps(b)))
-        with patch('platform_publishing.tabs',return_value=[dict(platform='channels',client_id='client',id=1)]),patch.object(pub,'page') as page,patch.object(pub,'bind'),patch('platform_publishing.rpc',return_value={'id':2}) as rpc,patch('platform_publishing.time.sleep'):
-            page.return_value.snapshot.return_value={'image_count':1,'video':None,'fields':{'content':'已填好的草稿'}}
+    def test_open_channels_resets_the_same_tab_without_a_new_one(self):
+        pub,b=self.channels_publisher()
+        tab=dict(platform='channels',client_id='client',id=1,url='https://channels.weixin.qq.com/platform/post/create')
+        with patch('platform_publishing.tabs',return_value=[tab]),patch.object(pub,'_reset',return_value={**self.snapshot,'url':'https://channels.weixin.qq.com/platform/post/finderNewLifeCreate'}) as reset,patch.object(pub,'bind',return_value={'binding':b}) as bind,patch('platform_publishing.rpc') as rpc:
             pub.open({'platform':'channels','media_type':'image','client_id':'client'})
-            page.return_value.dom.assert_not_called();rpc.assert_called_once()
+        rpc.assert_not_called()
+        self.assertIn('finderNewLifeCreate',reset.call_args.args[1])
+        bind.assert_called_once_with({'platform':'channels','client_id':'client','tab_id':1,'expected_account_id':b['account_id']})
+
+    def test_open_channels_resets_a_leftover_draft_in_the_same_tab(self):
+        pub,b=self.channels_publisher()
+        tab=dict(platform='channels',client_id='client',id=1,url='https://channels.weixin.qq.com/platform/post/create')
+        draft={**self.snapshot,'url':'https://channels.weixin.qq.com/platform/post/finderNewLifeCreate','image_count':1,'fields':{'content':'上一组的草稿'}}
+        with patch('platform_publishing.tabs',return_value=[tab]),patch.object(pub,'_reset',return_value=draft) as reset,patch.object(pub,'bind',return_value={'binding':b}) as bind,patch('platform_publishing.rpc') as rpc:
+            pub.open({'platform':'channels','media_type':'image','client_id':'client'})
+        rpc.assert_not_called();bind.assert_called_once()
+        self.assertIn('finderNewLifeCreate',reset.call_args.args[1])
+
+    def test_open_reuses_the_fixed_publish_tab_in_place(self):
+        pub=self.publisher()
+        tab=dict(platform='douyin',client_id='client',id=1,url='https://creator.douyin.com/creator-micro/content/upload')
+        with patch('platform_publishing.tabs',return_value=[tab]),patch('platform_publishing.Page') as P,patch.object(pub,'bind',return_value={'binding':pub.binding('douyin')}) as bind,patch('platform_publishing.rpc') as rpc,patch('platform_publishing.time.sleep'):
+            P.return_value.call.side_effect=[None,{'path':'/creator-micro/content/upload','state':'complete','file':True}]
+            P.return_value.snapshot.return_value={**self.snapshot,'url':tab['url']}
+            pub.open({'platform':'douyin','media_type':'image','client_id':'client'})
+        rpc.assert_not_called()
+        self.assertIn('location.replace',P.return_value.call.call_args_list[0].kwargs['expression'])
+        self.assertIn('default-tab=3',P.return_value.call.call_args_list[0].kwargs['expression'])
+        bind.assert_called_once_with({'platform':'douyin','client_id':'client','tab_id':1,'expected_account_id':'test-account-1'})
+
+    def test_open_takes_over_the_users_own_publish_page(self):
+        pub=self.publisher(bound=False)
+        tab=dict(platform='douyin',client_id='client',id=7,url='https://creator.douyin.com/creator-micro/content/upload')
+        with patch('platform_publishing.tabs',return_value=[tab]),patch.object(pub,'_reset',return_value={**self.snapshot,'url':tab['url']}),patch.object(pub,'bind',return_value={'binding':{}}) as bind,patch('platform_publishing.rpc') as rpc:
+            pub.open({'platform':'douyin','media_type':'image','client_id':'client'})
+        rpc.assert_not_called()
+        self.assertEqual(bind.call_args.args[0]['tab_id'],7)
+        self.assertEqual(pub._saved_tab('douyin','publish'),7)
+
+    def test_open_leaves_the_users_other_douyin_pages_alone(self):
+        pub=self.publisher(bound=False)
+        home=dict(platform='douyin',client_id='client',id=8,url='https://creator.douyin.com/creator-micro/home')
+        with patch('platform_publishing.tabs',return_value=[home]),patch('platform_publishing.Page') as P,patch.object(pub,'bind',return_value={'binding':{}}),patch('platform_publishing.rpc',return_value={'id':9}) as rpc,patch('platform_publishing.time.sleep'):
+            pub.open({'platform':'douyin','media_type':'image','client_id':'client'})
+        P.return_value.call.assert_not_called()
+        self.assertEqual(rpc.call_args.args[2],'open_background')
+        self.assertEqual(pub._saved_tab('douyin','publish'),9)
+
+    def test_open_never_takes_over_a_page_logged_into_another_account(self):
+        pub=self.publisher(bound=False)
+        tab=dict(platform='douyin',client_id='client',id=7,url='https://creator.douyin.com/creator-micro/content/upload')
+        with patch('platform_publishing.tabs',return_value=[tab]),patch.object(pub,'_reset',return_value={**self.snapshot,'url':tab['url'],'account':'别人','account_id':'another'}),patch.object(pub,'bind') as bind,patch('platform_publishing.rpc') as rpc:
+            with self.assertRaisesRegex(ValueError,'账号与已确认账号不同'):
+                pub.open({'platform':'douyin','media_type':'image','client_id':'client','expected_account_id':'test-account-1'})
+        bind.assert_not_called();rpc.assert_not_called()
+
+    def test_a_broken_work_tab_is_replaced_once(self):
+        pub=self.publisher()
+        tab=dict(platform='douyin',client_id='client',id=1,url='https://creator.douyin.com/creator-micro/content/upload')
+        with patch('platform_publishing.tabs',return_value=[tab]),patch('platform_publishing.Page') as P,patch.object(pub,'bind',return_value={'binding':{}}) as bind,patch('platform_publishing.rpc',return_value={'id':9}) as rpc,patch('platform_publishing.time.sleep'):
+            P.return_value.call.side_effect=RuntimeError('No tab with id: 1.')
+            pub.open({'platform':'douyin','media_type':'image','client_id':'client'})
+        self.assertEqual(bind.call_args.args[0]['tab_id'],9)
+        self.assertEqual(pub._saved_tab('douyin','publish'),9)
+
+    def cleanup_tabs(self):
+        return [dict(platform='douyin',client_id='client',id=1,url='https://creator.douyin.com/creator-micro/content/upload'),
+                dict(platform='douyin',client_id='client',id=2,url='https://creator.douyin.com/creator-micro/content/upload'),
+                dict(platform='douyin',client_id='client',id=3,url='https://creator.douyin.com/creator-micro/content/manage'),
+                dict(platform='douyin',client_id='client',id=4,url='https://creator.douyin.com/creator-micro/home')]
+
+    def closing_tabs(self, tabs_):
+        """模拟真实关闭：关掉的标签不再出现在下一次列表里。"""
+        alive = {t['id']: t for t in tabs_}
+        def listing():
+            return list(alive.values())
+        def close(client, platform, action, tab_id=None, **kw):
+            if action == 'close':
+                alive.pop(int(tab_id), None)
+            return True
+        return listing, close
+
+    def test_cleanup_closes_leftover_work_tabs_and_keeps_the_fixed_one(self):
+        pub=self.publisher()
+        bridge={'capabilities':{'client':['platforms_tabs_v1']}}
+        listing,close=self.closing_tabs(self.cleanup_tabs())
+        with patch('platform_publishing.tabs',side_effect=listing),patch('platform_publishing.browser_profiles.control',return_value=bridge),patch('platform_publishing.rpc',side_effect=close) as rpc:
+            result=pub.cleanup_tabs()
+        self.assertEqual([c['tab_id'] for c in result['closed']],[2,3])
+        self.assertEqual(result['message'],'已关闭 2 个多余的官方标签')
+        closed={c.kwargs['tab_id'] for c in rpc.call_args_list}
+        # 用户自己开着的首页不动；固定发布页也不动。
+        self.assertEqual(closed,{2,3})
+        self.assertTrue(all(c.args[2]=='close' for c in rpc.call_args_list))
+
+    def test_cleanup_keeps_one_page_when_the_bound_tab_is_gone(self):
+        pub=self.publisher()
+        bridge={'capabilities':{'client':['platforms_tabs_v1']}}
+        tabs_=[dict(platform='douyin',client_id='client',id=11,url='https://creator.douyin.com/creator-micro/content/upload'),
+               dict(platform='douyin',client_id='client',id=12,url='https://creator.douyin.com/creator-micro/content/upload')]
+        listing,close=self.closing_tabs(tabs_)
+        with patch('platform_publishing.tabs',side_effect=listing),patch('platform_publishing.browser_profiles.control',return_value=bridge),patch('platform_publishing.rpc',side_effect=close) as rpc:
+            result=pub.cleanup_tabs()
+        self.assertEqual([c['tab_id'] for c in result['closed']],[12])
+        self.assertNotIn(11,{c.kwargs.get('tab_id') for c in rpc.call_args_list})
+
+    def test_cleanup_never_closes_the_tab_the_user_is_looking_at(self):
+        pub=self.publisher()
+        bridge={'capabilities':{'client':['platforms_tabs_v1']}}
+        tabs_=[dict(platform='douyin',client_id='client',id=1,url='https://creator.douyin.com/creator-micro/content/upload'),
+               dict(platform='douyin',client_id='client',id=2,url='https://creator.douyin.com/creator-micro/content/upload',active=True),
+               dict(platform='douyin',client_id='client',id=3,url='https://creator.douyin.com/creator-micro/content/manage')]
+        listing,close=self.closing_tabs(tabs_)
+        with patch('platform_publishing.tabs',side_effect=listing),patch('platform_publishing.browser_profiles.control',return_value=bridge),patch('platform_publishing.rpc',side_effect=close) as rpc:
+            result=pub.cleanup_tabs()
+        self.assertEqual([c['tab_id'] for c in result['closed']],[3])
+        self.assertEqual([c['tab_id'] for c in result['kept']],[2])
+
+    def test_cleanup_can_run_again_without_closing_anything(self):
+        pub=self.publisher()
+        bridge={'capabilities':{'client':['platforms_tabs_v1','xhs_cleanup']},'closed':[]}
+        with patch('platform_publishing.tabs',return_value=[self.cleanup_tabs()[0]]),patch('platform_publishing.browser_profiles.control',return_value=bridge),patch('platform_publishing.rpc') as rpc:
+            result=pub.cleanup_tabs()
+        self.assertEqual(result['closed'],[])
+        self.assertEqual(result['message'],'没有多余发布页需要清理')
+        rpc.assert_not_called()
+
+    def test_cleanup_requires_the_reloaded_extension(self):
+        pub=self.publisher()
+        with patch('platform_publishing.tabs',return_value=self.cleanup_tabs()),patch('platform_publishing.browser_profiles.control',return_value={'capabilities':{'client':[]}}):
+            with self.assertRaisesRegex(ValueError,'重新加载'):
+                pub.cleanup_tabs()
+
+    def test_manage_tab_is_closed_once_nothing_is_left_to_check(self):
+        pub=self.publisher()
+        pub._save_tab('douyin','manage',5)
+        bridge={'capabilities':{'client':['platforms_tabs_v1']}}
+        with patch('platform_publishing.browser_profiles.control',return_value=bridge),patch('platform_publishing.rpc') as rpc:
+            self.assertEqual(pub.close_manage_tabs(),1)
+        rpc.assert_called_once_with('client','douyin','close',tab_id=5)
+        self.assertIsNone(pub._saved_tab('douyin','manage'))
 
     def test_stale_douyin_manager_refreshes_once_without_publish(self):
         pub=self.publisher()

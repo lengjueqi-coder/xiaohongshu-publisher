@@ -19,25 +19,19 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
         server.init_db()
         server.db_set_setting("active_chrome_profile", "Profile 1")
 
-    def test_legacy_bridge_reuses_active_profile_without_client_binding(self):
-        with patch.object(
-            browser_profiles,
-            "ensure_server",
-            return_value={"extension_connected": True},
-        ), patch.object(browser_profiles, "select") as select:
-            client = server.select_profile_connection("Profile 1")
-        self.assertEqual(client, "")
+    def test_legacy_bridge_never_proves_profile_ownership(self):
+        with patch.object(browser_profiles,"ensure_server",return_value={"extension_connected":True}), \
+                patch.object(browser_profiles,"select") as select, self.assertRaisesRegex(server.PublishError,"尚未绑定"):
+            server.select_profile_connection("Profile 1")
         select.assert_not_called()
 
-    def test_protocol_two_reuses_sole_client_for_active_profile(self):
-        with patch.object(
-            browser_profiles,
-            "ensure_server",
-            return_value={"extension_connected": True, "protocol": 2, "clients": ["client-1"]},
-        ), patch.object(browser_profiles, "select") as select:
-            client = server.select_profile_connection("Profile 1")
-        self.assertEqual(client, "client-1")
-        select.assert_called_once_with("client-1")
+    def test_sole_client_is_not_a_pairing(self):
+        status={"extension_connected":True,"protocol":2,"clients":["client-1"]}
+        with patch.object(browser_profiles,"ensure_server",return_value=status), \
+                patch.object(browser_profiles,"select") as select, self.assertRaisesRegex(server.PublishError,"尚未绑定"):
+            server.select_profile_connection("Profile 1")
+        select.assert_not_called()
+        self.assertEqual(server.bridge_client("Profile 1"), "")
 
     def test_unbound_inactive_profile_never_reuses_current_connection(self):
         with patch.object(browser_profiles, "reuse_single_connection") as reuse:
@@ -55,15 +49,15 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(server.PublishError, "尚未绑定"):
                 server.select_profile_connection("Profile 1")
 
-    def test_status_polling_adopts_the_selected_client_without_opening_a_pair_window(self):
+    def test_status_polling_never_adopts_selected_client(self):
         status = {"extension_connected": True, "protocol": 2, "clients": ["client-1", "client-2"],
                   "selected_client": "client-2"}
         with patch.object(browser_profiles, "ensure_server", return_value=status), patch.object(
             browser_profiles, "select"
         ) as select, patch.object(browser_profiles, "pair") as pair:
-            client, bound = server._select_profile_connection("Profile 1")
-        self.assertEqual((client, bound), ("client-2", True))
-        select.assert_called_once_with("client-2")
+            with self.assertRaisesRegex(server.PublishError,"尚未绑定"):
+                server._select_profile_connection("Profile 1")
+        select.assert_not_called()
         pair.assert_not_called()
 
     def test_status_polling_never_pairs_even_when_no_client_is_selected(self):
@@ -110,7 +104,7 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
 
     def test_bound_profile_never_borrows_another_connection(self):
         server.db_set_setting("profile_bridge_client:Profile 1", "client-1")
-        with patch.object(browser_profiles, "select", side_effect=RuntimeError("未连接")), patch.object(
+        with patch.object(browser_profiles, "ensure_server",return_value={"clients":["other"]}), patch.object(browser_profiles, "select", side_effect=RuntimeError("未连接")), patch.object(
             browser_profiles, "reuse_single_connection"
         ) as reuse:
             with self.assertRaisesRegex(server.PublishError, "没有连接"):
@@ -119,11 +113,11 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
 
     def test_unbound_connection_cannot_replace_known_identity(self):
         server.db_set_setting("account_identity:Profile 1", {
-            "logged_in": True, "status": "verified", "nickname": "摄影师唐唐—",
+            "logged_in": True, "status": "verified", "nickname": "摄影师示例—",
             "user_id": "xhs-user-2", "avatar": "",
         })
         other = {
-            "logged_in": True, "status": "verified", "nickname": "摄影师唐唐",
+            "logged_in": True, "status": "verified", "nickname": "摄影师示例",
             "user_id": "xhs-user-1", "avatar": "",
         }
         with patch.object(
@@ -135,28 +129,29 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
         ):
             result = server.refresh_account_identity("Profile 1")
         self.assertEqual(result["identity"]["status"], "unavailable")
-        self.assertIn("上次识别", result["identity"]["error"])
+        self.assertIn("尚未绑定", result["identity"]["error"])
         self.assertEqual(server.account_identity("Profile 1")["user_id"], "xhs-user-2")
 
-    def test_switch_active_profile_verifies_legacy_connection_without_pairing(self):
+    def test_switch_active_profile_verifies_explicit_pairing(self):
         identity = {
             "logged_in": True,
             "status": "verified",
-            "nickname": "摄影师唐唐",
+            "nickname": "摄影师示例",
             "user_id": "xhs-user-1",
             "avatar": "",
         }
         with patch.object(server, "chrome_profiles", return_value=[{"dir": "Profile 1"}]), patch.object(
             browser_profiles, "ensure_server", return_value={"extension_connected": True}
         ), patch.object(server, "read_connected_identity", return_value=identity), patch.object(
-            browser_profiles, "pair"
+            browser_profiles, "pair", return_value="paired-A"
         ) as pair:
             result = server.switch_chrome_profile("Profile 1")
         self.assertTrue(result["ready"])
-        pair.assert_not_called()
+        pair.assert_called_once()
+        self.assertEqual(server.bridge_client("Profile 1"),"paired-A")
         self.assertEqual(server.account_identity("Profile 1")["user_id"], "xhs-user-1")
 
-    def test_bound_account_mismatch_waits_for_confirmation_then_adopts(self):
+    def test_bound_account_mismatch_rejects_legacy_adopt_request(self):
         server.db_set_setting("profile_bridge_client:Profile 1", "client-1")
         server.db_set_setting("account_identity:Profile 1", {
             "logged_in": True, "status": "verified", "nickname": "旧账号",
@@ -173,11 +168,11 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
                 server.refresh_account_identity("Profile 1")
             self.assertEqual(caught.exception.payload()["conflict"]["observed"]["user_id"], "xhs-user-new")
             self.assertEqual(server.account_identity("Profile 1")["user_id"], "xhs-user-old")
-            result = server.refresh_account_identity("Profile 1", adopt=True)
-        self.assertEqual(result["identity"]["user_id"], "xhs-user-new")
-        self.assertEqual(server.account_identity("Profile 1")["user_id"], "xhs-user-new")
+            with self.assertRaises(server.AccountMismatch):
+                server.refresh_account_identity("Profile 1", adopt=True)
+        self.assertEqual(server.account_identity("Profile 1")["user_id"], "xhs-user-old")
 
-    def test_mismatch_snooze_adopts_without_prompt_for_24h(self):
+    def test_old_snooze_never_adopts_another_id(self):
         server.db_set_setting("profile_bridge_client:Profile 1", "client-1")
         server.db_set_setting("account_identity:Profile 1", {
             "logged_in": True, "status": "verified", "nickname": "旧账号",
@@ -187,12 +182,13 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
             "logged_in": True, "status": "verified", "nickname": "新账号",
             "user_id": "xhs-user-new", "avatar": "",
         }
-        server.snooze_account_mismatch("Profile 1")
+        server.db_set_setting("account_mismatch_snooze:Profile 1","2099-12-31T23:59:59")
         with patch.object(browser_profiles, "ensure_server"), patch.object(
             browser_profiles, "select"
         ), patch.object(server, "read_connected_identity", return_value=observed):
-            result = server.refresh_account_identity("Profile 1")
-        self.assertEqual(result["identity"]["user_id"], "xhs-user-new")
+            with self.assertRaises(server.AccountMismatch):
+                server.refresh_account_identity("Profile 1")
+        self.assertEqual(server.account_identity("Profile 1")["user_id"],"xhs-user-old")
 
     def test_focus_workspace_opens_profile_specific_url(self):
         with patch.object(browser_profiles, "open_app_tab") as open_tab:

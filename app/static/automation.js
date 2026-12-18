@@ -16,7 +16,7 @@
       <div class="auto-wide"><span style="font-size:12px">账号常用时间段</span><div id="autoCommonWindows" class="auto-actions"></div></div>
       <label>发布时间所属时区<select id="auto_timezone"><option value="Asia/Shanghai">北京时间</option><option value="America/Los_Angeles">洛杉矶时间</option></select></label>
       <label>提前准备天数<input id="auto_ahead_days" type="number" min="1" max="7"/></label>
-      <label>选图方式<select id="auto_selection"><option value="ordered">按文件顺序选取</option><option value="random">从当前子文件夹随机选择</option></select></label>
+      <label>托管选材顺序<select id="auto_selection"><option value="ordered">按文件夹和文件顺序</option><option value="latest">最新素材优先</option></select></label>
       <label>最少选几张<input id="auto_min_images" type="number" min="1" max="18"/></label>
       <label>最多选几张<input id="auto_max_images" type="number" min="1" max="18"/></label>
       <label>图片组合<select id="auto_layout"><option value="original">直接发布原图组</option><option value="2x2">四宫格封面＋原图</option><option value="3x3">九宫格封面＋原图</option><option value="collage_only">只发四宫格拼图</option></select></label>
@@ -52,7 +52,16 @@
       <div><button id="autoImportAudio">导入自己的录音</button><p id="autoAudioName"></p></div>
     </div><div class="auto-actions"><button id="autoSaveNotifications">保存提醒设置</button><button id="autoPreviewAudio">试听一次</button></div></div>
     <div class="auto-card"><h2>需要处理的事项</h2><p>点击“已处理”会停止该事项的重复提醒；恢复发布计划需要单独点击“启用计划”。</p><div id="autoAlerts"></div></div>
-    <div class="auto-card"><h2>Mac 后台运行</h2><label class="auto-check"><input id="auto_login_start" type="checkbox"/>登录 Mac 后启动，进程意外退出后恢复</label><br/><label class="auto-check"><input id="auto_prevent_sleep" type="checkbox"/>服务运行时防止系统因闲置而睡眠（允许屏幕关闭）</label><p>关机、手动睡眠和合盖仍会中断新任务处理。请在应用停用或迁移路径前先关闭登录启动。</p><button id="autoSaveRuntime">保存后台运行设置</button></div>
+    <section class="auto-card" id="autoRuntime" tabindex="-1" aria-labelledby="autoRuntimeTitle">
+      <h2 id="autoRuntimeTitle">Mac 后台运行与退出</h2>
+      <p id="autoRuntimeStatus" role="status">正在核对本机服务和登录项…</p>
+      <p>这些设置适用于所有计划。关闭工作台网页后，服务仍会扫描、提交预约和回查。请保留对应浏览器和扩展连接。</p>
+      <label class="auto-check"><input id="auto_login_start" type="checkbox"/>登录 Mac 后自动启动服务，意外退出后恢复</label><br/>
+      <label class="auto-check"><input id="auto_prevent_sleep" type="checkbox"/>防止服务运行时因闲置而睡眠（允许屏幕关闭）</label>
+      <p>关机、睡眠、合盖或未登录时，本机无法处理任务。恢复后不会集中补发错过的时段。已提交的预约由平台处理。</p>
+      <button id="autoSaveRuntime" type="button" disabled>保存后台运行设置</button>
+      <p>停止本机服务前，请暂停计划并等待当前任务结束。取消勾选登录启动并保存，随后在启动终端按 Control+C，或在活动监视器核对上方进程号后退出该服务。迁移安装目录前也请先停用登录启动。取消已提交的预约需到对应平台操作。</p>
+    </section>
     <div id="autoFeedback" role="status" hidden></div>`;
 
   function feedback(message) {const el=document.getElementById("autoFeedback");el.textContent=message;el.hidden=false;log(message);}
@@ -101,6 +110,7 @@
     draftFx=null;
     ["root_path","mode","timezone","selection","layout","copy_mode","album","location","topic_template","visibility","daily_count","ahead_days","min_images","max_images","submission_hour_limit","submission_day_limit"].forEach(k=>field(k).value=c[k]??"");
     field("window_mode").value=c.window_mode||"random";
+    field("selection").value=c.selection==="latest"?"latest":"ordered";
     renderCommonWindows();
     const common=Array.isArray(snapshot.common_windows)?snapshot.common_windows:[];
     field("fixed_window").value=common.includes(c.fixed_window)?c.fixed_window:(common[0]||"");
@@ -147,17 +157,29 @@
   function renderStatus() {
     const plan=snapshot.plan;const el=document.getElementById("autoState");el.className=`auto-status ${plan.state}`;el.textContent=plan.state==="attention"?"需要处理":plan.enabled?"计划运行中":"计划已暂停";
     document.getElementById("autoAccount").textContent=`${state.accounts.find(p=>p.dir===snapshot.profile_dir)?.label||snapshot.profile_dir} · ${plan.config.account_name||"尚未绑定小红书账号"}`;
-    document.getElementById("autoPlanError").textContent=plan.last_error||"";
+    document.getElementById("autoPlanError").textContent=[plan.migration_note,plan.last_error].filter(Boolean).join(" · ");
     document.getElementById("autoEnable").disabled=!!plan.enabled;document.getElementById("autoPause").disabled=!plan.enabled;
     const pending=snapshot.alerts.filter(a=>!a.acknowledged_at);const badge=document.getElementById("automationAlertBtn");badge.hidden=!pending.length;badge.textContent=`${pending.length} 项需要处理`;
     document.getElementById("autoAlerts").innerHTML=pending.length?pending.map(a=>`<div class="auto-alert"><strong>${html(a.profile_dir)}</strong> · ${html(a.created_at)}<br/>${html(a.message)}<p>已请求提醒 ${a.delivered_count} 次${a.delivery_error?` · 声音/通知失败：${html(a.delivery_error)}`:""}</p><button data-ack-alert="${a.id}">已处理，停止重复提醒</button></div>`).join(""):"<p>当前没有待处理事项。</p>";
+  }
+  let runtimeReady=false;
+  function showRuntime(runtime) {
+    const label=runtime.loaded?"登录启动已生效":runtime.login_start?"已保存登录项，尚未加载":"未开启登录启动";
+    const problem=runtime.supported?runtime.warning:"当前系统不支持 Mac 登录启动";
+    document.getElementById("autoRuntimeStatus").textContent=`本机服务进程号 ${runtime.pid} · ${problem||label}`;
+    runtimeReady=!problem;
+    for (const key of ["login_start","prevent_sleep"]) {
+      field(key).checked=!!runtime[key];
+      field(key).disabled=!runtimeReady;
+    }
+    document.getElementById("autoSaveRuntime").disabled=!runtimeReady||busy;
   }
   async function loadOptions() {
     if(optionsLoaded)return;
     const o=await api("/api/notifications/options");
     field("sound").innerHTML=o.sounds.map(s=>`<option>${html(s)}</option>`).join("");
     field("voice").innerHTML=[...new Set(["Tingting",...o.voices])].map(v=>`<option>${html(v)}</option>`).join("");
-    field("login_start").checked=o.runtime.login_start;field("prevent_sleep").checked=o.runtime.prevent_sleep;optionsLoaded=true;
+    showRuntime(o.runtime);optionsLoaded=true;
   }
   window.loadAutomation=async function(force=false) {
     if(loading)return;loading=true;
@@ -172,14 +194,16 @@
   };
   async function run(path, body={}, force=false) {
     if(busy)return;busy=true;
-    const buttons=[...host.querySelectorAll("button")];buttons.forEach(b=>b.disabled=true);
+    const buttons=[...host.querySelectorAll("button")].filter(b=>!b.disabled&&!b.closest("#dailyDistribution"));
+    buttons.forEach(b=>b.disabled=true);
     const profile=state.activeProfile;
     try {
       const data=await api(path,{...body,profile_dir:profile});
+      if(data.runtime)showRuntime(data.runtime);
       if(profile===state.activeProfile){snapshot=data;renderCommonWindows();renderStatus();renderJobs();if(force){fillConfig();fillNotifications();}}
       feedback(path==="/api/notifications/preview"?"试听播放已完成；若未听到，请检查 Mac 音量与音频输出设备。":path==="/api/notifications/save"?"提醒设置已保存。":"操作已完成。");
       return true;
-    }catch(e){feedback(e.message);return false;}finally{busy=false;buttons.forEach(b=>b.disabled=false);if(snapshot)renderStatus();}
+    }catch(e){feedback(e.message);return false;}finally{busy=false;buttons.forEach(b=>b.disabled=false);document.getElementById("autoSaveRuntime").disabled=!runtimeReady;if(snapshot)renderStatus();}
   }
   document.getElementById("autoChooseRoot").onclick=async()=>{try{const d=await api("/api/choose-folder",{});field("root_path").value=d.path;}catch(e){feedback(e.message);}};
   document.getElementById("autoAddCopy").onclick=()=>addCopy();
@@ -187,7 +211,7 @@
   document.getElementById("autoApply").onclick=async()=>{try{if(await run("/api/automation/save",{config:readConfig()},true)){await run("/api/automation/apply",{});feedback("已把当前规则同步到所有未提交任务；发布时间、图片和文案保持不变。");}}catch(e){feedback(e.message);}};
   document.getElementById("autoBind").onclick=()=>run("/api/automation/bind",{},true);
   document.getElementById("autoBuild").onclick=()=>run("/api/automation/build",{limit:10});
-  document.getElementById("autoEnable").onclick=async()=>{if(field("mode").value==="automatic"&&!await confirmAction(`启用“${snapshot.plan.config.account_name}”的全自动发布？\n后续符合已保存规则的任务会自动提交，当前可见范围：${field("visibility").value}`))return;try{if(await run("/api/automation/save",{config:readConfig()},true))await run("/api/automation/enable",{enabled:true});}catch(e){feedback(e.message);}};
+  document.getElementById("autoEnable").onclick=async()=>{if(field("mode").value==="automatic"&&!await confirmAction(`启用“${snapshot.plan.config.account_name}”的全自动发布？\n后续符合已保存规则的任务会自动提交，当前可见范围：${field("visibility").value}`))return;try{if(await run("/api/automation/save",{config:readConfig()},true))await run("/api/automation/enable",{enabled:true,auto_submit_confirmed:true});}catch(e){feedback(e.message);}};
   field("window_mode").addEventListener("change",toggleAutoFixedWindow);
   document.getElementById("autoPause").onclick=()=>run("/api/automation/enable",{enabled:false});
   document.getElementById("autoUseFx").onclick=()=>{draftFx=fxParamsFromUI();snapshot.plan.config.fx_params=draftFx;fxSummary();feedback("已采用当前账号的水印/LOGO；请保存规则。");};
@@ -197,7 +221,15 @@
   document.getElementById("autoSaveNotifications").onclick=()=>run("/api/notifications/save",readNotify());
   document.getElementById("autoPreviewAudio").onclick=()=>run("/api/notifications/preview",readNotify());
   document.getElementById("autoImportAudio").onclick=()=>run("/api/notifications/import",{},true);
-  document.getElementById("autoSaveRuntime").onclick=()=>run("/api/automation/runtime",{login_start:field("login_start").checked,prevent_sleep:field("prevent_sleep").checked});
+  document.getElementById("autoSaveRuntime").onclick=async()=>{
+    if(!runtimeReady||busy)return;
+    const login_start=field("login_start").checked;
+    if(login_start&&!await confirmAction("开启当前安装目录的 Mac 登录启动？登录或服务恢复后，已启用的全自动计划会继续运行。"))return;
+    if(!await run("/api/automation/runtime",{login_start,prevent_sleep:field("prevent_sleep").checked})){
+      optionsLoaded=false;
+      try{await loadOptions();}catch(e){feedback(e.message);}
+    }
+  };
   host.addEventListener("click",async e=>{
     const b=e.target.closest("button");if(!b)return;
     if(b.dataset.ackAlert)run("/api/notifications/ack",{id:Number(b.dataset.ackAlert)});

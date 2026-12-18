@@ -486,6 +486,7 @@ function currentPayload() {
     schedule_window: publishMode === "scheduled" ? $("scheduleWindow").value : "",
     schedule_time: publishMode === "scheduled" ? $("schedulePreview").value.replace(" ", "T") : "",
     profile_dir: state.activeProfile || "Default",
+    expected_user_id: state.accounts.find(a => a.dir === state.activeProfile)?.identity?.user_id || "",
     original: $("originalChk").checked,
     declaration: xhsUiValues().declaration,
     repost_origin: xhsUiValues().declaration === "内容来源声明：来源转载" ? xhsUiValues().repostOrigin : "",
@@ -730,7 +731,7 @@ function syncBatchFolderPreview() {
 function syncHostFolderPreview() {
   renderFolderPreview("hostFolderPreview", {
     path: String($("host_root_path")?.value || "").trim(),
-    meta: `自动托管素材根目录 · ${folderOrderLabel()}`,
+    meta: `自动托管素材根目录 · ${$("host_selection")?.value === "latest" ? "最新素材优先" : "按文件夹和文件顺序"}`,
     empty: "尚未选择自动托管素材文件夹",
     hint: "点右侧「选择文件夹」后，这里会显示完整路径",
   });
@@ -738,16 +739,17 @@ function syncHostFolderPreview() {
 
 function applyFolderOrder(value) {
   const mode = value === "latest" ? "latest" : "sequential";
-  ["folderOrderSelect", "host_folder_order"].forEach((id) => {
+  ["folderOrderSelect", "batchFolderOrder"].forEach((id) => {
     const el = $(id);
     if (el && el.value !== mode) el.value = mode;
   });
   state.folderOrder = mode;
-  window.syncHostFolderPreview?.();
+  syncBatchFolderPreview();
 }
 
 async function changeFolderOrder(value) {
   const mode = value === "latest" ? "latest" : "sequential";
+  if (mode !== state.folderOrder) state.candidates = [];
   applyFolderOrder(mode);
   try {
     await api("/api/config", { profile_dir: state.activeProfile, folder_order: mode });
@@ -766,6 +768,7 @@ function renderRecommendation(item, opts = {}) {
   item.materialRoot ||= $("rootPath").value.trim();
   leaveQueuePreview();
   state.current = item;
+  updateFixedTitlePreview();
   state.excluded = new Set();
   invalidateCopies();
   ["titleInput", "contentInput"].forEach(id => { $(id).value = ""; });
@@ -873,20 +876,22 @@ function fixedTemplateFields() {
 
 function fixedFolderName() {
   const raw = String(state.current?.name || "").trim();
-  return raw.replace(/^\d{2,4}[.\-年]\d{1,2}(?:[.\-月]\d{1,2})?[日]?[-_\s]*/, "").trim() || "文件夹名";
+  return raw.replace(/^(?:(?:20)?\d{2}[年._/-])?(?:0?[1-9]|1[0-2])[月._/-](?:0?[1-9]|[12]\d|3[01])(?!\d)[日号]?[-_\s]*/, "").trim() || "文件夹名";
 }
 
 function updateFixedTitlePreview() {
   const preview = $("fixedTitlePreview");
   if (!preview) return;
   const prefix = $("fixedTitlePrefix").value.trim() || "27届艺考生";
-  preview.textContent = `${prefix}×${fixedFolderName()}`.slice(0, 20);
+  preview.textContent = `${prefix} × ${fixedFolderName()}`.slice(0, 20);
 }
 
 function applyFixedTemplate(template) {
-  const tpl = template || { enabled: false, title_prefix: "27届艺考生", content: "艺路顺风", tags: [] };
+  const tpl = template || { enabled: false, title_prefix: "27届艺考生", content: "一路顺风", tags: [] };
   state.fixedTemplate = tpl;
   const on = Boolean(tpl.enabled);
+  if ($("aiCopyChk")) $("aiCopyChk").disabled = on;
+  if (on) applyAiCopyMode(false, { persist: false });
   if ($("fixedTemplateChk")) $("fixedTemplateChk").checked = on;
   if ($("fixedTitlePrefix")) $("fixedTitlePrefix").value = tpl.title_prefix || "";
   if ($("fixedContent")) $("fixedContent").value = tpl.content || "";
@@ -899,7 +904,9 @@ function applyFixedTemplate(template) {
 
 async function saveFixedTemplate(patch = {}) {
   const data = await api("/api/copy/fixed", { ...fixedTemplateFields(), ...patch });
+  state.config.fixed_template = data.fixed_template;
   applyFixedTemplate(data.fixed_template);
+  invalidateCopies();
   if ($("fixedTemplateStatus")) $("fixedTemplateStatus").textContent = data.fixed_template.enabled ? "已保存，正在使用固定模板" : "已保存，已关闭固定模板";
   return data.fixed_template;
 }
@@ -1113,7 +1120,7 @@ function appendImportedPaths(paths) {
 
 async function ensureCandidates() {
   if (!state.candidates.length) {
-    const data = await api("/api/scan", { root_path: $("rootPath").value.trim() });
+    const data = await api("/api/scan", { root_path: $("rootPath").value.trim(), folder_order: state.folderOrder });
     state.candidates = data.items;
     $("candidateCount").textContent = `${data.items.length} 个可用文件夹`;
     if (data.exhausted) log(EXHAUSTED_MATERIAL_MESSAGE);
@@ -1159,6 +1166,7 @@ async function finishCurrentDraft(snapshot) {
 
 function resetMaterialSelection(message) {
   state.current = null;
+  updateFixedTitlePreview();
   state.excluded = new Set();
   invalidateCopies();
   renderThumbStrip([]);
@@ -1225,7 +1233,7 @@ async function chooseMaterialFolder() {
   if (!chosen.path) return;
   $("rootPath").value = chosen.path;
   await saveConfig();
-  const data = await api("/api/scan", { root_path: chosen.path });
+  const data = await api("/api/scan", { root_path: chosen.path, folder_order: state.folderOrder });
   state.candidates = data.items;
   state.viewedGroups.clear();
   $("candidateCount").textContent = `${data.items.length} 个可用文件夹`;
@@ -1333,7 +1341,7 @@ function renderQueue() {
     }
     if (item.history_status === "rejected") return "管理页确认未通过";
     if (item.history_status === "reviewing") return "管理页确认审核中，素材未标注";
-    if (item.history_status === "scheduled") return "管理页确认定时待发布，素材未标注";
+    if (item.history_status === "scheduled") return "定时待发布，最终结果待核实，素材未标注";
     return ({ submitted: "平台已接收，待管理页核验", submitting: "提交中", reviewed_page: "页面已填入", unknown: "状态不明", failed: "失败", draft: item.payload?.reviewed ? "已确认，待按队列发布" : "待审核，点编号查看", paused: "已暂停", cancelled: "已取消" }[item.status] || "待提交");
   };
   const displayQueue = state.queue.map((q, index) => ({ q, index }));
@@ -1524,6 +1532,7 @@ async function clearCurrentQueue() {
     return;
   }
   const index = state.queue.findIndex((item) => String(item.id) === String(preview.id));
+  if (state.queue[index]?.status === "unknown") return log("请先核对这条任务的官方结果，再清除记录。");
   const label = index >= 0 ? `第 ${index + 1} 条` : "当前回看的";
   if (!confirm(`确定清除${label}任务？只删除队列记录，不影响已发布到平台的笔记。`)) return;
   const profile = state.activeProfile;
@@ -1552,8 +1561,8 @@ async function clearAllQueue() {
     ["结果不明", count("unknown")],
   ].filter(([, value]) => value).map(([label, value]) => `${label} ${value}`).join("、");
   const unknown = count("unknown");
-  const warning = unknown ? `\n其中 ${unknown} 条结果不明，清除后请自行到小红书创作中心核对。` : "";
-  if (!confirm(`确定清除「${profile}」的全部 ${total} 条队列任务${summary ? `（${summary}）` : ""}？${warning}\n不会暂停自动发布计划，计划可能在下一次扫描时重新生成任务。`)) return;
+  if (unknown) return log(`有 ${unknown} 条结果不明，未清除任务。请先逐条核对官方结果。`);
+  if (!confirm(`确定清除「${profile}」的全部 ${total} 条队列任务${summary ? `（${summary}）` : ""}？\n不会暂停自动发布计划，计划可能在下一次扫描时重新生成任务。`)) return;
   const data = await api("/api/queue/clear", { profile_dir: profile, scope: "all" });
   if (profile !== state.activeProfile) return;
   state.queue = Array.isArray(data.items) ? data.items : [];
@@ -1597,33 +1606,6 @@ function showPublishVerifyDialog(message, warnings = "") {
   if (box) box.textContent = text;
   if (!dialog.open) dialog.showModal();
   log(`已填入小红书发布页，但自动提交被拦下：${message || "平台未返回发布确认"}`);
-}
-
-// 用户看过差异、选择忽略：由软件直接点发布，不用他再动手
-async function ignoreVerifyAndPublish() {
-  const pending = state.manualPublishes.get(state.activeProfile);
-  if (!pending?.id) throw new Error("没有找到待提交记录，请重新填入发布页");
-  const button = $("publishVerifyIgnore");
-  const label = button?.textContent || "忽略差异，直接发布";
-  if (button) {
-    button.disabled = true;
-    button.textContent = "正在提交…";
-  }
-  try {
-    await api("/api/xhs/click-publish-ignore", {
-      profile_dir: state.activeProfile,
-      history_id: pending.id,
-    });
-    setManualPending(state.activeProfile, null);
-    $("publishVerifyDialog")?.close();
-    await refreshHistory().catch(() => {});
-    log("已忽略差异并提交发布。点「到笔记管理核验」确认平台结果；确认已发布后，素材文件夹会自动改名为「原名-已发布+日期时间」。");
-  } finally {
-    if (button) {
-      button.disabled = false;
-      button.textContent = label;
-    }
-  }
 }
 
 async function publishScheduled(skipConfirm = false) {
@@ -2211,6 +2193,7 @@ async function loadConfig(expectedProfile = null) {
   if (expectedProfile && active !== expectedProfile) return false;
   state.config = data.config;
   state.activeProfile = active;
+  applyFixedTemplate(data.config.fixed_template);
   state.localTopicTemplates = Array.isArray(data.config.local_topic_templates) ? data.config.local_topic_templates : [];
   state.manualAlbums = Array.isArray(data.config.manual_albums) ? data.config.manual_albums : [];
   state.publishingResources = data.config.publishing_resources || {};
@@ -2298,7 +2281,9 @@ function updatePublishButtonLabel() {
   }
   const scheduled = $("publishMode").value === "scheduled";
   button.textContent = scheduled ? "定时发布" : "立即发布";
-  button.title = scheduled ? "填入发布页并提交，由小红书到点发布" : "填入发布页并立即提交";
+  const selected = [$("syncXhs")?.checked !== false && "小红书", $("syncDouyin")?.checked && "抖音",
+    $("syncChannels")?.checked && "视频号"].filter(Boolean).join("、");
+  button.title = selected ? (scheduled ? `提交到${selected}，由平台到点发布` : `立即提交到${selected}`) : "请至少勾选一个发布平台";
 }
 
 let preferenceWrites = Promise.resolve();
@@ -2412,7 +2397,7 @@ async function previewSchedule() {
 async function scan() {
   await saveConfig();
   log("正在扫描素材文件夹...");
-  const data = await api("/api/scan", { root_path: $("rootPath").value.trim() });
+  const data = await api("/api/scan", { root_path: $("rootPath").value.trim(), folder_order: state.folderOrder });
   state.candidates = data.items;
   state.viewedGroups.clear();
   $("candidateCount").textContent = `${data.items.length} 个可用文件夹`;
@@ -2427,8 +2412,8 @@ async function scan() {
 
 async function recommend() {
   await saveConfig();
-  log("正在按最近修改时间推荐素材...");
-  const data = await api("/api/recommend", { root_path: $("rootPath").value.trim(), max_images: MAX_NOTE_IMAGES });
+  log(`正在推荐素材（${folderOrderLabel()}）…`);
+  const data = await api("/api/recommend", { root_path: $("rootPath").value.trim(), folder_order: state.folderOrder, max_images: MAX_NOTE_IMAGES });
   renderRecommendation(data.item);
   state.viewedGroups.add(data.item.path);
   log(`已推荐：${data.item.name}`);
@@ -2667,7 +2652,7 @@ async function publishNow(skipConfirm = false) {
 async function markPublishedManually() {
   const pending = state.manualPublishes.get(state.activeProfile);
   if (!pending?.id) throw new Error("没有待确认的记录");
-  if (!confirm("确认这条笔记已经在小红书官方页面发布成功？\n确认后软件会把素材文件夹改名为「原名-已发布+日期时间」，并按已发布归档。")) return;
+  if (!confirm("已在小红书笔记管理核对原作品、时间和可见范围，并确认发布成功？\n确认后会标注已发布，符合条件的素材目录会改名。审核中或定时待发布请取消。")) return;
   const data = await api("/api/history/mark-published", { id: pending.id, profile_dir: state.activeProfile });
   setManualPending(state.activeProfile, null);
   renderManualPending();
@@ -2904,7 +2889,7 @@ async function refreshHistory(expectedProfile = state.activeProfile) {
   const data = await api(`/api/history?profile_dir=${encodeURIComponent(origin)}`);
   if (requestId !== state.historyLoadId || origin !== state.activeProfile) return;
   const items = Array.isArray(data.items) ? data.items : [];
-  const statusLabel = (status) => ({published:"已发布", reviewing:"审核中", scheduled:"定时待发布", accepted:"平台已接收", prefilled:"页面已填入", unknown:"待核验", abandoned:"已放弃"}[status] || status);
+  const statusLabel = (status) => ({published:"已发布", reviewing:"审核中", scheduled:"定时待发布", rejected:"官方作品异常，需核对", accepted:"平台已接收", prefilled:"页面已填入", unknown:"待核验", abandoned:"已放弃"}[status] || status);
   $("historyList").innerHTML = items.length
     ? items
         .map(
@@ -2912,6 +2897,7 @@ async function refreshHistory(expectedProfile = state.activeProfile) {
         <div class="history-item">
           <h3>${escapeHtml(item.title || item.folder_name)}</h3>
           <p>${escapeHtml(item.created_at)} · ${escapeHtml(statusLabel(item.status))} · ${escapeHtml(item.folder_name)}</p>
+          ${item.receipt_note_id ? `<p>作品 ID ${escapeHtml(item.receipt_note_id)}</p>` : ""}
           <p>${escapeHtml(item.schedule_time ? `定时 ${item.schedule_time.replace("T", " ")} · ${item.schedule_window || ""}` : "立即/未定时")}</p>
           <p>${escapeHtml((item.tags || []).map((t) => `#${t}`).join(" "))}</p>
           <p>${escapeHtml((item.warnings || []).join("；"))}</p>
@@ -2942,7 +2928,15 @@ function fxParamsFromUI() {
     watermark_opacity: state.watermark.opacity,
     watermark_scale: state.watermark.scale,
     output_mode: "merge",
+    // 托管拼图阈值：0 为关闭；其余至少按 4 张（2×2 拼图需要四张）
+    collage_threshold: collageThresholdFromUI(),
   };
+}
+
+function collageThresholdFromUI() {
+  const el = $("collageThreshold");
+  const value = el && el.value !== "" ? Number(el.value) : 4;
+  return Number.isFinite(value) ? Math.max(0, Math.min(18, Math.round(value))) : 4;
 }
 
 function fxQueryParams(path) {
@@ -3128,6 +3122,7 @@ async function loadFxSettings(expectedProfile = state.activeProfile) {
     setVal("logoHPos", state.logo.hpos);
     setVal("watermarkScale", state.watermark.scale);
     setVal("watermarkOpacity", state.watermark.opacity);
+    setVal("collageThreshold", s.collage_threshold ?? 4);
     syncFxStateFromUI();
     const drop = $("logoDrop");
     if (drop) {
@@ -3567,7 +3562,7 @@ function showView(name) {
     const el = $(`page${v[0].toUpperCase()}${v.slice(1)}`);
     if (el) el.style.display = v === name ? "" : "none";
   });
-  $("bottomBar").hidden = name !== "publish";
+  $("bottomBar").hidden = name !== "publish" || state.publishScope === "host";
   document.querySelectorAll("[data-nav]").forEach((el) => {
     el.classList.toggle("active", el.dataset.nav === name);
     if (el.dataset.nav === name) el.setAttribute("aria-current", "page");
@@ -3687,7 +3682,8 @@ async function generatePlanQueue(copyMode = "", skipConfirm = false) {
   applyAiCopyMode(mode === "ai", { persist: false });
   log(`正在从素材文件夹生成 ${total} 条队列${keyword ? `（素材筛选：${keyword}）` : ""}，素材多时需要一点时间，请稍候…`);
   try {
-    const data = await api("/api/plan/generate", { profile_dir: state.activeProfile, total, daily, root_path: root, copy_mode: mode, keyword });
+    const selection = state.folderOrder === "latest" ? "latest" : "ordered";
+    const data = await api("/api/plan/generate", { profile_dir: state.activeProfile, total, daily, root_path: root, copy_mode: mode, keyword, selection });
     const created = data.created.length;
     log(created < total
       ? `本次实际生成 ${created} 条队列（请求 ${total} 条）：可能是可用素材组不足，或发布时间已被现有任务占用。点编号可跳转，逐条确认后发布。`
@@ -3807,6 +3803,7 @@ function updatePlanBar() {
 
 function showMedia(kind) {
   const isImage = kind === "image";
+  $("rightPanel")?.classList.toggle("show-video", !isImage);
   $("imagePanel").firstElementChild.style.display = isImage ? "" : "none";
   $("videoPanel").style.display = isImage ? "none" : "";
   $("xhsAllowCopyChk").closest("label").style.display = isImage ? "" : "none";
@@ -3909,7 +3906,7 @@ function setPublishScope(scope) {
   const videoTab = $("mediaTabVideo");
   if (videoTab) {
     videoTab.disabled = state.publishScope === "batch" || isHost;
-    videoTab.title = (state.publishScope === "batch" || isHost) ? "批量/自动托管目前只支持图文" : "";
+    videoTab.title = videoTab.disabled ? "视频批量或托管请进入多平台文件夹分发" : "";
   }
   if (state.publishScope === "batch") {
     showMedia("image");
@@ -4006,6 +4003,9 @@ function bindEvents() {
   // 内容类型 / 发布方式切换
   $("mediaTabImage").addEventListener("click", () => showMedia("image"));
   $("mediaTabVideo").addEventListener("click", () => showMedia("video"));
+  for (const id of ["syncXhs", "syncDouyin", "syncChannels"]) {
+    $(id)?.addEventListener("change", updatePublishButtonLabel);
+  }
   $("publishScopeSingle").addEventListener("click", () => setPublishScope("single"));
   $("publishScopeBatch").addEventListener("click", () => setPublishScope("batch"));
   $("publishScopeHost").addEventListener("click", () => setPublishScope("host"));
@@ -4091,7 +4091,7 @@ function bindEvents() {
   $("recommendBtn").addEventListener("click", () => recommend().catch((e) => log(e.message)));
   $("chooseMaterialFolderBtn").addEventListener("click", () => chooseMaterialFolder().catch((e) => log(e.message)));
   $("folderOrderSelect")?.addEventListener("change", (e) => changeFolderOrder(e.target.value));
-  $("host_folder_order")?.addEventListener("change", (e) => changeFolderOrder(e.target.value));
+  $("batchFolderOrder")?.addEventListener("change", (e) => changeFolderOrder(e.target.value));
   bindMaterialDropZone();
   $("checkUpdatesBtn").addEventListener("click", () => checkForUpdates(false));
   $("installUpdateBtn").addEventListener("click", () => installUpdate());
@@ -4123,7 +4123,6 @@ function bindEvents() {
     const enabled = $("fixedTemplateChk").checked;
     saveFixedTemplate({ enabled })
       .then(() => {
-        invalidateCopies();
         if (enabled && state.current) generateCopy(state.style, { apply: true, randomize: false }).catch((e) => log(e.message));
       })
       .catch((e) => {
@@ -4179,10 +4178,9 @@ function bindEvents() {
     const pending = state.manualPublish;
     if (pending) confirmPublished(pending.id, pending.snapshot).catch((e) => log(e.message));
   });
-  $("publishVerifyIgnore")?.addEventListener("click", () => ignoreVerifyAndPublish().catch((e) => log(e.message)));
   $("publishVerifyManual")?.addEventListener("click", () => {
     $("publishVerifyDialog")?.close();
-    log("已保留这条待确认记录。回到小红书页面确认无误后自己点发布，发完再点「到笔记管理核验」。");
+    log("已保留待确认记录。请先核对官方页和笔记管理，结果未明前不要重复提交。");
   });
   $("publishVerifyDiscard")?.addEventListener("click", () => {
     $("publishVerifyDialog")?.close();
@@ -4234,7 +4232,7 @@ function bindEvents() {
   });
   const wti = $("watermarkTextInput");
   wti.addEventListener("input", () => { scheduleFxUpdate(); saveFxSettingsDebounced(); });
-  ["logoScale", "logoOpacityNew", "logoVPos", "logoHPos", "watermarkOpacity", "watermarkScale"].forEach((id) => {
+  ["logoScale", "logoOpacityNew", "logoVPos", "logoHPos", "watermarkOpacity", "watermarkScale", "collageThreshold"].forEach((id) => {
     $(id).addEventListener("input", scheduleFxUpdate);
     $(id).addEventListener("change", scheduleFxUpdate);
   });
@@ -4484,7 +4482,7 @@ async function init() {
     );
   }
   initCoverPanel();
-  log(`工作台已就绪，当前版本 ${state.config.app_version || "未知"}。`);
+  log(`工作台已就绪，本机候选待验，当前版本 ${state.config.app_version || "未知"}。`);
 }
 
 init().catch((err) => log(err.message));
@@ -4511,14 +4509,15 @@ function shortTime(value) {
 function identityStatus(identity = {}) {
   if (identity.status === "logged_out") return "这个 Chrome 用户资料里的小红书已退出，登录后才能发布";
   if (identity.status === "unavailable") {
+    if (identity.error) return identity.error;
     return identity.nickname ? "已缓存：扩展当前未连接，昵称是上次识别的结果" : "扩展未连接，请打开对应 Chrome 用户资料后点刷新";
   }
-  return identity.checked_at ? `已连接：${shortTime(identity.checked_at)} 实时读取` : "连接后点刷新读取昵称和头像";
+  return identity.checked_at ? `已连接：${shortTime(identity.checked_at)} 核对记录` : "连接后点刷新读取昵称和头像";
 }
 
 function identityBadge(identity = {}) {
   if (identity.status === "logged_out") return "未登录";
-  if (identity.status === "verified") return "已连接·实时";
+  if (identity.status === "verified") return "上次已核对";
   return identity.nickname ? "已缓存·未连接" : "未连接";
 }
 
@@ -4541,7 +4540,7 @@ function renderCurrentAccount() {
   $("accountName").textContent = `Chrome · ${label}`;
   $("accountNickname").textContent = nickname;
   $("accountAvatar").innerHTML = avatarHtml(identity, label);
-  $("accountDot").classList.toggle("ok", identity.status === "verified");
+  $("accountDot").classList.toggle("ok", identity.status === "verified" && Date.now() - Date.parse(identity.checked_at) < 60000);
   $("accountDot").title = identityStatus(identity);
   $("accountBtn").title = `${label} → ${nickname}\n${identityStatus(identity)}`;
   $("profileAvatar").innerHTML = avatarHtml(identity, label);
@@ -4717,10 +4716,10 @@ function renderAccountMenu(data) {
     <div class="account-sep"></div>
     <button class="account-item" id="checkLoginBtn" type="button">检测小红书登录状态</button>
     <button class="account-item" id="accountRefreshBtn" type="button" ${state.accountBusy ? "disabled" : ""}>刷新当前浏览器账号（读取实际登录）</button>
-    <button class="account-item" id="accountLoginBtn" type="button" ${state.accountBusy ? "disabled" : ""}>登录 / 切换小红书账号（自动检测）</button>
+    <button class="account-item" id="accountLoginBtn" type="button" ${state.accountBusy ? "disabled" : ""}>打开小红书登录页并核对原账号</button>
     <button class="account-item" id="accountProfileBtn" type="button">管理当前账号画像</button>
     <button class="account-item" id="accountLogoutBtn" type="button" ${state.accountBusy ? "disabled" : ""}>退出当前小红书账号（清登录态）</button>
-    <div class="account-tip">每个 Chrome 用户资料独立保存登录态。未连接的账号显示已缓存资料；在 Chrome 手动更换小红书账号后，请刷新资料。添加账号请先在 Chrome 新建用户资料并登录小红书。</div>
+    <div class="account-tip">每个 Chrome 用户资料独立保存登录态。点选当前资料可重新配对。账号不同会停止核对并保留原绑定。添加账号请先在 Chrome 新建用户资料并登录小红书。</div>
   `;
   menu.querySelectorAll("[data-profile]").forEach((btn) => {
     btn.addEventListener("click", () => switchAccount(btn.dataset.profile, state.accounts.find((p) => p.dir === btn.dataset.profile)?.label || btn.dataset.profile));
@@ -4760,38 +4759,6 @@ function setAccountSyncBusy(busy) {
   btn.classList.toggle("busy", !!busy);
 }
 
-function confirmAccountMismatch(conflict = {}) {
-  const dialog = $("accountMismatchDialog");
-  if (!dialog) return Promise.resolve(null);
-  const observed = conflict.observed || {};
-  const cached = conflict.cached || {};
-  $("accountMismatchText").textContent =
-    `浏览器里这个 Chrome 用户资料现在登录的是「${observed.nickname || "未知账号"}」，` +
-    `软件里记录的是「${cached.nickname || "原账号"}」。` +
-    "如果确实在浏览器里换了小红书账号，点「同步」把软件记录更新为浏览器里的账号；否则点「保留软件记录」。";
-  $("accountMismatchSnooze").checked = false;
-  return new Promise((resolve) => {
-    const ok = $("accountMismatchOk");
-    const cancel = $("accountMismatchCancel");
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      ok.removeEventListener("click", onOk);
-      cancel.removeEventListener("click", onCancel);
-      dialog.close();
-      resolve(value);
-    };
-    const onOk = () => finish({ snooze: $("accountMismatchSnooze").checked });
-    const onCancel = () => finish(null);
-    ok.addEventListener("click", onOk);
-    cancel.addEventListener("click", onCancel);
-    dialog.addEventListener("close", () => finish(null), { once: true });
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    else dialog.setAttribute("open", "");
-  });
-}
-
 async function refreshAccountIdentity(silent = false) {
   if (state.accountBusy) return;
   state.accountBusy = true;
@@ -4808,17 +4775,12 @@ async function refreshAccountIdentity(silent = false) {
     } catch (error) {
       const conflict = error.data?.conflict;
       if (!conflict) throw error;
-      const choice = await confirmAccountMismatch(conflict);
-      if (!choice) {
-        log("已保留软件里记录的账号。如果要改成浏览器里现在的账号，请再点一次刷新并选择同步。");
-        return;
-      }
-      const adopted = await api("/api/accounts/refresh", {
-        profile: state.activeProfile, adopt: true, snooze: choice.snooze,
-      });
       await refreshAccountLabel();
-      log(`已把「${state.activeProfile}」的账号记录同步为浏览器里的「${adopted.identity?.nickname || "新账号"}」。${choice.snooze ? "24 小时内不再提示。" : ""}`);
-      return;
+      const saved = conflict.cached || {}, live = conflict.observed || {};
+      const message = "账号 ID 不符，已保留原绑定。记录为「" + (saved.nickname || "") + " · " + saved.user_id +
+        "」，页面为「" + (live.nickname || "") + " · " + live.user_id + "」。请切回原账号再核对登录。";
+      log(message);
+      if (!silent) window.alert(message);
     }
   } catch (e) {
     if (!silent) log(`账号资料刷新失败：${e.message}`);
@@ -4858,7 +4820,7 @@ async function startAccountLogin() {
     log(`打开小红书登录页失败：${error.message}`);
     return;
   }
-  statusEl.textContent = "已打开小红书官方页面。请在那里先退出旧账号，再登录新账号；登录成功后这里会自动识别。";
+  statusEl.textContent = "已打开小红书官方页面。请登录工作室原账号，账号 ID 不符会停止核对。";
   let polls = 0;
   if (accountLoginTimer) clearInterval(accountLoginTimer);
   accountLoginTimer = setInterval(async () => {
@@ -4881,7 +4843,7 @@ async function startAccountLogin() {
       }
       dialog.close();
       await refreshAccountLabel().catch(() => {});
-      log(`已检测到登录账号变化，软件现在绑定的是「${data.identity?.nickname || "新账号"}」。`);
+      log(`已核对小红书账号「${data.identity?.nickname || "新账号"}」。`);
       return;
     }
     if (data.state === "idle" || data.state === "expired" || data.state === "failed") {
@@ -4904,7 +4866,7 @@ function showAccountInactiveNotice(title, message) {
 async function switchAccount(profileDir, label) {
   if (state.accountBusy || state.restoringAccount) return;
   closeAccountMenu();
-  if (profileDir === state.activeProfile) return;
+  const reconnect = profileDir === state.activeProfile;
   state.accountBusy = true;
   setAccountSyncBusy(true);
   displayProfile();
@@ -4915,6 +4877,12 @@ async function switchAccount(profileDir, label) {
     const data = await api("/api/accounts/switch", { profile: profileDir });
     if (data.ready) {
       setBridge(`已连接：${label}`, true);
+      if (reconnect) {
+        log("已重新核对当前 Chrome 资料和小红书账号。");
+        await refreshAccountLabel();
+        await window.runtimeStatus?.refresh?.(true);
+        return;
+      }
       const opened = !!data.workspace?.ok;
       const minimized = !!data.previous_window?.ok;
       const reason = data.workspace?.error ? `（${data.workspace.error}）` : "";

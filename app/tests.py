@@ -197,8 +197,9 @@ class AssistantTests(unittest.TestCase):
         (folder / "new.jpg").unlink()
         info = server.make_archive_info(payload)
         history = server.record_history({**payload, "archive_info": info}, "accepted")
-        today = datetime.now()
-        target = root / f"组一-已发布{today.year % 100}.{today.month}.{today.day}"
+        import published_marks
+        day = published_marks.today_day()
+        target = root / f"组一-已发布{day.year % 100:02d}.{day.month}.{day.day}-XHS"
         target.mkdir(parents=True)
         # 同名目录已存在时自动加序号，避免因为撞名卡住归档
         self.assertIn("已标记已发布", server.archive_history(history))
@@ -423,12 +424,12 @@ class AssistantTests(unittest.TestCase):
 
     def test_account_identity_isolated_and_disconnect_preserves_cache(self) -> None:
         server.db_set_setting("active_chrome_profile", "Default")
-        saved = {"nickname": "摄影师唐唐", "avatar": "https://sns-avatar-qc.xhscdn.com/a.jpg", "status": "verified"}
+        saved = {"nickname": "摄影师示例", "avatar": "https://sns-avatar-qc.xhscdn.com/a.jpg", "status": "verified"}
         server.db_set_setting("account_identity:Default", saved)
         server.db_set_setting("account_identity:Profile 1", {"nickname": "其他账号"})
         with patch.object(server, "read_connected_identity", side_effect=IdentityUnavailable("扩展未连接")):
             result = server.refresh_account_identity("Default")
-        self.assertEqual(result["identity"]["nickname"], "摄影师唐唐")
+        self.assertEqual(result["identity"]["nickname"], "摄影师示例")
         self.assertEqual(result["identity"]["status"], "unavailable")
         self.assertEqual(server.account_identity("Profile 1")["nickname"], "其他账号")
         with self.assertRaises(server.PublishError):
@@ -439,12 +440,12 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(server.account_identity("Profile 1")["nickname"], "其他账号")
 
     def test_account_list_returns_cached_identity_without_browser_reads(self) -> None:
-        server.db_set_setting("account_identity:Default", {"nickname": "摄影师唐唐"})
+        server.db_set_setting("account_identity:Default", {"nickname": "摄影师示例"})
         with patch.object(server, "chrome_profiles", return_value=[{"dir": "Default", "label": "崛起"}]), patch.object(server, "read_connected_identity") as reader, patch.object(server, "BROWSER_LOCK") as browser_lock:
             result = server.account_list()
         reader.assert_not_called()
         browser_lock.__enter__.assert_not_called()
-        self.assertEqual(result["profiles"][0]["identity"]["nickname"], "摄影师唐唐")
+        self.assertEqual(result["profiles"][0]["identity"]["nickname"], "摄影师示例")
 
     def test_identity_accepts_only_signed_in_account_and_safe_avatar(self) -> None:
         self.assertEqual(safe_avatar_url("//sns-avatar-qc.xhscdn.com/a.jpg"), "https://sns-avatar-qc.xhscdn.com/a.jpg")
@@ -452,7 +453,7 @@ class AssistantTests(unittest.TestCase):
             self.assertEqual(safe_avatar_url(url), "")
         with self.assertRaises(IdentityUnavailable):
             normalize_identity({"nickname": "被访问的作者", "logged_in": None})
-        identity = normalize_identity({"logged_in": True, "nickname": "摄影师唐唐", "avatar": "https://evil.test/a"})
+        identity = normalize_identity({"logged_in": True, "nickname": "摄影师示例", "avatar": "https://evil.test/a"})
         self.assertEqual(identity["avatar"], "")
         self.assertEqual(normalize_identity({"logged_in": False, "nickname": "旧账号"})["nickname"], "")
 
@@ -505,7 +506,12 @@ class AssistantTests(unittest.TestCase):
         }
         history_id = server.record_history(payload, "prefilled")
         self.assertEqual(server.today_usage_count(), 0)
-        server.update_history_status(history_id, "published")
+        due = datetime.fromisoformat(payload["schedule_time"]).replace(tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        with patch("server.time.time", return_value=due - 1), self.assertRaisesRegex(ValueError, "预约时间未到"):
+            server.update_history_status(history_id, "published")
+        self.assertEqual(server.today_usage_count(), 0)
+        with patch("server.time.time", return_value=due):
+            server.update_history_status(history_id, "published")
         self.assertEqual(server.today_usage_count(), 1)
 
     def test_only_confirmed_publication_archives_the_material(self) -> None:
@@ -683,6 +689,12 @@ class AssistantTests(unittest.TestCase):
     def test_queue_processes_private_batch_serially_after_platform_confirmation(self) -> None:
         from PIL import Image
 
+        identity = {"status": "verified", "user_id": "queue-demo", "logged_in": True}
+        server.db_set_setting("account_identity:Default", identity)
+        server.db_set_setting("profile_bridge_client:Default", "queue-client")
+        self.enterContext(patch.object(server, "select_profile_connection", return_value="queue-client"))
+        self.enterContext(patch.object(server, "read_connected_identity", return_value=identity))
+
         image = Path(self.tmp.name) / "01.jpg"
         Image.new("RGB", (80, 80), (220, 180, 120)).save(image, "JPEG")
         calls: list[str] = []
@@ -690,8 +702,9 @@ class AssistantTests(unittest.TestCase):
         def fake_cli(args, timeout=180, extra_env=None):
             calls.append(args[0])
             if args[0] == "fill-publish":
-                return {"ok": True, "json": {"success": True}}
+                return {"ok": True, "json": {"success": True, "work_tab_id": 1, "native_image_refs": ["test-image"]}}
             if args[0] == "click-publish":
+                self.assertEqual(extra_env["XHS_EXPECTED_PUBLISH_TAB"], "1")
                 return {
                     "ok": True,
                     "json": {
@@ -706,6 +719,8 @@ class AssistantTests(unittest.TestCase):
             server.enqueue_job(
                 {
                     "folder_path": f"{self.tmp.name}/batch-{index}",
+                    "expected_user_id": identity["user_id"],
+                    "expected_client": "queue-client",
                     "folder_name": f"批量-{index}",
                     "images": [str(image)],
                     "title": f"私密批量测试{index}",

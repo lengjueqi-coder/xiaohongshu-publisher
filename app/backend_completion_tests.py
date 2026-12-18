@@ -97,20 +97,20 @@ class BackendCompletionTests(unittest.TestCase):
         generated = {
             "title": "测试标题",
             "content": "测试正文",
-            "tags": ["#唐唐", "文件夹名", "AI自动话题"],
+            "tags": ["#示例", "文件夹名", "AI自动话题"],
         }
         with patch.object(server, "call_deepseek_json", return_value=generated):
             explicit = server.generate_deepseek_copy({
                 "profile_dir": "Default",
-                "model_name": "唐唐",
-                "tags": ["#唐唐", "用户明确话题"],
+                "model_name": "示例",
+                "tags": ["#示例", "用户明确话题"],
             })
             empty = server.generate_deepseek_copy({
                 "profile_dir": "Default",
-                "model_name": "唐唐",
+                "model_name": "示例",
                 "folder_name": "文件夹名",
             })
-        self.assertEqual(explicit["tags"], ["#唐唐", "用户明确话题"])
+        self.assertEqual(explicit["tags"], ["#示例", "用户明确话题"])
         self.assertEqual(empty["tags"], [])
 
     def test_profile_reports_note_detail_content_and_topic_completeness(self):
@@ -179,10 +179,12 @@ class BackendCompletionTests(unittest.TestCase):
             },
             "errors": ["合集入口不可用"],
         }
-        with patch.object(server, "select_profile_connection"), patch.object(
+        with patch.object(server, "select_profile_connection",return_value="demo"), patch.object(
             server.publishing_resources, "read_resources", return_value=result,
-        ):
+        ) as read,patch.object(server,"check_task_identity") as check:
             saved = server.sync_publishing_resources("Default")
+        read.assert_called_once_with(server.XHS_SKILL_DIR,client="demo")
+        self.assertEqual(check.call_count,2)
         self.assertEqual(saved["templates"], [])
         self.assertEqual(saved["albums"], ["旧合集"])
         self.assertTrue(saved["partial"])

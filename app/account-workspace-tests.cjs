@@ -28,6 +28,23 @@ function workspace() {
   return { context, get, ...context.workspace };
 }
 
+test("首次加载已还原固定文案，预览日期不会进入姓名，切换平台更新发布提示", async () => {
+  const app=workspace();
+  app.state.current={name:'11月1日 合成01'};
+  app.context.fetch=async()=>({ok:true,json:async()=>({config:{active_profile:"Default",fixed_template:{
+    enabled:false,title_prefix:"27届艺考生",content:"一路顺风",tags:["艺考照"]}}})});
+  await app.loadConfig();
+  assert.equal(app.get("fixedTitlePrefix").value,"27届艺考生");
+  assert.equal(app.get("fixedContent").value,"一路顺风");
+  assert.equal(app.get("fixedTitlePreview").textContent,"27届艺考生 × 合成01");
+  app.get("syncXhs").checked=false;
+  app.get("syncDouyin").checked=true;
+  app.get("syncChannels").checked=true;
+  vm.runInContext("updatePublishButtonLabel()",app.context);
+  assert.match(app.get("publishBtn").title,/抖音、视频号/);
+  assert.doesNotMatch(app.get("publishBtn").title,/小红书/);
+});
+
 test("local topic template chips render and fill the topic input", () => {
   const app=workspace();
   app.state.localTopicTemplates=[{name:"艺考照",tags:["艺考照","演员资料照"],source:"local"}];
@@ -726,9 +743,9 @@ async function extract(state, selectors = {}) {
 }
 
 test("identity extraction uses signed-in state rather than visited author", async () => {
-  const data = await extract({ user: { userInfo: { userId: "operator", nickname: "摄影师唐唐", imageb: "https://xhscdn.com/avatar" } }, userPageData: { nickname: "访问的作者" } });
+  const data = await extract({ user: { userInfo: { userId: "operator", nickname: "摄影师示例", imageb: "https://xhscdn.com/avatar" } }, userPageData: { nickname: "访问的作者" } });
   assert.equal(data.user_id, "operator");
-  assert.equal(data.nickname, "摄影师唐唐");
+  assert.equal(data.nickname, "摄影师示例");
 });
 
 test("ambiguous profile content is never reported as authenticated identity", async () => {
@@ -862,6 +879,16 @@ test("draft read and write stay inside the active account", async () => {
   assert.equal(draft.title,"二号草稿标题");
 });
 
+test("恢复有图草稿后模板预览显示客户名且保留手改标题", () => {
+  const app=workspace();
+  app.get("coverPreviewImg").getAttribute=key=>app.get("coverPreviewImg")[key];
+  app.get("fixedTitlePrefix").value="27届艺考生";
+  app.restoreDraft({title:"手改标题",content:"手改正文",
+    folder:{name:"11月1日 合成01",path:"/fixtures/合成01",all_images:["/fixtures/合成01/01.jpg"]}});
+  assert.equal(app.get("fixedTitlePreview").textContent,"27届艺考生 × 合成01");
+  assert.equal(app.get("titleInput").value,"手改标题");
+});
+
 test("restoring a draft drops a topic template that belongs to another account", () => {
   const app=workspace();
   app.state.activeProfile="Profile 2";
@@ -903,4 +930,99 @@ test("creator Auth store provides stable operator ID without leaving a draft", a
     document:{querySelector:s=>s==="#app"?{__vue_app__:{config:{globalProperties:{$store:{state:{Auth:{userInfo:{userId:"operator-123",userName:"当前运营者"}}}}}}}}:null}
   });
   assert.equal(data.user_id,"operator-123");assert.equal(data.nickname,"当前运营者");
+});
+
+test("hosted collage threshold is saved with the image settings and clamped to 0-18", () => {
+  const app=workspace();
+  assert.equal(app.currentPayload().fx_params.collage_threshold,4);  // 未填写时按 4 张
+  for (const [typed, saved] of [["0",0],["6",6],["99",18],["-3",0],["abc",4],["2.6",3]]) {
+    app.get("collageThreshold").value=typed;
+    assert.equal(app.currentPayload().fx_params.collage_threshold,saved,typed);
+  }
+});
+
+test("index page offers the collage threshold control inside the watermark panel", () => {
+  const html=fs.readFileSync(path.join(__dirname,"templates/index.html"),"utf8");
+  const panel=html.slice(html.indexOf('data-rc="watermark"'),html.indexOf('data-rc="logo"'));
+  assert.match(panel,/<input type="number" id="collageThreshold" min="0" max="18" step="1" value="4"/);
+  const app=fs.readFileSync(path.join(__dirname,"static/app.js"),"utf8");
+  assert.match(app,/"collageThreshold"\]\.forEach/);
+  assert.match(app,/"collageThreshold", s\.collage_threshold \?\? 4/);
+});
+
+test("06 single and batch orders stay in sync, the host uses its own saved order",async()=>{
+  const app=workspace(),requests=[];
+  app.state.batchRootPath="/demo";
+  app.get("host_root_path").value="/demo";
+  app.get("host_selection").value="ordered";
+  app.get("planTotal").value="15";
+  app.get("dailyLimit").value="3";
+  app.context.fetch=async (url,options)=>{
+    requests.push([url,options.body?JSON.parse(options.body):{}]);
+    return {ok:true,json:async()=>({ok:true,created:[],items:[]})};
+  };
+  app.bindEvents();
+  await app.get("batchFolderOrder").listeners.change[0]({target:{value:"latest"}});
+  assert.equal(app.get("folderOrderSelect").value,"latest");
+  assert.match(app.get("batchFolderPreview").innerHTML,/最新/);
+  app.context.syncHostFolderPreview();
+  assert.match(app.get("hostFolderPreview").innerHTML,/按文件夹和文件顺序/);
+  await app.context.generatePlanQueue("manual");
+  await app.get("folderOrderSelect").listeners.change[0]({target:{value:"sequential"}});
+  assert.equal(app.get("batchFolderOrder").value,"sequential");
+  app.get("host_selection").value="latest";
+  app.context.syncHostFolderPreview();
+  assert.match(app.get("hostFolderPreview").innerHTML,/最新素材优先/);
+  await app.context.generatePlanQueue("manual");
+  const batches=requests.filter(([url])=>url==="/api/plan/generate").map(([,body])=>[body.total,body.selection]);
+  assert.deepEqual(batches,[[15,"latest"],[15,"ordered"]]);
+});
+
+test("06 legacy host shows migration and status without resetting the chosen order on a background refresh",async()=>{
+  const app=workspace();
+  const source=fs.readFileSync(path.join(__dirname,"static/hosting.js"),"utf8");
+  app.context.setInterval=()=>0;
+  app.context.window.syncHostFolderPreview=app.context.syncHostFolderPreview;
+  app.context.document.addEventListener=(type,callback)=>{if(type==="DOMContentLoaded")callback();};
+  app.context.fetch=async()=>({ok:true,json:async()=>({
+    profile_dir:"Default",jobs:[],common_windows:[],
+    plan:{config:{root_path:"/demo",selection:"ordered"},enabled:false,migration_note:"随机已改为按顺序选材"}
+  })});
+  vm.runInContext(source,app.context);
+  await app.context.window.loadHost(true);
+  assert.match(app.get("hostMigration").textContent,/按顺序选材/);
+  const select=app.get("host_selection");
+  assert.equal(select.value,"ordered");
+  select.value="latest";
+  select.listeners.change[0]();
+  await app.context.window.loadHost();
+  assert.equal(select.value,"latest");
+  assert.match(app.get("hostFolderPreview").innerHTML,/最新素材优先/);
+});
+
+test('stale signed-in state never wins over a verification or login prompt',async()=>{
+  const cached={user:{userInfo:{userId:'A',nickname:'同名'}}};
+  assert.equal((await extract(cached,{'.login-container, form[action*="login"], .login-box':{}})).logged_in,false);
+  assert.equal((await extract(cached,{'iframe[src*=captcha],.verify-dialog,[class*=captcha]':{}})).risky,true);
+});
+
+test('a different ID in the signed-in navigation blocks stale profile data without a fetch',async()=>{
+  const data=await extract({user:{userInfo:{userId:'A',nickname:'同名'}}},{
+    '.main-container .user a[href*="/user/profile/"], .side-bar .user a[href*="/user/profile/"]':{getAttribute:()=>'/user/profile/B'}
+  });
+  assert.equal(data.conflict,true);
+  assert.equal(data.user_id,undefined);
+});
+
+test('old snooze and bypass actions are absent from the candidate web page',()=>{
+  for(const file of ['templates/index.html','static/app.js']){
+    const content=fs.readFileSync(path.join(__dirname,file),'utf8');
+    assert.doesNotMatch(content,/accountMismatchSnooze|24 小时内不再提示|adopt: true|忽略差异，直接发布|click-publish-ignore/);
+  }
+});
+
+test('同一份登录资料内的 ID 冲突时不给出可采用的账号',async()=>{
+  const result=await extract({user:{userInfo:{userId:'one',basicInfo:{userId:'other',nickname:'同名'}}}});
+  assert.equal(result.conflict,true);
+  assert.equal(result.user_id,undefined);
 });

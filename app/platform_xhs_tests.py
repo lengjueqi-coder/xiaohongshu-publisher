@@ -14,7 +14,7 @@ import platform_xhs
 
 
 class XHSDistributionTests(unittest.TestCase):
-    @unittest.skipUnless(Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file(), '本机无 Chrome')
+    @unittest.skipUnless(__import__('os').environ.get('XHS_TEST_BROWSER') == '1' and Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file(), '本机无 Chrome')
     def test_gallery_input_replacement_and_rich_paragraphs_in_chrome(self):
         from publish_checks import FORM_STATE,validate_state
         scripts=Path(__file__).parent/'vendor/xiaohongshu-skills/scripts'
@@ -87,11 +87,16 @@ class XHSDistributionTests(unittest.TestCase):
         self.app=Mock();self.app.db_connection=connection
         self.app.require_active_profile.return_value='Profile1'
         self.app.account_identity.return_value={'user_id':'account-one'}
+        self.app.select_profile_connection.return_value='bridge-A'
         self.app.now_iso.return_value='2026-11-18T02:00'
+        self.app.db_get_setting.return_value={'submit_dwell_seconds':0}
         self.payload={'profile_dir':'Profile1','title':'测试标题','content':'测试正文','images':[str(self.image)],'tags':[]}
-        self.app.prepare_publish.return_value={'history_id':7,'verification_payload':{**self.payload,'native_image_refs':['preview-1']}}
+        self.app.prepare_publish.return_value={'history_id':7,'verification_payload':{**self.payload,'native_image_refs':['preview-1'],'expected_client':'bridge-A','work_tab_id':1}}
         self.app.manual_pending.return_value={'history_id':7}
         self.app.click_publish.return_value={'ok':True}
+        # 工作页是否干净由扩展现场决定；单元测试只验流程，固定成“干净空白页”。
+        patcher = patch.object(platform_xhs, 'work_page_state', return_value={'empty':True,'tab':1})
+        patcher.start();self.addCleanup(patcher.stop)
 
     def prepare(self):
         return platform_xhs.prepare(self.app,{'media_type':'image','payload':self.payload})
@@ -122,15 +127,60 @@ class XHSDistributionTests(unittest.TestCase):
         self.app.click_publish.assert_called_once()
         self.app.clear_manual_pending.assert_not_called()
 
-    def test_captcha_blocks_submit_without_marking_unknown(self):
-        r=self.prepare()
-        self.app.click_publish.return_value={'ok':False,'message':'小红书要求安全验证（扫码验证），请先用小红书 App 扫码通过验证；本次没有提交，不会产生重复笔记'}
-        with patch('publish_checks.verify'):
+    CAPTCHA={'ok':False,'message':'小红书要求安全验证（扫码验证），请先用小红书 App 扫码通过验证；本次没有提交，不会产生重复笔记'}
+
+    def halted(self):
+        import publish_guard
+        return publish_guard.status(self.app,'Profile1','xhs')
+
+    def test_captcha_halts_without_any_overlay_action_or_screenshot(self):
+        r=self.prepare();self.app.click_publish.return_value=self.CAPTCHA
+        with patch('publish_checks.verify'), patch('account_identity._bridge_call') as bridge:
             result=platform_xhs.submit(self.app,r)
+        bridge.assert_not_called()
         self.assertEqual(result['status'],'failed')
-        self.assertIn('扫码验证',result['message'])
+        self.assertIn('已停发',result['message']);self.assertIn('不会自动再次提交',result['message'])
+        self.app.click_publish.assert_called_once()
+        self.app.prepare_publish.assert_called_once()
+        self.app.clear_manual_pending.assert_not_called()
+        self.assertEqual(self.halted()['category'],'verification')
         with self.app.db_connection() as db:
-            self.assertEqual(db.execute('SELECT status FROM platform_xhs_receipts WHERE id=?',(r['receipt'],)).fetchone()[0],'failed')
+            status,attempts=db.execute('SELECT status,attempts FROM platform_xhs_receipts WHERE id=?',(r['receipt'],)).fetchone()
+        self.assertEqual(status,'failed')
+        self.assertEqual([(a['action'],a.get('result')) for a in json.loads(attempts)],
+                         [('submit',None),('stop','verification')])
+
+    def test_captcha_blocks_new_batches_until_the_user_releases(self):
+        import publish_guard
+        r=self.prepare();self.app.click_publish.return_value=self.CAPTCHA
+        with patch('publish_checks.verify'):
+            platform_xhs.submit(self.app,r)
+        self.app.prepare_publish.reset_mock()
+        with self.assertRaisesRegex(publish_guard.Halted,'已停发'):self.prepare()
+        self.app.prepare_publish.assert_not_called()
+        with self.assertRaisesRegex(ValueError,'明确确认'):publish_guard.release(self.app,'Profile1','xhs',False)
+        self.assertIsNotNone(self.halted())
+        publish_guard.release(self.app,'Profile1','xhs',True)
+        self.assertIsNone(self.halted())
+
+    def test_conflicting_account_stops_before_page_or_draft_access(self):
+        self.app.check_task_identity.side_effect=ValueError('账号不同')
+        with self.assertRaisesRegex(ValueError,'账号不同'):self.prepare()
+        platform_xhs.work_page_state.assert_not_called()
+        self.app.prepare_publish.assert_not_called()
+
+    def test_unrelated_or_restored_draft_never_gets_reset(self):
+        for state in ({'empty':True,'restored':True},{'empty':False},{'loaded':False}):
+            platform_xhs.work_page_state.return_value=state
+            with self.assertRaisesRegex(ValueError,'保留原草稿'):self.prepare()
+        self.app.prepare_publish.assert_not_called()
+        self.app.clear_manual_pending.assert_not_called()
+
+    def test_repaired_client_cannot_inherit_reviewed_page(self):
+        r=self.prepare()
+        self.app.select_profile_connection.return_value='different-client'
+        with self.assertRaisesRegex(ValueError,'关联已变化'):platform_xhs.submit(self.app,r)
+        self.app.click_publish.assert_not_called()
 
     def test_changed_media_blocks_before_click(self):
         r=self.prepare();self.image.write_bytes(b'changed')

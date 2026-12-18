@@ -20,6 +20,11 @@ class ScheduleAndProfileRegressionTests(unittest.TestCase):
         self.db_patch.start()
         self.addCleanup(self.db_patch.stop)
         server.init_db()
+        identity = {"status": "verified", "user_id": "schedule-demo", "logged_in": True}
+        server.db_set_setting("account_identity:Default", identity)
+        server.db_set_setting("profile_bridge_client:Default", "schedule-client")
+        self.enterContext(patch.object(server, "select_profile_connection", return_value="schedule-client"))
+        self.enterContext(patch.object(server, "read_connected_identity", return_value=identity))
         self.image = Path(self.temp.name) / "test-image.jpg"
         self.image.write_bytes(b"\xff\xd8\xff\xe0test")
 
@@ -60,7 +65,7 @@ class ScheduleAndProfileRegressionTests(unittest.TestCase):
     def test_prepare_publish_only_replans_an_explicit_auto_suggestion(self) -> None:
         payload = self._scheduled_payload("2000-01-01T08:00")
         payload["schedule_auto"] = True
-        result = {"ok": True, "stdout": "", "stderr": "", "json": {}}
+        result = {"ok": True, "stdout": "", "stderr": "", "json": {"work_tab_id": 1}}
         with patch.object(server, "run_xhs_cli", return_value=result), patch.object(
             server.imagefx, "apply_for_publish", return_value=(payload["images"], [])
         ), patch.object(server, "prepare_images_for_xhs", return_value=(payload["images"], [])):
@@ -74,7 +79,7 @@ class ScheduleAndProfileRegressionTests(unittest.TestCase):
         future = (datetime.now() + timedelta(days=1)).replace(hour=23, minute=0, second=0, microsecond=0)
         payload = self._scheduled_payload(future.isoformat(timespec="minutes"))
         job = server.enqueue_job(payload, payload["schedule_time"])
-        result = {"ok": True, "stdout": "", "stderr": "", "json": {}}
+        result = {"ok": True, "stdout": "", "stderr": "", "json": {"work_tab_id": 1}}
         with patch.object(server, "run_xhs_cli", return_value=result), patch.object(
             server.imagefx, "apply_for_publish", return_value=(payload["images"], [])
         ), patch.object(server, "prepare_images_for_xhs", return_value=(payload["images"], [])):

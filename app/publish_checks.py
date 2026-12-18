@@ -4,17 +4,22 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 import time
+import receipt_policy as receipts
+from publishing_policy import schedule_minute
 
 
-def page_for(skill_dir, scope="publish", expected_tab=None):
+def page_for(skill_dir, scope="publish", expected_tab=None, client=None):
     scripts = str(skill_dir / "scripts")
     if scripts not in sys.path:
         sys.path.insert(0, scripts)
     from xhs.bridge import BridgePage
-    return BridgePage(scope=scope, create=scope != "publish", expected_tab=expected_tab)
+    page = BridgePage(scope=scope, create=scope != "publish", expected_tab=expected_tab)
+    if client:
+        page.client_id = client
+    return page
 
 
 def add_mentions(page, mentions):
@@ -45,6 +50,21 @@ FORM_STATE = r"""(() => {
   const card=Array.from(document.querySelectorAll('.custom-switch-card')).find(e=>/原创声明/.test(text(e)));
   const isOn=e=>e ? (e.querySelector('input[type="checkbox"]')?.checked ??
     (e.getAttribute('aria-checked')==='true' || /(?:^|\s)(?:checked|active|is-checked|d-switch-checked)(?:\s|$)/.test(e.className))) : null;
+  const uniqueVisible=s=>{
+    const nodes=Array.from(document.querySelectorAll(s)).filter(visible);
+    return nodes.length===1 ? nodes[0] : null;
+  };
+  const scheduleSwitch=uniqueVisible('.post-time-wrapper .d-switch');
+  const scheduleOn=()=>{
+    if(!scheduleSwitch)return null;
+    const input=scheduleSwitch.querySelector('input[type="checkbox"]');
+    const aria=scheduleSwitch.getAttribute('aria-checked');
+    if(aria==='true'||aria==='false'){
+      if(input && input.checked!==(aria==='true'))return null;
+      return aria==='true';
+    }
+    return isOn(scheduleSwitch);
+  };
   // Try both Quill (.ql-editor) and Tiptap/ProseMirror editors — creator site migrated.
   const editor = document.querySelector('.ql-editor, [contenteditable="true"].ProseMirror, .tiptap.ProseMirror, div.tiptap')
     || document.querySelector('.ql-editor, [contenteditable="true"]');
@@ -96,8 +116,8 @@ FORM_STATE = r"""(() => {
     submit_ready:(()=>{const b=document.querySelector('xhs-publish-btn');if(!b)return null;
       return b.getAttribute('submit-disabled')!=='true' && b.getAttribute('submit-loading')!=='true';})(),
     visibility:text(document.querySelector('div.permission-card-wrapper div.d-select-content')),
-    schedule:document.querySelector('.date-picker-container input')?.value||'',
-    schedule_on:isOn(document.querySelector('.post-time-wrapper .d-switch')),
+    schedule:uniqueVisible('.date-picker-container input')?.value||'',
+    schedule_on:scheduleOn(),
     cover:(()=>{const area=document.querySelector('.publish-page-content-cover');if(!area)return null;
       const def=area.querySelector('.default');const bg=def?(getComputedStyle(def).backgroundImage||''):'';
       const img=area.querySelector('img');const src=img?(img.getAttribute('src')||''):'';
@@ -125,7 +145,7 @@ def validate_state(state, payload):
         return str(value).replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ").replace("\u200b", "").strip()
     expected_title = str(payload.get("title") or "").strip()
     page_title = str(state.get("title") or "").strip()
-    if expected_title and expected_title != page_title:
+    if expected_title != page_title:
         raise ValueError(f"发布页标题与任务不一致：期望「{expected_title[:40]}」，页面「{page_title[:40] or '空'}」")
     expected_content = cleaned(payload.get("content") or "")
     page_content = cleaned(state.get("content") or "")
@@ -158,7 +178,7 @@ def validate_state(state, payload):
         if payload.get('cover'):
             cover=state.get('cover') or {}
             if not cover.get('src'):raise ValueError('小红书封面尚未设置或无法读取，已暂停')
-            if payload.get('native_cover') and payload['native_cover']!=cover['src']:
+            if not payload.get('native_cover') or payload['native_cover']!=cover['src']:
                 raise ValueError('小红书独立封面在核对后发生变化，请重新填写')
     if expected_images and int(state.get("image_count") or 0) != expected_images:
         raise ValueError(f"发布页图片数量不一致：期望 {expected_images} 张，页面 {int(state.get('image_count') or 0)} 张（可能还在上传）")
@@ -187,17 +207,20 @@ def validate_state(state, payload):
         if key=='declaration' and not expected:expected='添加内容类型声明' if actual else ''
         if key=='activities':expected,actual=sorted(expected),sorted(actual or [])
         if expected!=actual:raise ValueError(f'小红书{label}不一致：期望 {expected}，页面 {actual}')
-    if 'topics' in state and state['topics']!=[t.lstrip('#') for t in payload.get('tags',[])]:
+    if state.get('topics',[])!=[t.lstrip('#') for t in payload.get('tags',[])]:
         raise ValueError('小红书话题未绑定到对应的原生话题节点')
     scheduled = payload.get("schedule_time", "")
+    mode = payload.get("publish_mode")
+    if mode not in (None, "immediate", "scheduled") or (mode == "scheduled" and not scheduled) or (mode == "immediate" and scheduled):
+        raise ValueError("发布方式与定时时间不一致，请重新核对")
     if scheduled:
         if payload.get("timezone") and state.get("timezone") != payload["timezone"]:
             raise ValueError("Chrome 时区与计划时区不同，请调整计划时区并重新排期，避免发布错时")
-        actual = state.get("schedule", "").replace(" ", "T")[:16]
-        if actual != scheduled.replace(" ", "T")[:16] or state.get("schedule_on") is not True:
+        actual = schedule_minute(state.get("schedule"))
+        if actual != schedule_minute(scheduled) or state.get("schedule_on") is not True:
             raise ValueError("发布页没有保留任务要求的定时时间")
-    elif state.get("schedule_on"):
-        raise ValueError("立即发布任务的定时开关仍开启")
+    elif state.get("schedule_on") is not False and (mode == "immediate" or "schedule_on" in state):
+        raise ValueError("无法确认立即发布任务的定时开关已关闭")
     for key, label in (("album", "合集"), ("location", "地点")):
         value = payload.get(key)
         # 官方页把「未选择」读成 null，任务里是空字符串；两者是同一个状态。
@@ -214,13 +237,18 @@ def validate_state(state, payload):
 
 
 def verify(skill_dir, payload, apply_mentions=False):
-    page = page_for(skill_dir, expected_tab=payload.get("work_tab_id"))
+    page = page_for(skill_dir, expected_tab=payload.get("work_tab_id"), client=payload.get("expected_client"))
     if apply_mentions and payload.get("mentions"):
         current=page.evaluate(FORM_STATE)
+        if not isinstance(current,dict) or current.get('risky'):
+            raise ValueError('无法确认登录或遇到安全验证，未修改正文')
         present=set((current or {}).get('mention_ids',[]))
         missing=[value for value in payload["mentions"] if value.partition('|')[2] not in present]
         add_mentions(page, missing)
-    return validate_state(page.evaluate(FORM_STATE), payload)
+    state = page.evaluate(FORM_STATE)
+    if not isinstance(state,dict) or not state.get("risky") and state.get("schedule_on") is None:
+        raise ValueError("无法确认定时开关状态，请重新核对")
+    return validate_state(state, payload)
 
 
 
@@ -241,7 +269,7 @@ def source_note(payload):
 
 def apply_extra_settings(skill_dir, payload):
     if not any(key in payload for key in ('declaration','activities','allow_copy')):return
-    page=page_for(skill_dir, expected_tab=payload.get("work_tab_id"))
+    page=page_for(skill_dir, expected_tab=payload.get("work_tab_id"), client=payload.get("expected_client"))
     state=page.evaluate(FORM_STATE)
     if 'allow_copy' in payload and state['allow_copy'] is not None and state['allow_copy']!=payload['allow_copy']:
         page.evaluate("""[...document.querySelectorAll('.custom-switch-card')].find(e=>e.innerText.trim()==='允许正文复制').querySelector('.d-switch').click()""")
@@ -306,9 +334,10 @@ def apply_extra_settings(skill_dir, payload):
                 raise ValueError((result or {}).get('error', '未能确认小红书来源声明'))
 
 
-def read_latest_note(skill_dir):
+def read_latest_note(skill_dir, *, client):
     """读创作服务平台首页的「最新笔记」：发布后立刻出现，且天然唯一，比列表匹配可靠。"""
-    page = page_for(skill_dir, "management")
+    if not client:raise ValueError("工作室未连接，请先核对账号")
+    page = page_for(skill_dir, "management", client=client)
     page.navigate("https://creator.xiaohongshu.com/new/home")
     page.wait_for_load(timeout=30)
     for _ in range(6):
@@ -328,8 +357,9 @@ def read_latest_note(skill_dir):
     return None
 
 
-def read_management(skill_dir, published_only=False):
-    page = page_for(skill_dir, "management")
+def read_management(skill_dir, published_only=False, *, client):
+    if not client:raise ValueError("工作室未连接，请先核对账号")
+    page = page_for(skill_dir, "management", client=client)
     page.navigate("https://creator.xiaohongshu.com/new/note-manager")
     page.wait_for_load(timeout=30)
     if published_only:
@@ -345,7 +375,9 @@ def read_management(skill_dir, published_only=False):
           const rows=cards.map(e=>{
             const text=(e.innerText||'').trim();
             const title=(e.querySelector('.note-card__title')?.innerText||'').trim();
-            const statusLines=text.split('\n').filter(line=>line.trim()!==title).map(line=>line.trim());
+            const description=(e.querySelector('.note-card__desc,.note-card__description')?.innerText||'').trim();
+            const labels=[...e.querySelectorAll('.note-card__status,.note-card__permission,.note-card__visibility')]
+              .filter(n=>n.getClientRects().length).map(n=>n.innerText.trim()).filter(Boolean);
             let noteId='';
             try {
               const raw=JSON.parse(e.getAttribute('data-impression')||'{}');
@@ -353,17 +385,14 @@ def read_management(skill_dir, published_only=False):
             } catch (_) {}
             return {
               text,
-              title,
+              title, description, status_text:labels.join('\n'), status_source:'label',
               time:(e.querySelector('.note-card__time')?.innerText||'').trim(),
               note_id:noteId,
-              private:statusLines.includes('仅自己可见'),
-              scheduled:statusLines.includes('定时发布'),
               published_context:document.querySelector('.tab-item--active')?.innerText.trim()==='已发布',
               url:e.querySelector('a[href*="/explore/"],a[href*="/discovery/item/"]')?.href||''
             };
           });
-          const key=row=>row.note_id||row.text;
-          return [...new Map(rows.map(row=>[key(row),row])).values()];
+          return rows;
         })()""")
         if cards:
             return cards
@@ -371,39 +400,50 @@ def read_management(skill_dir, published_only=False):
     raise ValueError("笔记管理页面未读取到结果，可能需要重新登录或页面已改版")
 
 
-def match_receipt(cards, payload):
-    from datetime import datetime
-    schedule_time = str(payload.get("schedule_time") or "").strip()
-    reference_time = str(payload.get("receipt_reference_time") or "").strip()
-    expected = datetime.fromisoformat(schedule_time or reference_time) if (schedule_time or reference_time) else None
-    tolerance = 300
+def match_receipt(cards, payload, *, now=None):
+    """先锁定唯一笔记，再核对状态。首页同名、相邻预约和其他作品不能替代。"""
+    try:
+        target = receipts.slot_epoch(payload)
+        reference = payload.get("receipt_reference_time")
+        attempt = None
+        if reference:
+            dt = datetime.fromisoformat(reference)
+            attempt = (dt if dt.tzinfo else dt.replace(tzinfo=receipts.BEIJING)).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return {"status": "unconfirmed", "reason": "缺少可靠的发布时间，请人工核对"}
+    pinned = payload.get("expected_work_id")
     matches = []
     for card in cards:
-        lines = [line.strip() for line in card.get("text", "").splitlines() if line.strip()]
         title = str(card.get("title") or "").strip()
         if not title:
-            title = next((line for line in lines if line == payload["title"]), "")
-        if title != payload["title"]:
+            title = next((line.strip() for line in card.get("text", "").splitlines()
+                          if line.strip() == payload["title"]), "")
+        if not title or title != payload["title"]:
             continue
-        time_lines = [str(card["time"]).strip()] if card.get("time") else [line for line in lines if line!=title]
-        dates = [re.search(r"20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2}", line) for line in time_lines]
-        dates = [datetime.fromisoformat(m[0]) for m in dates if m]
-        if expected is None or any(abs((dt-expected).total_seconds()) <= tolerance for dt in dates):
-            matches.append(card)
+        if card.get("description") and payload.get("content"):
+            content = re.sub(r"\s+", "", payload["content"])
+            description = re.sub(r"\s+", "", card["description"])
+            if description != content and not description.startswith(content + "#"):
+                continue
+        note_id = receipts.work_id(card)
+        link_id = re.search(r"/(?:explore|discovery/item)/([a-zA-Z0-9_-]+)", card.get("url") or "")
+        if link_id:
+            if note_id and note_id != link_id[1]:
+                continue
+            note_id = link_id[1]
+        if pinned and note_id != pinned:
+            continue
+        text = receipts.status_text(card, payload)
+        if receipts.matches_time(card, text, target, attempt, payload.get("verified_slot") if pinned else None):
+            matches.append(({**card, "note_id": note_id}, text))
     if len(matches) != 1:
-        return {"status": "unconfirmed", "reason": "未找到唯一匹配标题和时间的笔记"}
-    card = matches[0]
-    status_lines = [line.strip() for line in card["text"].splitlines() if line.strip() != payload['title']]
-    text = "\n".join(status_lines)
-    is_private = card.get("private") is True or "仅自己可见" in status_lines
-    if payload.get("visibility") == "仅自己可见" and not is_private:
-        return {"status": "unconfirmed", "reason": "匹配到标题和时间，但管理页没有显示“仅自己可见”"}
-    if re.search(r"审核不通过|发布失败|违规|不予通过|已删除", text):
-        return {"status": "rejected", "reason": text[:300]}
-    if re.search(r"审核中|待审核", text):
-        return {"status": "reviewing", "note_id": card.get("note_id", ""), "url": card.get("url", ""), "reason": "平台仍在审核"}
-    if card.get("scheduled") is True or re.search(r"定时发布|待发布", text):
-        return {"status": "scheduled", "note_id": card.get("note_id", ""), "url": card.get("url", ""), "reason": "平台仍显示待发布"}
-    if re.search(r"已发布|发布成功", text) or all(word in text for word in ("浏览", "点赞")) or (card.get('published_context') is True and card.get('note_id')):
-        return {"status": "published", "note_id": card.get("note_id", ""), "url": card.get("url", ""), "reason": "管理页匹配到已发布笔记"}
-    return {"status": "unconfirmed", "reason": "找到匹配笔记，但无法确认平台最终状态"}
+        reason = "未找到作品 ID、标题和时间均匹配的唯一笔记" if pinned else "未找到唯一匹配标题和时间的笔记"
+        return {"status": "unconfirmed", "reason": reason}
+    card, text = matches[0]
+    state, reason = receipts.classify('xhs', card, payload, text, target, time.time() if now is None else now)
+    result = {"status": state, "reason": reason, "note_id": card["note_id"], "url": card.get("url", "")}
+    if target is not None and card["note_id"]:
+        result["verified_slot"] = target
+    if state == 'unresolved':
+        result.update(status='unconfirmed', check_published_filter=bool(card["note_id"]))
+    return result

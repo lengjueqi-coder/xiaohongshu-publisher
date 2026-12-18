@@ -31,6 +31,7 @@ class ContinuousPublishingTests(unittest.TestCase):
         for p in self.patches:
             p.start(); self.addCleanup(p.stop)
         server.init_db()
+        server.db_set_setting("profile_bridge_client:Default", "fake-extension")
         self.engine = AutomationEngine(server)
         p = patch.object(server, "AUTOMATION", self.engine)
         p.start(); self.addCleanup(p.stop)
@@ -130,7 +131,7 @@ class ContinuousPublishingTests(unittest.TestCase):
         self.save(mode="automatic")
         with self.assertRaisesRegex(ValueError,"绑定"):
             self.engine.set_enabled("Default",True)
-        self.bind(); self.engine.set_enabled("Default",True)
+        self.bind(); self.engine.set_enabled("Default",True,confirmed=True)
         self.engine.build_batch("Default",1)
         self.assertEqual(server.queue_rows()[0]["status"],"queued")
         self.engine.set_enabled("Default",False)
@@ -222,6 +223,7 @@ class ContinuousPublishingTests(unittest.TestCase):
         self.save();self.bind();self.engine.build_batch("Default",2)
         jobs=server.queue_rows();server.update_job(jobs[0]["id"],status="submitting")
         server.init_db()
+        server.db_set_setting("profile_bridge_client:Default", "fake-extension")
         self.assertEqual([j["status"] for j in server.queue_rows()],["unknown","draft"])
         self.assertFalse(server.db_get_setting("queue_enabled"))
         self.assertTrue(notifications.alerts(server))
@@ -266,7 +268,7 @@ class ContinuousPublishingTests(unittest.TestCase):
 
     def test_required_field_verification_fails_for_private_and_original_mismatch(self):
         payload={"title":"标题","content":"正文","images":["a"],"visibility":"仅自己可见","original":True,"tags":["摄影"]}
-        state={"title":"标题","content":"正文 #摄影","image_count":1,"visibility":"仅自己可见","original":True,"rows":[],"risky":False}
+        state={"title":"标题","content":"正文 #摄影","topics":["摄影"],"image_count":1,"visibility":"仅自己可见","original":True,"rows":[],"risky":False}
         publish_checks.validate_state(state,payload)
         for key,value in (("visibility","公开可见"),("original",False),("risky",True),("image_count",0)):
             with self.assertRaises(ValueError):
@@ -284,7 +286,7 @@ class ContinuousPublishingTests(unittest.TestCase):
         self.assertIn("自动发布",server.update_install_block_reason())
 
     def test_unsaved_plan_cannot_pretend_identity_binding_succeeded(self):
-        with patch.object(server,"read_connected_identity",return_value={"status":"verified","user_id":"test-uid","nickname":"测试"}):
+        with patch.object(server,"read_connected_identity",return_value={"status":"verified","user_id":"test-uid","nickname":"测试","logged_in":True}):
             with self.assertRaisesRegex(ValueError,"先保存"):
                 self.engine.bind_identity("Default")
 
@@ -322,7 +324,7 @@ class ContinuousPublishingTests(unittest.TestCase):
         self.assertEqual(server.queue_rows()[0]["status"],"draft")
 
     def test_pause_only_affects_this_accounts_automatic_tasks(self):
-        self.save(mode="automatic");self.bind();self.engine.set_enabled("Default",True)
+        self.save(mode="automatic");self.bind();self.engine.set_enabled("Default",True,confirmed=True)
         self.engine.build_batch("Default",1)
         manual=server.enqueue_job({"profile_dir":"Default","title":"人工任务","publish_mode":"immediate"},"")
         other=server.enqueue_job({"profile_dir":"Profile 1","title":"另一个账号","automation":True,"publish_mode":"immediate"},"")

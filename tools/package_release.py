@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
-import os
 import re
 import stat
 import sys
@@ -21,9 +20,9 @@ ROOT_FILES = (
     "start.command",
     "stop.command",
 )
-SOURCE_DIRS = ("app", "moments")
-EXCLUDED_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "logs"}
-EXCLUDED_PARTS = {"data", "config"}
+MANIFEST = "tools/runtime.sha256"
+VENDOR = "app/vendor/xiaohongshu-skills/"
+REMOVED = {VENDOR + "extension/content.js", VENDOR + "scripts/xhs/cookies.py"}
 MAX_PACKAGE_BYTES = 200 * 1024 * 1024
 
 
@@ -44,53 +43,38 @@ def release_version(tag: str) -> str:
 
 
 def collect_files() -> list[tuple[Path, str]]:
-    files: list[tuple[Path, str]] = []
-    for relative in ROOT_FILES:
-        path = ROOT / relative
-        if not path.is_file():
-            raise RuntimeError(f"发布包缺少必要文件：{relative}")
-        files.append((path, relative))
-
-    for directory in SOURCE_DIRS:
-        base = ROOT / directory
-        if not base.is_dir():
-            raise RuntimeError(f"发布包缺少必要目录：{directory}")
-        for current, dirs, names in os.walk(base, followlinks=False):
-            current_path = Path(current)
-            kept_dirs = []
-            for name in sorted(dirs):
-                child = current_path / name
-                if name in EXCLUDED_DIRS:
-                    continue
-                if child.is_symlink():
-                    raise RuntimeError(f"发布源代码不能包含符号链接：{child.relative_to(ROOT)}")
-                kept_dirs.append(name)
-            dirs[:] = kept_dirs
-
-            for name in sorted(names):
-                path = current_path / name
-                relative = path.relative_to(ROOT).as_posix()
-                parts = Path(relative).parts
-                if path.is_symlink():
-                    raise RuntimeError(f"发布源代码不能包含符号链接：{relative}")
-                if any(part in EXCLUDED_PARTS for part in parts):
-                    continue
-                if name == ".git" or name == ".DS_Store" or name.endswith((".pyc", ".pyo", ".log", ".sqlite3", ".db")):
-                    continue
-                if name == "calibration.json" and relative == "moments/calibration.json":
-                    continue
-                if name.startswith(".env"):
-                    continue
-                if path.is_file():
-                    files.append((path, relative))
-
-    unique = {relative: path for path, relative in files}
-    if len(unique) != len(files):
-        raise RuntimeError("发布包发现重复路径")
-    for required in ("app/server.py", "app/updater.py", "app/vendor/xiaohongshu-skills/scripts/xhs/creator.py"):
-        if required not in unique:
-            raise RuntimeError(f"发布包缺少必要应用文件：{required}")
-    return [(unique[name], name) for name in sorted(unique)]
+    """只读取审核清单中的运行时文件，目录里新增的测试、素材或本地配置一律不入包。"""
+    files = {}
+    for line in (ROOT / MANIFEST).read_text("utf-8").splitlines():
+        digest, relative = line.split("  ", 1)
+        parts = Path(relative).parts
+        if (not re.fullmatch(r"[a-f0-9]{64}", digest) or not parts or Path(relative).is_absolute()
+                or Path(relative).as_posix() != relative or relative in files or relative in REMOVED
+                or any(p.startswith(".") or p.lower() in {"data", "config", "logs", "node_modules", "__pycache__"}
+                       for p in parts)):
+            raise RuntimeError("发布文件清单无效")
+        allowed = (relative in ROOT_FILES or relative in {"moments/cli.js", "moments/engine.js",
+            "app/vendor/platform-adapters/NOTICE.md", "app/vendor/platform-adapters/LICENSE",
+            VENDOR + "LICENSE", VENDOR + "extension/manifest.json", VENDOR + "extension/background.js"}
+            or re.fullmatch(r"app/(?!.*tests\.py)[a-z_]+\.py", relative)
+            or re.fullmatch(r"app/static/[a-z.-]+\.(?:css|js)", relative)
+            or relative == "app/templates/index.html"
+            or re.fullmatch(VENDOR + r"scripts/(?:xhs/)?[a-z_]+\.(?:py|js)", relative))
+        if not allowed:
+            raise RuntimeError("清单包含非运行文件")
+        path = ROOT
+        for part in parts:
+            path = path / part
+            if path.is_symlink():
+                raise RuntimeError("清单包含符号链接")
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"发布源缺失或与审核摘要不一致：{relative}")
+        files[relative] = path
+    required = set(ROOT_FILES) | {"app/server.py", "app/updater.py", "app/lifecycle.py",
+               VENDOR + "scripts/xhs/creator.py", VENDOR + "extension/background.js", VENDOR + "extension/manifest.json"}
+    if required - set(files):
+        raise RuntimeError("发布包缺少必要文件")
+    return [(files[name], name) for name in sorted(files)]
 
 
 def build_release(tag: str, output_dir: Path) -> tuple[Path, Path]:
@@ -107,7 +91,7 @@ def build_release(tag: str, output_dir: Path) -> tuple[Path, Path]:
         for path, relative in files:
             info = zipfile.ZipInfo(relative, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
-            mode = stat.S_IMODE(path.stat().st_mode)
+            mode = 0o755 if relative.endswith(".command") else 0o644
             info.external_attr = (stat.S_IFREG | mode) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)

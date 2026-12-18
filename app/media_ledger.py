@@ -70,19 +70,37 @@ def available(files, targets, ledger):
     return candidates
 
 
+def recover_batch_claims(db):
+    """旧版迁移标志不能证明每个批次的占用都已落库。只补缺失项，不替换现有归属。"""
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {'distribution_batches', 'distribution_steps', 'distribution_assets'} <= tables:
+        return
+    # 旧表只指向最早一批，后续补发按当时冻结的原件摘要恢复。核实未接收已置为 failed，不再占回。
+    db.execute("""WITH originals(profile,batch,sha) AS (
+          SELECT profile,batch_id,sha256 FROM distribution_assets
+          UNION
+          SELECT b.profile,m.batch,h.value FROM media_sources m
+          JOIN distribution_batches b ON b.id=m.batch
+          JOIN json_each(CASE WHEN json_valid(m.source) THEN m.source ELSE '{}' END,'$.hashes') h
+          WHERE h.type='text' AND length(h.value)=64
+        )
+        INSERT OR IGNORE INTO media_claims(profile,platform,sha,owner)
+        SELECT a.profile,s.platform,a.sha,'batch:'||a.batch
+        FROM originals a JOIN distribution_batches b ON b.id=a.batch AND b.profile=a.profile
+        JOIN distribution_steps s ON s.batch_id=b.id
+        WHERE b.state!='cancelled' AND s.platform IN ('xhs','douyin','channels')
+        AND s.state IN ('queued','deferred','preparing','verified','submitting','unknown',
+                        'submitted','accepted','reviewing','scheduled','published')
+        ORDER BY s.state='published' DESC,b.created_at""")
+
+
 def recover_legacy(db):
-    """Import known historical hashes once. Never infer a new file from a reused path."""
+    """重复启动只修复分发占用。旧单发记录仅导入一次，不按重用路径重新推断原件。"""
+    recover_batch_claims(db)
     if db.execute("SELECT 1 FROM settings WHERE key='media_migration_1'").fetchone():
         return
-    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     def remember(profile, platform, digest, owner):
         db.execute("INSERT OR IGNORE INTO media_claims VALUES(?,?,?,?)", (profile,platform,digest,owner))
-    if {'distribution_assets', 'distribution_steps'} <= tables:
-        rows = db.execute("""SELECT a.profile,s.platform,a.sha256,a.batch_id
-             FROM distribution_assets a JOIN distribution_steps s ON a.batch_id=s.batch_id
-             WHERE s.state!='cancelled'""")
-        for profile, platform, sha, batch in rows:
-            remember(profile, platform, sha, 'batch:'+batch)
     for job, profile, encoded in db.execute(
             "SELECT id,profile_dir,payload FROM publish_jobs WHERE status NOT IN ('cancelled','failed')"):
         data = json.loads(encoded)

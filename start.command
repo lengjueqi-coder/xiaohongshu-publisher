@@ -18,19 +18,14 @@ if [[ ! -x "$APP_DIR/.venv/bin/python" ]]; then
   "$APP_DIR/install.command" || exit $?
 fi
 
-if response="$(curl -fsS --max-time 3 "http://127.0.0.1:5818/api/version" 2>/dev/null)"; then
-  if [[ "$response" == *"\"version\": \"$APP_VERSION\""* || "$response" == *"\"version\":\"$APP_VERSION\""* ]]; then
+if "$APP_DIR/.venv/bin/python" -B app/lifecycle.py check-start --version "$APP_VERSION"; then
+  (sleep 1; open "http://127.0.0.1:5818") &
+  exec "$APP_DIR/.venv/bin/python" -B app/server.py
+else
+  result=$?
+  if [[ $result == 10 ]]; then
     open "http://127.0.0.1:5818"
     exit 0
   fi
-  echo "端口 5818 已被旧版本小红书助手占用。请先双击 stop.command，再重新运行 start.command。"
-  exit 1
+  exit "$result"
 fi
-
-if curl -fsS --max-time 3 "http://127.0.0.1:5818/api/status" >/dev/null 2>&1; then
-  echo "端口 5818 已被旧版本或其他小红书助手服务占用。请先双击 stop.command，再重新运行 start.command。"
-  exit 1
-fi
-
-(sleep 1; open "http://127.0.0.1:5818") &
-exec "$APP_DIR/.venv/bin/python" app/server.py

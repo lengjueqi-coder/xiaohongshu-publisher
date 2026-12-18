@@ -121,6 +121,7 @@ class PublishingCompletionTests(unittest.TestCase):
         self.assertEqual(receipt["note_id"], "abcdef0123456789")
 
     def test_manual_receipt_uses_verification_time_across_midnight(self) -> None:
+        self.enterContext(patch.object(publish_checks, "read_latest_note", return_value=None))
         history_id, _folder, _materials = self.make_history()
         with server.db_connection() as db:
             db.execute(
@@ -142,6 +143,7 @@ class PublishingCompletionTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "published")
 
     def test_history_archives_only_after_management_reports_published(self) -> None:
+        self.enterContext(patch.object(publish_checks, "read_latest_note", return_value=None))
         history_id, folder, materials = self.make_history()
         identity = {"status": "verified", "user_id": "user-1", "logged_in": True}
         server.db_set_setting("account_identity:Default", identity)
@@ -166,19 +168,30 @@ class PublishingCompletionTests(unittest.TestCase):
         self.assertEqual(len(renamed), 1)
         self.assertTrue((renamed[0] / "01.jpg").exists())
 
+    def test_legacy_job_without_owner_stops_before_filling(self):
+        job=server.enqueue_job(dict(profile_dir="Default",publish_mode="immediate",title="无原账号",content="正文",images=["frozen.jpg"]),"")
+        with patch.object(server,"switch_chrome_profile"),patch.object(server,"prepare_publish") as fill,patch.object(server,"click_publish") as click:
+            self.assertFalse(server.process_queue_job(job))
+        fill.assert_not_called()
+        click.assert_not_called()
+
     def test_queue_submission_does_not_archive_before_receipt(self) -> None:
+        identity=dict(user_id="operator-A",status="verified",logged_in=True)
+        server.db_set_setting("account_identity:Default",identity)
+        server.db_set_setting("profile_bridge_client:Default","bridge-A")
         job = server.enqueue_job(
             {
                 "profile_dir": "Default",
                 "publish_mode": "immediate",
                 "title": "立即发布待核验",
+                "expected_user_id":"operator-A",
                 "content": "正文",
                 "images": ["frozen.jpg"],
             },
             "",
         )
         prepared = {"history_id": 7}
-        with patch.object(server, "switch_chrome_profile"), patch.object(
+        with patch.object(server, "read_connected_identity", return_value=identity), patch.object(server, "switch_chrome_profile"), patch.object(
             server, "prepare_publish", return_value=prepared
         ), patch.object(server, "verify_prepared_publish", return_value=None), patch.object(
             server, "click_publish", return_value={"ok": True}

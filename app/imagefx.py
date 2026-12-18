@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import json
+import subprocess
 from functools import lru_cache
 from datetime import datetime
 from pathlib import Path
@@ -58,7 +59,232 @@ DEFAULT_PARAMS: dict[str, Any] = {
     "watermark_opacity": 40,
     "watermark_scale": 60,
     "output_mode": "merge",  # merge | replace | suffix
+    "collage_threshold": 4,  # 图文托管：原图达到这个张数就先做 2×2 拼图；0 表示关闭
 }
+
+# 图文托管的独立加工步骤：三个平台里最严的单张上限；同一组成品各平台共用，所以统一按它控制大小。
+HOSTED_MAX_BYTES = 15 * 1024 * 1024
+COLLAGE_TAKE = 4  # 2×2 拼图固定取排好序的前四张
+COLLAGE_GAP, COLLAGE_BG = 8, "#ffffff"  # 与工作台拼图接口的默认值一致
+SUPPORTED_SOURCES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".bmp", ".tif", ".tiff"}
+RENDER_PARAM_KEYS = (
+    "watermark_text", "watermark_opacity", "watermark_scale",
+    "logo_path", "logo_position", "logo_scale", "logo_opacity", "collage_threshold",
+)
+
+
+class RenderError(ValueError):
+    """托管加工没有完成：直接阻止提交，绝不改用原图。"""
+
+
+def collage_threshold(params: dict[str, Any]) -> int:
+    """拼图阈值：0 或负数表示关闭；小于 4 的正值按 4 算（2×2 拼图需要四张）。"""
+    try:
+        value = int(float(params.get("collage_threshold", 4)))
+    except (TypeError, ValueError):
+        return COLLAGE_TAKE
+    return 0 if value <= 0 else max(COLLAGE_TAKE, value)
+
+
+def hosted_active(params: dict[str, Any]) -> bool:
+    """托管是否需要加工：开了 Logo 或水印就要加工。开了 Logo 一律先核对文件（见 _require_logo），
+    不能因为路径是空的就悄悄改成只复制原图。"""
+    if not params.get("fx_enabled"):
+        return False
+    if params.get("logo_enabled"):
+        return True
+    return bool(params.get("watermark_enabled") and (str(params.get("watermark_text") or "").strip() or params.get("watermark_path")))
+
+
+def sha256_file(path: str | Path) -> str:
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _require_logo(params: dict[str, Any]) -> None:
+    """指定的 Logo 必须能读到：路径为空、文件不存在或打不开都阻止提交，不能悄悄不带 Logo。"""
+    path = str(params.get("logo_path") or "").strip()
+    hint = "请先在图片设置里选择已保存的 LOGO，再重新制作；已阻止提交，没有使用原图"
+    if not path:
+        raise RenderError("图片参数已开启 LOGO，但没有指定 LOGO 文件。" + hint)
+    if not Path(path).is_file():
+        raise RenderError("指定的 LOGO 文件不存在：" + path + "。" + hint)
+    try:
+        logo = _load_overlay(path)
+    except Exception as exc:
+        raise RenderError(f"指定的 LOGO 文件无法读取（{Path(path).name}）：{exc}。" + hint) from exc
+    if logo is None:
+        raise RenderError(f"指定的 LOGO 文件无法读取（{Path(path).name}）。" + hint)
+
+
+def _require_watermark_image(params: dict[str, Any]) -> None:
+    """用图片文件做水印时，文件同样必须能读到。"""
+    path = str(params.get("watermark_path") or "").strip()
+    if not (params.get("watermark_enabled") and path and not str(params.get("watermark_text") or "").strip()):
+        return
+    hint = "请重新选择图片水印文件后再制作；已阻止提交，没有使用原图"
+    if not Path(path).is_file():
+        raise RenderError("指定的图片水印文件不存在：" + path + "。" + hint)
+    try:
+        readable = _load_overlay(path) is not None
+    except Exception as exc:
+        raise RenderError(f"指定的图片水印文件无法读取（{Path(path).name}）：{exc}。" + hint) from exc
+    if not readable:
+        raise RenderError(f"指定的图片水印文件无法读取（{Path(path).name}）。" + hint)
+
+
+def _convert_heic(src: Path, target: Path) -> None:
+    """HEIC 副本转成 JPEG：先用 Pillow，打不开再用系统自带的 sips（都是本机处理，不联网）。"""
+    try:
+        with Image.open(src) as opened:
+            ImageOps.exif_transpose(opened).convert("RGB").save(target, format="JPEG", quality=95)
+        return
+    except Exception:
+        target.unlink(missing_ok=True)
+    result = subprocess.run(
+        ["sips", "-s", "format", "jpeg", "-Z", "2600", str(src), "--out", str(target)],
+        text=True, capture_output=True, timeout=60,
+    )
+    if result.returncode != 0 or not target.is_file():
+        raise RenderError(f"HEIC 图片转换失败：{src.name}")
+
+
+def _jpeg_bytes(image: Image.Image, max_bytes: int = HOSTED_MAX_BYTES) -> bytes:
+    """编码成 JPEG；超过上限时按档位缩小尺寸、降低质量，仍超过就报错而不是换回原图。"""
+    frame = image
+    for dim in (None, 2600, 2200, 1800, 1500, 1200):
+        if dim and max(image.size) > dim:
+            frame = ImageOps.contain(image, (dim, dim), Image.LANCZOS)
+        for quality in (92, 88, 82):
+            buffer = io.BytesIO()
+            frame.save(buffer, format="JPEG", quality=quality)
+            if buffer.tell() <= max_bytes:
+                return buffer.getvalue()
+    raise RenderError(f"图片压缩后仍超过 {max_bytes // (1024 * 1024)}MB 上限，已阻止提交")
+
+
+def _collage_canvas(paths: list[Path], cols: int, rows: int, gap: int, bg: str, contain: bool = False) -> Image.Image:
+    """固定网格拼图画布：3:4 竖版。contain=False 时每格居中裁剪填满（工作台手动拼图沿用）；
+    contain=True 时整张图等比缩小后完整放进格子里，空出的地方用背景色补上，不裁掉任何部分。"""
+    gap = int(_clamp(gap, 0, 40))
+    cell_w = (COLLAGE_MAX_SIDE - gap * (cols - 1)) // cols
+    cell_h = int(cell_w * 4 / 3)
+    canvas = Image.new("RGB", (cell_w * cols + gap * (cols - 1), cell_h * rows + gap * (rows - 1)), bg or "#ffffff")
+    for idx, p in enumerate(paths):
+        with Image.open(p) as opened:
+            picture = ImageOps.exif_transpose(opened).convert("RGB")
+            cell = (ImageOps.contain(picture, (cell_w, cell_h), Image.LANCZOS) if contain
+                    else ImageOps.fit(picture, (cell_w, cell_h), Image.LANCZOS))
+        x, y = (idx % cols) * (cell_w + gap), (idx // cols) * (cell_h + gap)
+        if contain:
+            x, y = x + (cell_w - cell.width) // 2, y + (cell_h - cell.height) // 2
+        canvas.paste(cell, (x, y))
+    return canvas
+
+
+def render_post(
+    images: list[str],
+    params: dict[str, Any],
+    out_dir: Path,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """图文托管的独立加工步骤：原图 →（2×2 拼图）→ 每张成品各叠一次水印和 Logo。
+
+    只读取原图、只往 out_dir 写副本和成品，不改也不删原件。原图达到阈值时取排好序的前四张做拼图并插到最前，
+    其后保留全部原顺序单图；拼图由原图拼成后再整体套印一次，所以不会和单图重复叠加。拼图格子完整放下整张图，
+    不裁头。Logo 宽度按成品画面宽度的百分比计算。数量超过平台上限、指定的 Logo 缺失、任何一张处理失败都抛
+    RenderError，由调用方阻止提交，不退回原图；核对失败时不生成任何文件。
+
+    返回 files（成品路径）、sources（原图副本）、frozen（与 freeze_payload 同形的摘要清单）和 manifest（加工记录）。
+    """
+    sources = [Path(str(name)) for name in images or []]
+    if not sources:
+        raise RenderError("没有可加工的图片")
+    bad = [p.name for p in sources if not p.is_file() or p.suffix.lower() not in SUPPORTED_SOURCES]
+    if bad:
+        raise RenderError("图片不存在或格式不支持：" + "、".join(bad))
+
+    active = hosted_active(params)
+    if active:
+        if not HAS_PIL:
+            raise RenderError("未安装 Pillow，无法给图片加水印和 LOGO；已阻止提交，没有使用原图")
+        # 只要开了 Logo 就先核对文件，再决定怎么加工；这里失败时还没有生成任何副本。
+        if params.get("logo_enabled"):
+            _require_logo(params)
+        _require_watermark_image(params)
+    threshold = collage_threshold(params)
+    collage = active and threshold > 0 and len(sources) >= threshold
+    total = len(sources) + (1 if collage else 0)
+    if limit is not None and total > int(limit):
+        keep = int(limit) - (1 if collage else 0)
+        extra = [p.name for p in sources[keep:]] if keep >= 0 else [p.name for p in sources]
+        raise RenderError(
+            f"本组 {len(sources)} 张原图" + (f"加上拼图共 {total} 张" if collage else f"共 {total} 张")
+            + f"，超过所选平台每条 {int(limit)} 张的上限。超出的 {len(extra)} 张（{'、'.join(extra)}）会留在素材目录，"
+            "不上传也不删除。请减少本组图片，或把拼图阈值改为 0 后再制作"
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    copies: list[Path] = []
+    for index, src in enumerate(sources):
+        suffix = src.suffix.lower()
+        target = out_dir / f"source-{index:02d}{'.jpg' if suffix in ('.heic', '.heif') else suffix}"
+        if suffix in (".heic", ".heif"):
+            _convert_heic(src, target)
+        else:
+            shutil.copy2(src, target)
+        copies.append(target)
+    originals = [{"name": src.name, "sha256": sha256_file(copy)} for src, copy in zip(sources, copies)]
+
+    outputs: list[dict[str, Any]] = []
+    files: list[str] = []
+    if not active:
+        # 账号没有开水印和 Logo：原样复制，文件名和扩展名都保持原样（PNG 还是 .png）。
+        for index, copy in enumerate(copies):
+            outputs.append({"name": copy.name, "sha256": originals[index]["sha256"], "role": "single", "source": index})
+            files.append(str(copy))
+    else:
+        frames: list[tuple[str, int | None, Image.Image]] = []
+        if collage:
+            canvas = _apply_overlays(_collage_canvas(copies[:COLLAGE_TAKE], 2, 2, COLLAGE_GAP, COLLAGE_BG, contain=True), params, logo_by_width=True)
+            frames.append(("collage", None, canvas))
+        frames += [("single", index, None) for index in range(len(copies))]
+        for number, (role, source, ready) in enumerate(frames):
+            name = f"post-{number:02d}{'-collage' if role == 'collage' else ''}.jpg"
+            target = out_dir / name
+            image = ready if ready is not None else compose_one(copies[source], params, logo_by_width=True)
+            target.write_bytes(_jpeg_bytes(image))
+            outputs.append({"name": name, "sha256": sha256_file(target), "role": role, "source": source})
+            files.append(str(target))
+    return {
+        "files": files,
+        "sources": [str(copy) for copy in copies],
+        "frozen": [{"path": str(out_dir / item["name"]), "sha256": item["sha256"]} for item in outputs],
+        "manifest": {
+            "version": 2,
+            "mode": "render" if active else "copy",
+            "collage": collage,
+            "limit": limit,
+            "params": {key: params.get(key) for key in RENDER_PARAM_KEYS},
+            "originals": originals,
+            "outputs": outputs,
+        },
+    }
+
+
+def hosted_freeze(payload: dict[str, Any], out_dir: Path, fx: dict[str, Any] | None = None) -> dict[str, Any]:
+    """把 payload 里的图片按给定参数加工，返回可直接并入草稿的字段（与 freeze_payload 的图片字段同形）。"""
+    params = {**DEFAULT_PARAMS, **(fx or {})}
+    params["output_mode"] = "merge"
+    rendered = render_post(payload.get("images") or [], params, Path(out_dir) / "post", limit=payload.get("image_limit"))
+    return {
+        **payload,
+        "images": rendered["files"],
+        "source_images": rendered["sources"],
+        "fx_params": params,
+        "frozen_images": rendered["frozen"],
+        "render": rendered["manifest"],
+    }
 
 
 def load_overlay_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -81,10 +307,9 @@ def _load_overlay(path: str) -> Image.Image | None:
     p = Path(path)
     if not p.exists() or not p.is_file():
         return None
-    img = Image.open(p)
-    if img.mode not in ("RGBA", "LA"):
-        img = img.convert("RGBA")
-    return img
+    with Image.open(p) as opened:
+        opened.load()
+        return opened.convert("RGBA") if opened.mode not in ("RGBA", "LA") else opened.copy()
 
 
 def _paste_at(base: Image.Image, overlay: Image.Image, position: str, margin_px: int) -> None:
@@ -209,7 +434,7 @@ def draw_text_grid_watermark(base: Image.Image, text: str, scale_pct: float, opa
     base.paste(layer, (0, 0), layer)
 
 
-def _apply_overlays(base: Image.Image, params: dict[str, Any]) -> Image.Image:
+def _apply_overlays(base: Image.Image, params: dict[str, Any], logo_by_width: bool = False) -> Image.Image:
     """在 base 上按参数叠加 logo 和水印（原地）。"""
     short_side = min(base.size)
     margin = int(short_side * _clamp(float(params.get("logo_margin", 3)), 0, 30) / 100)
@@ -217,8 +442,13 @@ def _apply_overlays(base: Image.Image, params: dict[str, Any]) -> Image.Image:
     if params.get("logo_enabled") and params.get("logo_path"):
         logo = _load_overlay(params["logo_path"])
         if logo is not None:
-            target = max(8, int(short_side * _clamp(float(params.get("logo_scale", 18)), 1, 100) / 100))
-            ratio = target / min(logo.size)
+            scale = _clamp(float(params.get("logo_scale", 18)), 1, 100) / 100
+            if logo_by_width:
+                # 托管：Logo 宽度 = 画面宽度 × 比例，横版 Logo 不会被短边算法放大。
+                ratio = max(1, round(base.width * scale)) / logo.width
+            else:
+                target = max(8, int(short_side * scale))
+                ratio = target / min(logo.size)
             logo = logo.resize((max(1, int(logo.width * ratio)), max(1, int(logo.height * ratio))), Image.LANCZOS)
             logo = _apply_watermark_alpha(logo, float(params.get("logo_opacity", 100)))
             _paste_at(base, logo, str(params.get("logo_position", "br")), margin)
@@ -250,13 +480,13 @@ def has_overlays(params: dict[str, Any]) -> bool:
     )
 
 
-def compose_one(src: Path, params: dict[str, Any], max_dim: int | None = None) -> Image.Image:
+def compose_one(src: Path, params: dict[str, Any], max_dim: int | None = None, logo_by_width: bool = False) -> Image.Image:
     """打开原图 → 叠 logo → 叠水印。返回 PIL Image（不落盘）。"""
     base = ImageOps.exif_transpose(Image.open(src))
     if base.mode != "RGB":
         base = base.convert("RGB")
     if has_overlays(params):
-        base = _apply_overlays(base, params)
+        base = _apply_overlays(base, params, logo_by_width)
     # Render at source resolution for both preview and upload, then scale.
     if max_dim:
         base = ImageOps.contain(base, (max_dim, max_dim))
@@ -379,19 +609,7 @@ def make_collage(
     if len(paths) < 2:
         raise ValueError("拼图至少需要 2 张图片")
 
-    gap = int(_clamp(gap, 0, 40))
-    cell_w = (COLLAGE_MAX_SIDE - gap * (cols - 1)) // cols
-    cell_h = int(cell_w * 4 / 3)
-    W = cell_w * cols + gap * (cols - 1)
-    H = cell_h * rows + gap * (rows - 1)
-
-    canvas = Image.new("RGB", (W, H), bg or "#ffffff")
-    for idx, p in enumerate(paths):
-        col, row = idx % cols, idx // cols
-        x = col * (cell_w + gap)
-        y = row * (cell_h + gap)
-        cell = ImageOps.fit(Image.open(p).convert("RGB"), (cell_w, cell_h), Image.LANCZOS)
-        canvas.paste(cell, (x, y))
+    canvas = _collage_canvas(paths, cols, rows, gap, bg)
 
     if params and has_overlays(params):
         _apply_overlays(canvas, params)

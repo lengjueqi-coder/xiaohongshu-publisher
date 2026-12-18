@@ -25,6 +25,8 @@
   function renderStatus() {
     if (!snap) return;
     const plan = snap.plan;
+    $("hostMigration").textContent = plan.migration_note || "";
+    $("hostMigration").hidden = !plan.migration_note;
     const jobs = Array.isArray(snap.jobs) ? snap.jobs : [];
     const today = todayStr();
     const todayCount = jobs.filter(
@@ -51,7 +53,7 @@
     if (line) {
       const acct = snap.plan.config.account_name || "尚未绑定小红书账号";
       if (plan.last_error) line.textContent = `${acct} · ${plan.last_error}`;
-      else if (plan.enabled) line.textContent = `${acct} · 计划运行中，到点自动按顺序发布。`;
+      else if (plan.enabled) line.textContent = `${acct} · 计划运行中，${plan.config.selection === "latest" ? "最新素材优先" : "按文件夹和文件顺序选材"}。`;
       else line.textContent = `${acct} · 设置好规则后点「启用计划」开始后台静默发布。`;
     }
     if ($("hostTodayCount")) $("hostTodayCount").textContent = todayCount;
@@ -77,7 +79,7 @@
     set("host_mode", c.mode);
     set("host_daily_count", c.daily_count);
     set("host_window_mode", c.window_mode || "random");
-    set("host_selection", c.selection);
+    set("host_selection", c.selection === "latest" ? "latest" : "ordered");
     set("host_copy_mode", c.copy_mode);
     set("host_min_images", c.min_images);
     set("host_max_images", c.max_images);
@@ -109,8 +111,10 @@
     try {
       const data = await api(`/api/automation?profile_dir=${encodeURIComponent(profile)}`);
       if (seq !== loadSeq || profile !== state.activeProfile || data.profile_dir !== profile) return;
+      const refreshForm = force || snap?.profile_dir !== profile;
       snap = data;
-      fill();
+      if (refreshForm) fill();
+      else renderStatus();
     } catch (e) {
       log(`自动托管读取失败：${e.message}`);
     } finally {
@@ -137,7 +141,7 @@
       c.fixed_window = "";
       c.windows = wins;
     }
-    c.selection = val("host_selection");
+    c.selection = val("host_selection") === "latest" ? "latest" : "ordered";
     c.copy_mode = val("host_copy_mode");
     c.min_images = num("host_min_images");
     c.max_images = num("host_max_images");
@@ -162,6 +166,8 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     $("host_window_mode")?.addEventListener("change", toggleFixed);
+    $("host_selection")?.addEventListener("change", () => window.syncHostFolderPreview?.());
+    $("host_root_path")?.addEventListener("input", () => window.syncHostFolderPreview?.());
 
     $("hostChooseRoot")?.addEventListener("click", async () => {
       try {
@@ -186,7 +192,7 @@
           );
           if (!ok) return;
         }
-        if (await run("/api/automation/enable", { enabled: true })) feedback("计划已启用，后台开始静默运行");
+        if (await run("/api/automation/enable", { enabled: true, auto_submit_confirmed: true })) feedback("计划已启用，后台开始静默运行");
       } catch (e) { feedback(e.message); window.alert(e.message); }
     });
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 from contextlib import contextmanager
 import hashlib
 import io
@@ -35,12 +36,18 @@ import publishing_resources
 from platform_publishing import Publisher
 from automation_engine import AutomationEngine, init_tables as init_automation_tables
 import mac_notifications
-from account_identity import read_connected_identity, read_fresh_consumer_identity, safe_avatar_url, normalize_identity, IdentityUnavailable
+import mac_runtime
+import background_service
+import lifecycle
+from account_identity import read_connected_identity, safe_avatar_url, IdentityUnavailable
 from update_service import UpdateError, check_for_update, launch_update
-from publishing_policy import require_schedule_lead, natural_key, natural_path_key
+from publishing_policy import schedule_minute, require_schedule_lead, natural_key, natural_path_key
 import vision_service
 from distribution_service import DistributionService
-from distribution_plans import DailyPlans
+from distribution_plans import DailyPlans, HOSTED_TEMPLATE, PURPOSES, TAG_LIMIT, PREVIEW_TTL, schedule_windows
+import human_pace
+import publish_guard
+import receipt_policy as receipts
 
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -58,7 +65,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_IMPORT_IMAGE_BYTES = 100 * 1024 * 1024
 MAX_NOTE_IMAGES = 18
-APP_VERSION = "2026.12.14.3"
+APP_VERSION = "2026.12.18.1"
 
 
 COPY_STYLES = {
@@ -117,7 +124,8 @@ QUEUE_GAP_MAX_SECONDS = 1200
 QUEUE_RESERVING_STATUSES = ("queued", "submitting", "reviewed_page", "draft", "paused", "unknown")
 PLATFORM_PUBLISHER = None
 AUTOMATION: AutomationEngine | None = None
-ACCOUNT_KEYS = {"root_path", "default_album", "manual_albums", "default_location", "default_schedule_time", "default_schedule_window", "schedule_windows", "topic_templates", "local_topic_templates", "last_tags", "last_local_topic_template", "daily_limit", "visibility", "publish_mode", "original_enabled", "moments_tag", "fx_enabled", "logo_enabled", "logo_path", "logo_position", "logo_margin", "logo_scale", "logo_opacity", "watermark_enabled", "watermark_text", "watermark_path", "watermark_position", "watermark_opacity", "watermark_scale", "output_mode"}
+ACCOUNT_KEYS = {"root_path", "default_album", "manual_albums", "default_location", "default_schedule_time", "default_schedule_window", "schedule_windows", "topic_templates", "local_topic_templates", "last_tags", "last_local_topic_template", "daily_limit", "visibility", "publish_mode", "original_enabled", "moments_tag", "fx_enabled", "logo_enabled", "logo_path", "logo_position", "logo_margin", "logo_scale", "logo_opacity", "watermark_enabled", "watermark_text", "watermark_path", "watermark_position", "watermark_opacity", "watermark_scale", "output_mode", "collage_threshold"}
+# 新增的账号级图片参数必须同时写进 ACCOUNT_KEYS，否则会存成所有账号共用的全局值。
 SHARED_AI_KEYS = ("text_provider", "text_base_url", "pptoken_api_key", "pptoken_model", "deepseek_model", "deepseek_api_key", "copy_engine", "apiyi_key", "apiyi_base")
 
 
@@ -142,6 +150,10 @@ def now_iso() -> str:
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with db_connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        old_cols = {r[1] for r in db.execute("PRAGMA table_info(publish_history)")}
+        plan_cols = {r[1] for r in db.execute("PRAGMA table_info(distribution_plans)")}
+        upgrading = (old_cols and "receipt_note_id" not in old_cols) or (plan_cols and "plan_id" not in plan_cols)
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -215,6 +227,9 @@ def init_db() -> None:
             "archive_info": "ALTER TABLE publish_history ADD COLUMN archive_info TEXT",
             "archive_result": "ALTER TABLE publish_history ADD COLUMN archive_result TEXT",
             "work_tab_id": "ALTER TABLE publish_history ADD COLUMN work_tab_id INTEGER",
+            "receipt_note_id": "ALTER TABLE publish_history ADD COLUMN receipt_note_id TEXT NOT NULL DEFAULT ''",
+            "receipt_slot": "ALTER TABLE publish_history ADD COLUMN receipt_slot INTEGER",
+            "receipt_attempted_at": "ALTER TABLE publish_history ADD COLUMN receipt_attempted_at REAL",
         }.items():
             if col not in existing_cols:
                 db.execute(ddl)
@@ -266,6 +281,16 @@ def init_db() -> None:
                 "INSERT INTO settings(key, value) VALUES(?, ?)",
                 ("queue_enabled", json.dumps(False)),
             )
+        if upgrading:
+            # 旧版的队列、自动计划和已入队分发没有新版逐项确认，迁移时一律暂停。
+            db.execute("UPDATE settings SET value='false' WHERE key='queue_enabled' OR key LIKE 'queue_enabled:%'")
+            db.execute("UPDATE automation_plans SET enabled=0,state='paused' WHERE enabled<>0")
+            db.execute("UPDATE publish_jobs SET status='paused' WHERE status='queued'")
+            if db.execute("PRAGMA table_info(distribution_batches)").fetchone():
+                db.execute("""UPDATE distribution_batches SET state='attention',message='升级前的批次，请核对后手动继续'
+                              WHERE state IN ('queued','running')""")
+            if db.execute("PRAGMA table_info(auto_submit_consent)").fetchone():
+                db.execute("DELETE FROM auto_submit_consent")
         media_ledger.recover_legacy(db)
         if recovered_jobs:
             db.execute(
@@ -274,7 +299,21 @@ def init_db() -> None:
             )
             db.execute("DELETE FROM settings WHERE key LIKE 'queue_enabled:%'")
             db.execute("UPDATE automation_plans SET enabled=0,state='attention',last_error='服务重启时存在提交中任务，请先核对平台结果'")
+            # 重启时处于提交中的任务结果不明：对应账号组的小红书保持停发，直到本人核对并解除。
+            for (owner,) in db.execute("SELECT DISTINCT profile_dir FROM publish_jobs WHERE status='unknown' AND last_error=?",
+                                       ("服务重启时任务处于提交中，需人工确认",)).fetchall():
+                publish_guard._write(db, owner, "xhs", "unknown", "服务重启时任务处于提交中，请先到笔记管理核对")
             db.execute("INSERT INTO automation_alerts(profile_dir,plan_id,kind,message,created_at) VALUES(?,?,?,?,?)", ("全部账号", "", "restart", "服务重启时存在提交中的任务，已暂停。请先核对平台结果，避免重复发布。", now_iso()))
+        # 手动提交中断：停在「提交中」的发布记录转为待核对，对应账号组的小红书停发，直到本人核对并解除。
+        unfinished = db.execute("SELECT DISTINCT profile_dir FROM publish_history WHERE status='submitting'").fetchall()
+        if unfinished:
+            db.execute("UPDATE publish_history SET status='unknown' WHERE status='submitting'")
+            for (owner,) in unfinished:
+                publish_guard._write(db, owner, "xhs", "unknown", "手动发布在提交阶段中断，请先到笔记管理核对")
+        if db.execute("PRAGMA table_info(platform_xhs_receipts)").fetchone():
+            db.execute("""UPDATE platform_xhs_receipts SET status='unknown',message='提交中断，请核对官方作品管理'
+                          WHERE status='submitting'""")
+        publish_guard.protect_database(db)
         db.commit()
     migrate_shared_ai_settings()
 
@@ -627,8 +666,8 @@ def account_list() -> dict[str, Any]:
 
 def clear_account_identity(profile_dir: str) -> None:
     db_set_setting(f"account_identity:{profile_dir}", {
-        "nickname": "", "avatar": "", "user_id": "", "logged_in": False,
-        "status": "logged_out", "checked_at": now_iso(),
+        "nickname": "", "avatar": "", "user_id": account_identity(profile_dir).get("user_id", ""), "logged_in": False,
+        "status": "logged_out", "checked_at": now_iso(), "failed_at":time.time(),
     })
 
 
@@ -644,14 +683,14 @@ def identity_conflict(profile_dir: str, identity: dict[str, Any]) -> dict[str, A
 
 def identity_conflict_message(profile_dir: str, identity: dict[str, Any], cached: dict[str, Any]) -> str:
     return (
-        f"当前 Chrome 窗口登录的是「{identity.get('nickname') or '未知账号'}」，"
-        f"不是「{profile_dir}」上次识别的「{cached.get('nickname') or '原账号'}」。"
-        "请关闭其它 Chrome 用户资料窗口，只保留这个账号的窗口后再试。"
+        f"「{profile_dir}」上次识别的账号为「{cached.get('nickname') or '原账号'} · {cached.get('user_id')}」，"
+        f"当前页面为「{identity.get('nickname') or '未知账号'} · {identity.get('user_id')}」。"
+        "账号 ID 不符，已保留原绑定。请在该 Chrome 资料切回原账号再核对。"
     )
 
 
 class AccountMismatch(PublishError):
-    """浏览器实时读到的账号与软件记录不一致，需要用户确认后同步。"""
+    """浏览器实时读到的账号与软件记录不一致，保留原绑定并停止。"""
 
     def __init__(self, profile: str, identity: dict[str, Any], cached: dict[str, Any]):
         super().__init__(identity_conflict_message(profile, identity, cached))
@@ -671,52 +710,39 @@ class AccountMismatch(PublishError):
         }
 
 
-MISMATCH_SNOOZE_HOURS = 24
-
-
-def mismatch_snooze_until(profile: str) -> datetime | None:
-    raw = str(db_get_setting(f"account_mismatch_snooze:{profile}", "") or "")
-    if not raw:
-        return None
-    try:
-        until = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    return until if datetime.now() < until else None
-
-
-def snooze_account_mismatch(profile: str) -> str:
-    until = datetime.now() + timedelta(hours=MISMATCH_SNOOZE_HOURS)
-    db_set_setting(f"account_mismatch_snooze:{profile}", until.isoformat(timespec="seconds"))
-    return until.isoformat(timespec="seconds")
+def verified_profile_identity(profile: str, client: str) -> dict[str, Any]:
+    """Only explicit pairing can introduce a client. A refresh never adopts another account."""
+    if not client:
+        raise PublishError("请先在账号菜单点选当前 Chrome 用户资料进行配对")
+    identity = read_connected_identity(XHS_SKILL_DIR, client=client)
+    if not identity.get("logged_in"):
+        raise PublishError("登录已过期，请在原 Chrome 资料中登录原账号再核对")
+    if identity.get("status") != "verified" or not identity.get("user_id"):
+        raise PublishError("未读到稳定的小红书账号 ID，请打开本人主页后重新核对")
+    conflict = identity_conflict(profile, identity)
+    if conflict:
+        raise AccountMismatch(profile, identity, conflict)
+    return {**identity, "checked_at": now_iso(), "live": True}
 
 
 def refresh_account_identity(profile_dir: str | None = None, adopt: bool = False) -> dict[str, Any]:
-    """Bind a live read to the selected profile, leaving cached identity on disconnect.
-
-    ``adopt`` 表示用户已确认浏览器里确实换成了另一个小红书账号，允许覆盖软件记录。
-    """
+    """Legacy adopt/snooze requests have no authority over a stored account ID."""
     with BROWSER_LOCK:
         profile = profile_dir or active_profile_dir()
         if profile != active_profile_dir():
             raise PublishError("账号已经切换，请刷新当前账号资料")
         cached = account_identity(profile)
         try:
-            _, bound = _select_profile_connection(profile)
-            identity = read_connected_identity(XHS_SKILL_DIR)
-            # An unbound connection may belong to another Chrome profile; never
-            # let it replace the account this profile was verified with.
-            conflict = identity_conflict(profile, identity)
-            if conflict:
-                if not bound:
-                    raise PublishError(identity_conflict_message(profile, identity, conflict))
-                if not adopt and not mismatch_snooze_until(profile):
-                    raise AccountMismatch(profile, identity, conflict)
-            identity.update({"checked_at": now_iso(), "live": True})
-        except AccountMismatch:
-            raise
+            client = select_profile_connection(profile)
+            identity = verified_profile_identity(profile, client)
+            if profile != active_profile_dir() or bridge_client(profile) != client:
+                raise PublishError("Chrome 用户资料已切换，请重新核对")
         except Exception as exc:
-            identity = {**cached, "status": "unavailable", "error": str(exc)[:300], "live": False}
+            identity = {**cached, "status": "unavailable", "error": str(exc)[:300], "live": False,"failed_at":time.time()}
+            db_set_setting(f"account_identity:{profile}", identity)
+            if isinstance(exc, AccountMismatch):
+                raise
+            return {"ok": True, "profile": profile, "identity": identity}
         db_set_setting(f"account_identity:{profile}", identity)
         return {"ok": True, "profile": profile, "identity": identity}
 
@@ -739,11 +765,11 @@ def open_account_login_page() -> dict[str, Any]:
     with LOGIN_SESSION_LOCK:
         existing = dict(LOGIN_SESSION)
     # 连点两次不重复开窗口：上一次的登录页还活着就继续用它。
-    if existing.get("state") == "waiting" and time.time() - float(existing.get("started_at") or 0) < LOGIN_SESSION_TTL:
+    if existing.get("profile") == profile and existing.get("client") == bridge_client(profile) and existing.get("state") == "waiting" and time.time() - float(existing.get("started_at") or 0) < LOGIN_SESSION_TTL:
         try:
             browser_profiles.control(
                 "evaluate", _client=existing["client"],
-                tabId=existing["tab_id"], expression=LOGIN_PROBE_JS,
+                tabId=existing["tab_id"], readOnly=True, expression=LOGIN_PROBE_JS,
             )
             return {
                 "ok": True, "state": "waiting", "reused": True, "profile": existing["profile"],
@@ -752,18 +778,10 @@ def open_account_login_page() -> dict[str, Any]:
             }
         except Exception:
             pass
-    chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-    if not chrome.exists():
-        raise PublishError("未找到 Google Chrome")
     with BROWSER_LOCK:
         client, _ = _select_profile_connection(profile)
         cached = account_identity(profile)
-        # 先开一个该资料的新窗口，保证登录页一定在最前面，而不是藏在后台标签里。
-        subprocess.Popen(
-            [str(chrome), f"--profile-directory={profile}", "--new-window"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        time.sleep(1.5)
+        # 不另开窗口：在这个资料已有的 Chrome 窗口里打开一个标签并切到前台。
         try:
             tab = browser_profiles.control(
                 "open_tab", _client=client,
@@ -788,71 +806,46 @@ def open_account_login_page() -> dict[str, Any]:
             "baseline": cached, "expires_in": LOGIN_SESSION_TTL}
 
 
-def _confirm_new_identity(client: str, tab_id: Any, observed: str) -> dict[str, Any] | None:
-    """换号完成后重新读一次真实身份，读不到就返回 None 让前端继续等。"""
-    try:
-        browser_profiles.control(
-            "navigate", _client=client, tabId=tab_id,
-            url="https://www.xiaohongshu.com/explore",
-        )
-        expression = (Path(__file__).parent / "static" / "account-identity.js").read_text("utf-8")
-        raw = browser_profiles.control("evaluate", _client=client, tabId=tab_id, expression=expression)
-        identity = normalize_identity(raw)
-        if str(identity.get("user_id") or "") == observed and identity.get("nickname"):
-            return identity
-    except Exception:
-        pass
-    try:
-        identity = read_fresh_consumer_identity(XHS_SKILL_DIR)
-        if isinstance(identity, dict) and str(identity.get("user_id") or "") == observed:
-            return identity
-    except Exception:
-        pass
-    return None
-
-
 def account_login_status() -> dict[str, Any]:
-    """轮询入口：前端每 2 秒问一次，检测到换了账号就自动绑定。"""
+    """Read the login tab only on an explicit login request. Never switch an existing ID."""
     with LOGIN_SESSION_LOCK:
         session = dict(LOGIN_SESSION)
     if not session:
         return {"ok": True, "state": "idle"}
     if time.time() - float(session.get("started_at") or 0) > LOGIN_SESSION_TTL:
-        with LOGIN_SESSION_LOCK:
-            LOGIN_SESSION.clear()
+        cancel_account_login()
         return {"ok": True, "state": "expired"}
-    if session.get("state") == "bound":
-        return {"ok": True, "state": "bound", "identity": session.get("identity")}
-    client, tab_id = session["client"], session["tab_id"]
-    observed = ""
+    if not BROWSER_LOCK.acquire(blocking=False):
+        return {"ok": True, "state": "waiting", "detail": "服务正忙，等待重新核对"}
     try:
-        probe = browser_profiles.control("evaluate", _client=client, tabId=tab_id, expression=LOGIN_PROBE_JS)
-        observed = str((probe or {}).get("user_id") or "").strip()
-    except Exception as exc:
-        return {"ok": True, "state": "waiting", "detail": f"页面还在准备（{str(exc)[:60]}）…"}
-    baseline = session.get("baseline_user_id") or ""
-    if not observed or observed == baseline:
-        return {
-            "ok": True, "state": "waiting", "logged_in": bool(observed),
-            "detail": "当前还是原来那个账号，请先在页面里退出登录再登录新账号" if observed else "等待你在小红书页面完成登录…",
-        }
-    identity = _confirm_new_identity(client, tab_id, observed)
-    if not identity:
+        profile, client = session["profile"], session["client"]
+        if profile != active_profile_dir() or client != bridge_client(profile):
+            return {"ok": True, "state": "failed", "detail": "工作室或 Chrome 资料已变化，请重新核对"}
+        if session.get("state") == "bound":
+            return {"ok": True, "state": "bound", "identity": session["identity"]}
+        try:
+            probe = browser_profiles.control("evaluate", _client=client, tabId=session["tab_id"], readOnly=True, expression=LOGIN_PROBE_JS)
+            observed = str((probe or {}).get("user_id") or "").strip()
+            if not observed:
+                return {"ok": True, "state": "waiting", "detail": "等待你在小红书页面完成登录…"}
+            if session.get("baseline_user_id") and observed != session["baseline_user_id"]:
+                return {"ok": True, "state": "failed", "detail": "检测到不同账号 ID，已保留原绑定。请登录原账号再核对。"}
+            identity = verified_profile_identity(profile, client)
+            if identity["user_id"] != observed:
+                raise PublishError("页面账号信息不一致，请刷新官方页后再核对")
+        except (PublishError, IdentityUnavailable) as exc:
+            return {"ok": True, "state": "failed", "detail": str(exc)[:200]}
+        except Exception:
+            return {"ok": True, "state": "waiting", "detail": "暂未读到原标签，请确认官方页面仍打开"}
         with LOGIN_SESSION_LOCK:
-            LOGIN_SESSION["retries"] = int(LOGIN_SESSION.get("retries") or 0) + 1
-            retries = LOGIN_SESSION["retries"]
-        if retries >= 5:
-            with LOGIN_SESSION_LOCK:
-                LOGIN_SESSION.clear()
-            return {"ok": True, "state": "failed", "detail": "检测到新账号，但读不到它的资料，请点「刷新账号」重试"}
-        return {"ok": True, "state": "waiting", "detail": "检测到新账号，正在读取资料…"}
-    identity.update({"checked_at": now_iso(), "live": True})
-    profile = session["profile"]
-    db_set_setting(f"account_identity:{profile}", identity)
-    db_set_setting(f"account_mismatch_snooze:{profile}", "")
-    with LOGIN_SESSION_LOCK:
-        LOGIN_SESSION.update({"state": "bound", "identity": identity})
-    return {"ok": True, "state": "bound", "profile": profile, "identity": identity}
+            if (session != LOGIN_SESSION or profile != active_profile_dir() or client != bridge_client(profile)
+                    or time.time()-session["started_at"] > LOGIN_SESSION_TTL):
+                return {"ok": True, "state": "failed", "detail": "检测已结束，请重新核对"}
+            db_set_setting(f"account_identity:{profile}", identity)
+            LOGIN_SESSION.update({"state": "bound", "identity": identity})
+        return {"ok": True, "state": "bound", "profile": profile, "identity": identity}
+    finally:
+        BROWSER_LOCK.release()
 
 
 def cancel_account_login() -> None:
@@ -889,6 +882,7 @@ FX_KEYS = (
     "watermark_opacity",
     "watermark_scale",
     "output_mode",
+    "collage_threshold",
 )
 
 
@@ -1140,15 +1134,21 @@ def freeze_payload(payload: dict[str, Any], task_dir: Path | None = None) -> dic
     if not payload.get("frozen_images"):
         payload = publishing_resources.resolve_template(payload, account_setting("local_topic_templates", [], payload.get("profile_dir")))
     images = payload.get("images") or []
-    validate_note_image_count(images, require_one=True)
     if payload.get("frozen_images"):
         verify_frozen_images(payload)
         return payload
+    hosted = bool(payload.get("hosted_images"))
+    # 图文托管的张数按所选平台的共同上限核对（见 imagefx.render_post），小红书不在目标里时不套用小红书的规则。
+    if not hosted:
+        validate_note_image_count(images, require_one=True)
     payload = {**payload, "archive_info": make_archive_info(payload)}
     task_dir = task_dir or APP_ROOT / "data" / "tasks" / uuid.uuid4().hex
     task_dir.mkdir(parents=True, exist_ok=True)
     fx = get_fx_params(payload.get("fx_params"), profile_dir=payload.get("profile_dir"))
     fx["output_mode"] = "merge"
+    if hosted:
+        # 图文托管走独立的加工步骤（水印、Logo、拼图）：任何一步没完成都直接阻止，不退回原图。
+        return imagefx.hosted_freeze(payload, task_dir, fx)
     for enabled, path_key in (("logo_enabled", "logo_path"), ("watermark_enabled", "watermark_path")):
         if fx.get(enabled) and not (enabled == "watermark_enabled" and fx.get("watermark_text")) and not Path(fx.get(path_key) or "").is_file():
             raise PublishError("已开启的 LOGO/图片水印文件不存在，请重新选择")
@@ -1259,14 +1259,25 @@ def archive_history(history_id: int) -> str:
             if "已发布" in folder.name:
                 result = f"已标记已发布：{folder}"
             else:
-                today = datetime.now()
-                # 年份简写 + 月 + 日，例如「组一-已发布26.12.11」；时间没有意义，不加。
-                target = folder.with_name(f"{folder.name}-已发布{today.year % 100}.{today.month}.{today.day}")
+                import published_marks
+                day = published_marks.today_day()
+                # 单条工作台只发小红书，标记按 XHS 追加，日期按北京时间首次确认当天。
+                name = material_catalog.marked_name(folder.name, ["xhs"], day=day)
+                target = folder.with_name(name)
                 suffix = 2
                 while target.exists() or target.is_symlink():
-                    target = folder.with_name(f"{folder.name}-已发布{today.year % 100}.{today.month}.{today.day}-{suffix}")
+                    target = folder.with_name(f"{name}-{suffix}")
                     suffix += 1
                 os.rename(folder, target)
+                with db_connection() as db:
+                    published_marks.init(db)
+                    db.execute("""INSERT OR IGNORE INTO published_marks
+                        (batch,platform,profile,first_day,first_at,evidence,fingerprint,
+                         folder_original,folder_current,rename_state,rename_message)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                               (f"history:{history_id}", "xhs", active_profile_dir(),
+                                published_marks._stamp(day), time.time(), json.dumps({"history_id": history_id}),
+                                "", str(folder), str(target), "renamed", "已改名为 " + target.name))
                 result = f"已标记已发布：{target}"
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         result = f"未自动归档：{exc}"
@@ -1746,7 +1757,7 @@ def published_folder_paths(profile_dir: str | None = None) -> set[str]:
     with db_connection() as db:
         rows = db.execute(
             "SELECT DISTINCT folder_path FROM publish_history WHERE profile_dir=? "
-            "AND status IN ('prefilled','accepted','scheduled','reviewing','published','unknown')",
+            "AND status IN ('submitting','accepted','scheduled','reviewing','published','unknown')",
             (str(profile_dir or active_profile_dir()),),
         ).fetchall()
     return {str(row[0]) for row in rows if row[0]}
@@ -2069,12 +2080,11 @@ def copy_samples_block(profile_dir: str | None = None) -> str:
 FIXED_TEMPLATE_DEFAULT = {
     "enabled": False,
     "title_prefix": "27届艺考生",
-    "content": "艺路顺风",
-    "tags": ["北京舞蹈艺考照", "表演生艺考照", "27届艺考照", "艺考照", "艺考妆造", "艺考妆",
-             "舞蹈生艺考照", "北京艺考照", "艺考证件照", "艺考录制"],
+    "content": HOSTED_TEMPLATE["content"],
+    "tags": list(HOSTED_TEMPLATE["tags"]),
 }
-FIXED_TEMPLATE_SEPARATOR = "×"
-FOLDER_DATE_PREFIX = re.compile(r"^\d{2,4}[.\-年]\d{1,2}(?:[.\-月]\d{1,2})?[日]?[-_\s]*")
+FIXED_TEMPLATE_SEPARATOR = " × "
+FOLDER_DATE_PREFIX = re.compile(r"^(?:(?:20)?\d{2}[年._/-])?(?:0?[1-9]|1[0-2])[月._/-](?:0?[1-9]|[12]\d|3[01])(?!\d)[日号]?[-_\s]*")
 
 
 def get_fixed_template() -> dict[str, Any]:
@@ -2421,7 +2431,9 @@ def run_xhs_cli(args: list[str], timeout: int = 180, extra_env: dict[str, str] |
         client = select_profile_connection()
         proc = subprocess.run(
             cmd,
-            env={**os.environ, "XHS_BRIDGE_CLIENT": client, **(extra_env or {})},
+            env={**os.environ, "XHS_BRIDGE_CLIENT": client,
+                 "XHS_PACE": json.dumps(human_pace.config(sys.modules[__name__]), ensure_ascii=False),
+                 **(extra_env or {})},
             cwd=XHS_SKILL_DIR,
             text=True,
             capture_output=True,
@@ -2721,39 +2733,6 @@ def bridge_client(profile_dir: str | None = None) -> str:
     return str(db_get_setting(f"profile_bridge_client:{profile_dir or active_profile_dir()}", "") or "")
 
 
-def _adopt_unbound_client(profile_dir: str) -> str:
-    """接管唯一一个没被别的 Chrome 资料绑定的在线扩展实例。
-
-    扩展被重新加载后实例 ID 会变，用户不应该为此重新走一遍配对流程：
-    只要当前在线的扩展里只有一个还没归属到任何资料，就直接认给它并落库。
-    同时在线多个未归属扩展时不做猜测，交给上层提示用户。
-    """
-    try:
-        live = (browser_profiles.control("ping_server") or {}).get("clients") or []
-    except Exception:
-        return ""
-    if not isinstance(live, list) or not live:
-        return ""
-    with db_connection() as db:
-        bound = {
-            json.loads(row[0])
-            for row in db.execute(
-                "SELECT value FROM settings WHERE key LIKE 'profile_bridge_client:%'"
-            ).fetchall()
-            if row[0]
-        }
-    unbound = [c for c in (str(x) for x in live) if c and c not in bound]
-    if len(unbound) != 1:
-        return ""
-    client = unbound[0]
-    try:
-        browser_profiles.select(client)
-    except Exception:
-        return ""
-    db_set_setting(f"profile_bridge_client:{profile_dir}", client)
-    return client
-
-
 def manual_pending(profile_dir: str | None = None) -> dict[str, Any] | None:
     value = db_get_setting(f"manual_pending:{profile_dir or active_profile_dir()}")
     return value if isinstance(value, dict) and value.get("history_id") else None
@@ -2770,8 +2749,12 @@ def sync_publishing_resources(profile_dir: str) -> dict[str, Any]:
         if profile_dir != active_profile_dir():
             raise PublishError("账号已切换，请重新同步")
         try:
-            select_profile_connection(profile_dir)
-            result = publishing_resources.read_resources(XHS_SKILL_DIR)
+            client = select_profile_connection(profile_dir)
+            target = {"profile_dir":profile_dir, "expected_user_id":account_identity(profile_dir).get("user_id"),
+                      "expected_client":client}
+            check_task_identity(target)
+            result = publishing_resources.read_resources(XHS_SKILL_DIR,client=client)
+            check_task_identity(target)
         except Exception as exc:
             message = str(exc)[:500]
             result = {
@@ -2811,76 +2794,18 @@ def sync_publishing_resources(profile_dir: str) -> dict[str, Any]:
         return saved
 
 
-def _select_profile_connection(profile_dir: str | None = None, *, allow_pair: bool = False) -> tuple[str, bool]:
-    """Return ``(client_id, bound)`` for the target profile.
-
-    ``bound`` is False only when the profile has no stored extension binding
-    and the sole live connection was reused. Callers must not treat such a
-    connection as proof of that profile's browser or account.
-    """
-    target_profile = str(profile_dir or active_profile_dir())
+def _select_profile_connection(profile_dir: str | None = None) -> tuple[str, bool]:
+    """A selected or sole extension is not proof of Chrome profile ownership."""
+    target = profile_dir or active_profile_dir()
+    client = bridge_client(target)
+    if not client:
+        raise PublishError(f"Chrome「{target}」尚未绑定扩展，请在账号菜单点选此资料进行配对")
     try:
-        status = browser_profiles.ensure_server(XHS_SKILL_DIR) or {}
+        browser_profiles.ensure_server(XHS_SKILL_DIR)
+        browser_profiles.select(client)
     except Exception:
-        status = {}
-    client = bridge_client(target_profile)
-    if client:
-        try:
-            browser_profiles.select(client)
-            return client, True
-        except Exception:
-            # 扩展被重新加载/删除后实例 ID 会变，旧绑定必然连不上。
-            # 当前活动的用户资料可以自动重新配对并落库，避免每次都判“没有连接”。
-            stored_alive = False
-            try:
-                live = (browser_profiles.control("ping_server") or {}).get("clients") or []
-                stored_alive = client in live
-            except Exception:
-                pass
-            if not stored_alive:
-                adopted = _adopt_unbound_client(target_profile)
-                if adopted:
-                    return adopted, True
-            if not stored_alive and allow_pair and target_profile == active_profile_dir():
-                try:
-                    client = browser_profiles.pair(target_profile, XHS_SKILL_DIR, seconds=25)
-                    db_set_setting(f"profile_bridge_client:{target_profile}", client)
-                    return client, True
-                except Exception:
-                    pass
-            # Never borrow another Chrome profile's extension when this profile
-            # owns a binding: doing so silently read or wrote a different
-            # Xiaohongshu account under the selected profile.
-            raise PublishError(
-                f"Chrome「{target_profile}」的 XHS Bridge 没有连接。请打开这个 Chrome 用户资料窗口，"
-                "确认右上角是同一个账号后再试；不要同时打开多个用户资料的窗口。"
-            ) from None
-
-    # A legacy bridge has exactly one extension but no client IDs. The newer
-    # bridge is equally unambiguous when it reports exactly one live client.
-    # This fallback is restricted to the already-active profile: applying it
-    # to another profile would silently cross account boundaries.
-    selection_error: Exception = RuntimeError("这个 Chrome 用户资料尚未绑定扩展，请先切换/连接账号")
-    if target_profile == active_profile_dir():
-        # 用户在本机已经选中的那个扩展实例就是答案：同时开着多个用户资料时，
-        # 不能再靠“只有一个在线实例”来猜，也不能让他重新配一次。
-        live = [str(item) for item in (status.get("clients") or [])]
-        chosen = str(status.get("selected_client") or "")
-        if chosen and chosen in live:
-            try:
-                browser_profiles.select(chosen)
-                db_set_setting(f"profile_bridge_client:{target_profile}", chosen)
-                return chosen, True
-            except Exception:
-                pass
-        try:
-            current = browser_profiles.reuse_single_connection(XHS_SKILL_DIR)
-            if current is not None:
-                db_set_setting(f"profile_bridge_client:{target_profile}", current)
-                return current, False
-        except Exception as exc:
-            selection_error = exc
-    raise PublishError(str(selection_error)) from None
+        raise PublishError(f"Chrome「{target}」的原扩展没有连接，请打开对应资料并核对扩展版本") from None
+    return client, True
 
 
 def select_profile_connection(profile_dir: str | None = None) -> str:
@@ -2893,24 +2818,25 @@ def switch_chrome_profile(profile_dir: str, *, allow_pair: bool = True) -> dict[
     if profile_dir not in {p["dir"] for p in chrome_profiles()}:
         raise PublishError(f"未知浏览器账号目录：{profile_dir}")
     with BROWSER_LOCK:
+        if not allow_pair and active_profile_dir() != profile_dir:
+            raise PublishError("当前工作室已切换，后台任务已暂停，请切回原工作室后核对")
         try:
             browser_profiles.ensure_server(XHS_SKILL_DIR)
             paired = False
             try:
-                client, bound = _select_profile_connection(profile_dir)
+                client = select_profile_connection(profile_dir)
             except Exception:
                 if not allow_pair:
                     raise PublishError(f"Chrome「{profile_dir}」未连接，请在工作台连接该账号后继续")
                 client = browser_profiles.pair(profile_dir, XHS_SKILL_DIR)
                 paired = True
-                bound = True
-            # Verify through the target connection before changing the UI account.
-            identity = read_connected_identity(XHS_SKILL_DIR)
-            if not identity.get("logged_in"):
-                raise PublishError(f"Chrome「{profile_dir}」尚未登录小红书，请在该用户资料登录")
-            conflict = None if bound else identity_conflict(profile_dir, identity)
-            if conflict:
-                raise PublishError(identity_conflict_message(profile_dir, identity, conflict))
+            # Even explicit pairing never changes a saved operator or borrows another workspace.
+            with db_connection() as db:
+                if any(json.loads(row[0]) == client for row in db.execute(
+                        "SELECT value FROM settings WHERE key LIKE 'profile_bridge_client:%' AND key<>?",
+                        (f"profile_bridge_client:{profile_dir}",))):
+                    raise PublishError("该扩展已属于其他工作室，请核对 Chrome 用户资料")
+            identity = verified_profile_identity(profile_dir, client)
         except Exception as exc:
             old_client = bridge_client()
             if old_client:
@@ -2922,7 +2848,8 @@ def switch_chrome_profile(profile_dir: str, *, allow_pair: bool = True) -> dict[
         # 只有账号核对通过才落库，避免把一个没登录的用户资料记成已绑定。
         if paired:
             db_set_setting(f"profile_bridge_client:{profile_dir}", client)
-        db_set_setting("active_chrome_profile", profile_dir)
+        if allow_pair:
+            db_set_setting("active_chrome_profile", profile_dir)
         db_set_setting(f"account_identity:{profile_dir}", {**identity, "checked_at": now_iso(), "live": True})
     return {"ready": True, "profile": profile_dir, "login": {"ok": True}, "client": client}
 
@@ -2969,9 +2896,25 @@ def pace_environment() -> dict[str, str]:
     }
 
 
+def _automatic_plan(profile: str) -> bool:
+    """该账号组的小红书计划是否处于“全自动提交”模式。"""
+    with db_connection() as db:
+        row = db.execute("SELECT json_extract(config,'$.mode') FROM automation_plans WHERE profile_dir=?", (profile,)).fetchone()
+    return bool(row and row[0] == "automatic")
+
+
+def _ensure_xhs_not_halted(profile: str) -> None:
+    """停发中的小红书不碰发布页：旧版填表、单条提交和最终点击前都先查停发保护。"""
+    try:
+        publish_guard.ensure_allowed(sys.modules[__name__], profile, "xhs")
+    except publish_guard.Halted as exc:
+        raise PublishError(str(exc)) from exc
+
+
 def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = None) -> dict[str, Any]:
     """Fill the XHS page and persist a prefilled history row, without clicking submit."""
     profile_dir = str(payload.get("profile_dir") or active_profile_dir())
+    _ensure_xhs_not_halted(profile_dir)
     # 每日发布上限只约束全自动托管；人工单条和人工确认后的批量队列由用户
     # 自己决定发多少条，软件不额外拦截，最终由小红书官方定时发布执行。
     manual = not payload.get("automation") or bool(payload.get("manual_review"))
@@ -2994,7 +2937,11 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
     # submitted. Otherwise a retry would count its own slot twice and could
     # incorrectly trip the daily limit or force an unnecessary replan.
     reserved = reserved_schedule_times(profile_dir, exclude_job_id=reservation_job_id)
+    if payload.get("publish_mode")=="immediate" and payload.get("schedule_time"):
+        raise PublishError("立即发布与已有定时冲突，请重新核对")
     schedule_time = "" if payload.get("publish_mode") == "immediate" else str(payload.get("schedule_time") or "").strip()
+    if schedule_time:
+        schedule_time = schedule_minute(schedule_time)
     if payload.get("publish_mode") == "scheduled" and not schedule_time:
         try:
             schedule_time = resolve_planned_schedule_time(
@@ -3054,6 +3001,12 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
         upload_images, image_notes = prepare_images_for_xhs(fx_images)
     if not upload_images:
         raise PublishError("发布图片缺失，请重新选择完整素材")
+    client = select_profile_connection(profile_dir)
+    if payload.get("expected_client") and client != payload["expected_client"]:
+        raise PublishError("工作室 Chrome 配对已变化，未操作草稿")
+    payload = {**payload, "expected_client": client, "profile_dir":profile_dir,
+               "expected_user_id":payload.get("expected_user_id") or account_identity(profile_dir).get("user_id")}
+    check_task_identity(payload)
     warnings = content_warnings({**payload, "tags": tags[:10]}) + image_notes + fx_notes
     title_path = ""
     content_path = ""
@@ -3092,7 +3045,10 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
         shooting_location = payload.get("shooting_location") or payload.get("location")
         if legacy_source and shooting_location:
             args += ["--shooting-location", str(shooting_location)]
-        result = run_xhs_cli(args, timeout=480, extra_env=pace_environment())
+        env = pace_environment()
+        if payload.get("work_tab_id"):
+            env["XHS_EXPECTED_PUBLISH_TAB"] = str(payload["work_tab_id"])
+        result = run_xhs_cli(args, timeout=480, extra_env=env)
     finally:
         for path in (title_path, content_path):
             if path:
@@ -3110,7 +3066,10 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
         if "WARNING" in line or "警告" in line:
             warnings.append(line[-300:])
     from publish_checks import apply_extra_settings
-    payload = {**payload, "work_tab_id": (result.get("json") or {}).get("work_tab_id")}
+    actual_tab = (result.get("json") or {}).get("work_tab_id")
+    if not actual_tab or (payload.get("work_tab_id") and payload["work_tab_id"] != actual_tab):
+        raise PublishError("小红书工作页已变化，请重新核对")
+    payload = {**payload, "work_tab_id":actual_tab}
     apply_extra_settings(XHS_SKILL_DIR,payload)
     history_id = record_history({**payload, "tags": tags[:10], "profile_dir": profile_dir}, "prefilled", warnings)
     return {
@@ -3135,17 +3094,26 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
 
 def click_publish(history_id: int | None = None) -> dict[str, Any]:
     """Submit the reviewed page and mark history only after platform confirmation."""
+    profile = active_profile_dir()
     with BROWSER_LOCK:
+        # 最终点击前再查一次停发保护：停发中的小红书不发出点击命令。
+        _ensure_xhs_not_halted(profile)
         try:
-            time.sleep(random.uniform(2.2, 5.5))
             with db_connection() as db:
-                binding = db.execute("SELECT work_tab_id FROM publish_history WHERE id=?", (history_id,)).fetchone()
+                binding = db.execute("SELECT work_tab_id, schedule_time FROM publish_history WHERE id=? AND profile_dir=?", (history_id,profile)).fetchone()
             # A legacy history entry has no reviewed background tab to submit.
             expected_tab = str(binding[0] if binding and binding[0] else -1)
-            result = run_xhs_cli(["click-publish"], timeout=90, extra_env={"XHS_EXPECTED_PUBLISH_TAB": expected_tab})
+            scheduled = schedule_minute(binding[1]) if binding and binding[1] else ""
+            if binding:
+                with db_connection() as db:
+                    db.execute("UPDATE publish_history SET receipt_attempted_at=? WHERE id=?", (time.time(), history_id))
+            result = run_xhs_cli(["click-publish"], timeout=90, extra_env={
+                "XHS_EXPECTED_PUBLISH_TAB":expected_tab,"XHS_EXPECTED_SCHEDULE":scheduled})
         except subprocess.TimeoutExpired as exc:
             if history_id:
                 update_history_status(history_id, "unknown")
+            # 点过发布后超时：结果不明，小红书停发，等本人到笔记管理核对。
+            publish_guard.halt(sys.modules[__name__], profile, "xhs", "unknown", "点击发布后超时，平台状态不确定")
             raise PublishError("点击发布超时，平台状态不确定，请人工检查后再决定是否重试") from exc
     confirmation = result.get("json") if isinstance(result.get("json"), dict) else {}
     if result["ok"] and confirmation.get("confirmed") is True:
@@ -3158,25 +3126,34 @@ def click_publish(history_id: int | None = None) -> dict[str, Any]:
         message = "发布命令返回成功，但没有收到平台确认，状态不明，请人工检查"
         if history_id:
             update_history_status(history_id, "unknown")
+        publish_guard.halt(sys.modules[__name__], profile, "xhs", "unknown", message)
         return {"ok": False, "uncertain": True, "message": message, "result": result}
     failure = result.get("json") if isinstance(result.get("json"), dict) else {}
     reason = str(failure.get("error") or failure.get("message") or result.get("stderr") or "")
     if "安全验证" in reason:
-        # 平台先弹扫码验证，publish 事件没有任何反应，官方没有收到这次提交。
+        # 平台要求本人验证：小红书停发，等本人完成验证并解除停发；软件不会再次点击发布。
         if history_id:
             update_history_status(history_id, "failed")
+        publish_guard.halt(sys.modules[__name__], profile, "xhs", "verification", reason.strip())
         return {"ok": False, "message": reason.strip(), "result": result}
     if history_id:
         update_history_status(history_id, "unknown")
+    # 没点到按钮、页面未就绪等失败不记停发；只有平台要求验证、限制或登录失效时才停发。
+    category = publish_guard.classify(reason)
+    if category:
+        publish_guard.halt(sys.modules[__name__], profile, "xhs", category, reason.strip())
     return {"ok": False, "result": result}
 
 
 def submit_manual_pending(history_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     with BROWSER_LOCK:
         profile = require_active_profile(payload)
+        # 停发中的小红书不碰发布页：在占用这条记录之前就拒绝。
+        publish_guard.ensure_allowed(sys.modules[__name__], profile, "xhs")
         pending = manual_pending(profile) or {}
         reviewed = pending.get("verification_payload")
-        if pending.get("history_id") != history_id or not reviewed or not reviewed.get("expected_user_id"):
+        if (pending.get("history_id") != history_id or not reviewed or not reviewed.get("expected_user_id")
+                or not reviewed.get("expected_client") or not reviewed.get("work_tab_id")):
             raise PublishError("当前账号没有对应的手动核对凭证，请从工作台重新填写")
         with db_connection() as db:
             row = db.execute("SELECT status FROM publish_history WHERE id=? AND profile_dir=?", (history_id, profile)).fetchone()
@@ -3200,51 +3177,21 @@ def submit_manual_pending(history_id: int, payload: dict[str, Any]) -> dict[str,
         return result
 
 
-def force_click_publish(profile: str, history_id: int) -> dict[str, Any]:
-    """用户确认差异可以忽略后，直接在他已经填好的页面上点发布。"""
-    with BROWSER_LOCK:
-        pending = manual_pending(profile) or {}
-        if pending.get("history_id") != history_id:
-            raise PublishError("当前账号没有对应的待提交页面，请重新填入发布页后再试")
-        identity = account_identity(profile)
-        if not identity.get("user_id"):
-            raise PublishError("请先刷新账号资料确认当前登录的小红书账号")
-        check_task_identity({"expected_user_id": identity.get("user_id")})
-        with db_connection() as db:
-            row = db.execute(
-                "SELECT status FROM publish_history WHERE id=? AND profile_dir=?", (history_id, profile)
-            ).fetchone()
-            if not row or row[0] != "prefilled":
-                raise PublishError("这条记录已经提交过或状态已变化，请到笔记管理核对")
-            claimed = db.execute(
-                "UPDATE publish_history SET status='submitting' WHERE id=? AND profile_dir=? AND status='prefilled'",
-                (history_id, profile),
-            ).rowcount
-        if not claimed:
-            raise PublishError("这条记录已有提交尝试，请到笔记管理核对")
-        try:
-            result = click_publish(history_id)
-        except Exception:
-            update_history_status(history_id, "unknown")
-            raise
-    if result["ok"]:
-        clear_manual_pending(history_id, profile)
-    return result
-
-
 def submit_publish(payload: dict[str, Any]) -> dict[str, Any]:
     """Fill the XHS publish page and submit it in one synchronous browser session."""
     profile = str(payload.get("profile_dir") or active_profile_dir())
     mode = str(payload.get("publish_mode") or "immediate")
     if mode == "scheduled":
         try:
-            schedule_time = normalize_schedule_time(str(payload.get("schedule_time") or ""))
+            schedule_time = normalize_schedule_time(schedule_minute(payload.get("schedule_time")))
         except ValueError as exc:
             raise PublishError(f"定时发布时间格式错误：{exc}") from exc
         if datetime.fromisoformat(schedule_time) < datetime.now() + timedelta(minutes=60):
             raise PublishError("小红书定时发布需要至少提前 1 小时，请选择更晚的时间")
         payload = {**payload, "publish_mode": "scheduled", "schedule_time": schedule_time}
     elif mode == "immediate":
+        if payload.get("schedule_time"):
+            raise PublishError("立即发布与已有定时冲突，请重新核对")
         payload = {**payload, "publish_mode": "immediate", "schedule_time": ""}
     else:
         raise PublishError("不支持的发布方式")
@@ -3252,6 +3199,7 @@ def submit_publish(payload: dict[str, Any]) -> dict[str, Any]:
     with BROWSER_LOCK:
         if profile != active_profile_dir():
             raise PublishError("账号已切换，请重新发布")
+        _ensure_xhs_not_halted(profile)
         if manual_pending(profile):
             raise PublishError("当前账号还有待人工确认的发布页面，请先确认已发布或放弃待确认记录，避免覆盖")
         prepared = prepare_publish(payload)
@@ -3308,50 +3256,87 @@ def title_matches(expected: str, observed: str) -> bool:
     return (len(b) >= 8 and a.startswith(b)) or (len(a) >= 8 and b.startswith(a))
 
 
-def verify_history_published(history_id: int, reference_time: str | None = None) -> dict[str, Any]:
+def history_evidence(db, item, step=None):
+    """手动核对也要沿用旧队列和分发批次中已确认的笔记号。"""
+    results = [dict(note_id=item.get('receipt_note_id'), verified_slot=item.get('receipt_slot'))]
+    for (raw,) in db.execute("""SELECT r.receipt FROM automation_receipts r JOIN publish_jobs j ON j.id=r.job_id
+                                WHERE j.history_id=?""", (item['id'],)):
+        results.append(json.loads(raw))
+    if step is not None:
+        results.append(step.get('result'))
+    elif db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+                        ('platform_xhs_receipts','distribution_steps','distribution_results')""").fetchone()[0] == 3:
+        for (raw,) in db.execute("""SELECT r.result FROM platform_xhs_receipts x JOIN distribution_steps s
+                ON s.receipt=x.id AND s.platform='xhs' JOIN distribution_results r
+                ON r.batch_id=s.batch_id AND r.platform=s.platform
+                WHERE json_extract(x.prepared,'$.history_id')=?""", (item['id'],)):
+            results.append(json.loads(raw))
+    return receipts.prior_evidence(*results)
+
+
+def verify_history_published(history_id: int, reference_time: str | None = None, *, step=None) -> dict[str, Any]:
     """Read the creator note manager and archive only after a unique published receipt."""
     with db_connection() as db:
         db.row_factory = sqlite3.Row
         row = db.execute("SELECT * FROM publish_history WHERE id=?", (int(history_id),)).fetchone()
         job = db.execute(
-            "SELECT completed_at FROM publish_jobs WHERE history_id=? ORDER BY id DESC LIMIT 1",
+            "SELECT completed_at,payload FROM publish_jobs WHERE history_id=? ORDER BY id DESC LIMIT 1",
             (int(history_id),),
         ).fetchone()
+        if row:
+            prior = history_evidence(db, dict(row), step)
     if not row:
         raise ValueError("发布记录不存在")
     item = dict(row)
-    receipt_reference_time = reference_time or (job[0] if job else "") or now_iso()
+    attempted = item.get('receipt_attempted_at')
+    if attempted and not reference_time:
+        reference_time = datetime.fromtimestamp(attempted, receipts.BEIJING).isoformat()
+    # 旧版手动填页可能由本人在官网点击。已接收的记录不能拿今天的核对时间套同名新作品。
+    fallback = now_iso() if item['status'] == 'prefilled' else item['created_at']
+    receipt_reference_time = reference_time or (job[0] if job else "") or fallback
+    task = step['payload']['payload'] if step is not None else json.loads(job[1]) if job else {}
+    payload = {**prior, "title": item["title"], "content": item["content"],
+               "schedule_time": item.get("schedule_time") or "", "receipt_reference_time": receipt_reference_time,
+               "visibility": item.get("visibility") or "公开可见", "timezone": task.get("timezone")}
+    if step is not None and (task.get('title') != item['title'] or
+                             (task.get('visibility') or '公开可见') != payload['visibility'] or
+                             receipts.slot_epoch(task) != receipts.slot_epoch(payload)):
+        return {"status": "unconfirmed", "reason": "笔记历史和分发任务的标题、可见范围或预约不一致"}
     profile = str(item.get("profile_dir") or "Default")
     expected_identity = account_identity(profile)
     with BROWSER_LOCK:
-        select_profile_connection(profile)
-        if expected_identity.get("user_id"):
-            live_identity = read_connected_identity(XHS_SKILL_DIR)
-            if live_identity.get("status") != "verified" or live_identity.get("user_id") != expected_identity["user_id"]:
-                raise PublishError("当前小红书账号与这条记录不一致或登录已失效，已停止核验")
+        if active_profile_dir()!=profile or not expected_identity.get("user_id"):
+            raise PublishError("请先在原工作室核对小红书账号，再核实发布记录")
+        client=select_profile_connection(profile)
+        live_identity = read_connected_identity(XHS_SKILL_DIR, client=client)
+        if live_identity.get("status") != "verified" or live_identity.get("user_id") != expected_identity["user_id"]:
+            raise PublishError("当前小红书账号与这条记录不一致或登录已失效，已停止核验")
         from publish_checks import match_receipt, read_latest_note, read_management
         latest = None
         try:
-            latest = read_latest_note(XHS_SKILL_DIR)
+            latest = read_latest_note(XHS_SKILL_DIR,client=client)
         except Exception:
             latest = None
-        receipt = match_receipt(
-            read_management(XHS_SKILL_DIR),
-            {
-                "title": item["title"],
-                "schedule_time": item.get("schedule_time") or "",
-                "receipt_reference_time": receipt_reference_time,
-                "visibility": item.get("visibility") or "公开可见",
-            },
-        )
+        receipt = match_receipt(read_management(XHS_SKILL_DIR,client=client), payload, now=time.time())
+        # 仅在唯一笔记没有最终状态时读“已发布”筛选，不能抹掉可见范围冲突或审核信号。
+        if receipt.get('check_published_filter') and step is not None:
+            check_task_identity({'profile_dir':profile, 'expected_user_id':step['binding']['account_id'],
+                                 'expected_client':step['binding'].get('client_id')})
+            filtered = read_management(XHS_SKILL_DIR,published_only=True,client=client)
+            checked = match_receipt(filtered, {**payload, **receipts.prior_evidence(receipt)}, now=time.time())
+            if checked.get('note_id') == receipt['note_id']:
+                receipt = checked
         # The home page 「最新笔记」 only proves that *a* note with this title
         # exists. Fixed templates repeat the same title across clients, so it is
         # never used to prove this submission. It may only explain a mismatch.
         if latest and title_matches(item["title"], latest.get("title")) and receipt.get("status") == "unconfirmed":
             receipt = {**receipt, "reason": (receipt.get("reason") or "") + "；首页最新笔记同标题，但管理列表无法唯一定位，需人工核对"}
+    if step is not None:
+        # 批次核对仍可能被另一个窗口的操作取代。由 set_step 在同一事务中写两本记录。
+        return receipt
     status = str(receipt.get("status") or "unconfirmed")
     if status in {"published", "reviewing", "scheduled", "rejected"}:
-        update_history_status(history_id, status)
+        update_history_status(history_id, status, receipt=receipt)
     archive_result = "尚未确认平台已发布，不标注素材"
     if status == "published":
         with db_connection() as db:
@@ -3360,13 +3345,33 @@ def verify_history_published(history_id: int, reference_time: str | None = None)
     return {**receipt, "status": status, "archive_result": archive_result}
 
 
-def update_history_status(history_id: int, status: str) -> None:
+def write_history_status(db, history_id, status, receipt=None):
+    """外层持有写事务，作品号一旦确认不可被覆盖。人工确认同样受预约时间约束。"""
+    row = db.execute("SELECT schedule_time,receipt_note_id,receipt_slot,status FROM publish_history WHERE id=?",
+                     (int(history_id),)).fetchone()
+    if not row:
+        raise ValueError("发布记录不存在")
+    if status == 'published':
+        job = db.execute('SELECT payload FROM publish_jobs WHERE history_id=? ORDER BY id DESC LIMIT 1',
+                         (history_id,)).fetchone()
+        task = json.loads(job[0]) if job else {}
+        receipts.require_due({'schedule_time':row[0], 'timezone':task.get('timezone')}, time.time())
+        if task:
+            receipts.require_due(task, time.time())
+    if receipt is not None and row[1] and receipts.work_id(receipt) != row[1]:
+        raise ValueError('笔记 ID 与已有记录不一致，未更改发布标记')
+    if row[3] == 'published' and status != 'published':
+        raise ValueError('笔记已核实发布，未覆盖历史状态')
+    evidence = receipts.prior_evidence({'note_id':row[1], 'verified_slot':row[2]}, receipt)
+    db.execute("""UPDATE publish_history SET status=?,confirmed_at=?,receipt_note_id=?,receipt_slot=?
+                  WHERE id=?""", (status, now_iso() if status == "published" else None,
+                  evidence['expected_work_id'], evidence['verified_slot'], int(history_id)))
+
+
+def update_history_status(history_id: int, status: str, *, receipt=None) -> None:
     with db_connection() as db:
-        db.execute(
-            "UPDATE publish_history SET status = ?, confirmed_at = ? WHERE id = ?",
-            (status, now_iso() if status == "published" else None, int(history_id)),
-        )
-        db.commit()
+        db.execute('BEGIN IMMEDIATE')
+        write_history_status(db, history_id, status, receipt)
     # 只有平台作品管理明确显示「已发布」才标注素材。已接收、审核中、定时待发、
     # 结果不明都还不能证明公开可见，改名会把素材从可补发范围里错误地拿掉。
     if status == "published":
@@ -3379,6 +3384,10 @@ def update_history_status(history_id: int, status: str) -> None:
 def verify_prepared_publish(prepared: dict[str, Any], payload: dict[str, Any]) -> None:
     from publish_checks import verify
     effective = prepared.get("verification_payload") or prepared.get("payload") or payload
+    if effective.get("expected_user_id"):
+        # Keep the original pause before the last read, never between verification and click.
+        time.sleep(random.uniform(2.2, 5.5))
+        check_task_identity(effective)
     verify(XHS_SKILL_DIR, effective, apply_mentions=True)
     # Uploading may take minutes; check the deadline again immediately before clicking.
     require_schedule_lead(effective)
@@ -3388,7 +3397,16 @@ def check_task_identity(payload: dict[str, Any]) -> None:
     expected = payload.get("expected_user_id")
     if not expected:
         raise PublishError("任务未绑定小红书用户 ID，请先识别账号并重新确认任务")
-    identity = read_connected_identity(XHS_SKILL_DIR)
+    profile = payload.get("profile_dir") or active_profile_dir()
+    if profile != active_profile_dir():
+        raise PublishError("Chrome 用户资料已变化，请重新核对")
+    client = bridge_client(profile)
+    if payload.get("expected_client") and client != payload["expected_client"]:
+        raise PublishError("工作室的 Chrome 配对已变化，请重新核对")
+    try:
+        identity = read_connected_identity(XHS_SKILL_DIR, client=client)
+    except IdentityUnavailable as exc:
+        raise PublishError(str(exc)) from exc
     if identity.get("status") != "verified":
         raise PublishError("当前小红书账号登录失效，请在此 Chrome 用户资料中打开已登录的小红书页面后刷新")
     observed_user_id = str(identity.get("user_id") or "").strip()
@@ -3396,7 +3414,7 @@ def check_task_identity(payload: dict[str, Any]) -> None:
         # 读不到真实 user_id 时不能拿"计划里绑定的值"来比对——那样永远相等，
         # 等于跳过了账号校验，可能把内容发到错误的账号上。
         raise PublishError("无法确认当前 Chrome 登录的小红书账号 ID，请在小红书页面确认已登录后重试")
-    if observed_user_id != expected:
+    if observed_user_id != expected or account_identity(profile).get("user_id") != expected:
         raise PublishError("当前小红书账号与任务绑定账号不一致或登录失效，已阻止提交")
 
 
@@ -3435,6 +3453,13 @@ def _process_queue_job(job: dict[str, Any]) -> bool:
     job_id = int(job["id"])
     submitted = False
     try:
+        # 停发中的小红书不碰发布页：这条任务按失败处理，队列按原有逻辑暂停。
+        publish_guard.ensure_allowed(sys.modules[__name__], str(job.get("profile_dir") or active_profile_dir()), "xhs")
+        owner = str(job.get("profile_dir") or active_profile_dir())
+        if payload.get("automation") and not payload.get("manual_review") and _automatic_plan(owner):
+            # 全自动计划的任务必须有本人确认过且未被撤销的授权；缺少时这条不提交，计划暂停并提示。
+            # 逐条确认过的草稿任务不在此列：确认本身就是授权。
+            publish_guard.require_auto_submit(sys.modules[__name__], owner)
         require_schedule_lead(payload)
         if payload.get("strict_fields"):
             if payload.get("schedule_epoch") and float(payload["schedule_epoch"]) <= time.time() + 3600:
@@ -3442,8 +3467,7 @@ def _process_queue_job(job: dict[str, Any]) -> bool:
             if defer_for_rate_limit(job):
                 return True
         switch_chrome_profile(str(job.get("profile_dir") or active_profile_dir()), allow_pair=False)
-        if payload.get("strict_fields"):
-            check_task_identity(payload)
+        check_task_identity(payload)
         for attempt in range(2):
             try:
                 prepared = prepare_publish(payload, reservation_job_id=job_id)
@@ -3455,8 +3479,7 @@ def _process_queue_job(job: dict[str, Any]) -> bool:
         history_id = int(prepared["history_id"])
         update_job(job_id, history_id=history_id)
         verify_prepared_publish(prepared, payload)
-        if payload.get("strict_fields"):
-            check_task_identity(payload)
+        check_task_identity(payload)
         update_job(job_id, history_id=history_id, status="reviewed_page")
         submitted = True
         clicked = click_publish(history_id)
@@ -3479,6 +3502,11 @@ def _process_queue_job(job: dict[str, Any]) -> bool:
     except Exception as exc:
         message = f"任务 #{job_id}：{exc}"
         update_job(job_id, status="unknown" if submitted else "failed", last_error=message[:1000])
+        if submitted:
+            publish_guard.halt(sys.modules[__name__], str(job.get("profile_dir") or ""), "xhs",
+                               publish_guard.classify(exc) or "unknown", str(exc)[:200])
+        else:
+            publish_guard.note_error(sys.modules[__name__], str(job.get("profile_dir") or ""), "xhs", exc)
         if AUTOMATION and payload.get("automation"):
             AUTOMATION.incident(job["profile_dir"], message)
         else:
@@ -3525,6 +3553,19 @@ def has_active_plans() -> bool:
         return bool(db.execute("SELECT COUNT(*) FROM automation_plans WHERE enabled=1").fetchone()[0])
 
 
+LIFECYCLE_LOCK = threading.Lock()
+QUIESCING = threading.Event()
+ACTIVE_POSTS = 0
+
+
+def begin_shutdown():
+    QUIESCING.set()
+    QUEUE_STOP.set()
+    QUEUE_WAKE.set()
+    if HTTP_SERVER:
+        threading.Timer(0.1, HTTP_SERVER.shutdown).start()
+
+
 def update_install_block_reason() -> str:
     if DISTRIBUTION is not None:
         with db_connection() as db:
@@ -3549,7 +3590,90 @@ def update_install_block_reason() -> str:
     return ""
 
 
+def distribution_video(kind: str, key: str) -> Path | None:
+    """Only serve the active workspace's open preview or frozen batch. Never accept a file path."""
+    if not re.fullmatch(r'[0-9a-f]{32}', key):
+        return None
+    profile = active_profile_dir()
+    with db_connection() as db:
+        if kind == 'preview':
+            row = db.execute("""SELECT payload FROM distribution_previews
+                WHERE id=? AND profile=? AND state='open' AND created_at>=?""",
+                (key, profile, time.time() - PREVIEW_TTL)).fetchone()
+            if not row:
+                return None
+            data = json.loads(row[0])
+            path = Path(data.get('video_path') or '')
+            root = Path(data['group']['folder'])
+        elif kind == 'batch':
+            row = db.execute("""SELECT s.payload FROM distribution_steps s JOIN distribution_batches b
+                ON b.id=s.batch_id WHERE b.id=? AND b.profile=? LIMIT 1""", (key, profile)).fetchone()
+            if not row:
+                return None
+            step = json.loads(row[0])
+            if step.get('media_type') != 'video':
+                return None
+            data = step.get('payload', step)
+            path = Path(data.get('video_path') or (data.get('files') or [''])[0])
+            root = APP_ROOT / 'data' / 'distribution' / key
+        else:
+            return None
+    if (path.suffix.lower() not in VIDEO_EXTENSIONS or not path.is_absolute() or path.is_symlink()
+            or not path.is_file() or not path.resolve().is_relative_to(root.resolve())):
+        return None
+    return path
+
+
 class Handler(BaseHTTPRequestHandler):
+    def serve_distribution_video(self, kind: str, key: str) -> None:
+        # WebKit requests short byte ranges before playback. Stream large clips without buffering them.
+        try:
+            path = distribution_video(kind, key)
+            if path is None:
+                self.send_error(404)
+                return
+            stream = path.open('rb')
+        except (OSError, ValueError, KeyError, sqlite3.Error):
+            self.send_error(404)
+            return
+        with stream:
+            size = os.fstat(stream.fileno()).st_size
+            start, end = 0, size - 1
+            requested = self.headers.get('Range')
+            if requested:
+                span = re.fullmatch(r'bytes=(\d{0,20})-(\d{0,20})', requested.strip())
+                if span and span[1]:
+                    start = int(span[1])
+                    if span[2]:
+                        end = min(end, int(span[2]))
+                elif span and span[2]:
+                    start = max(0, size - int(span[2]))
+                else:
+                    start = size
+                if start > end:
+                    self.send_response(416)
+                    self.send_header('Content-Range', f'bytes */{size}')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+            self.send_response(206 if requested else 200)
+            if requested:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Content-Type', 'video/quicktime' if path.suffix.lower() == '.mov' else 'video/mp4')
+            self.send_header('Cache-Control', 'private, no-store')
+            self.send_header('Content-Length', str(end - start + 1))
+            self.end_headers()
+            stream.seek(start)
+            try:
+                while stream.tell() <= end:
+                    chunk = stream.read(min(256 * 1024, end - stream.tell() + 1))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Seeking or dismissing the preview can close the previous range.
+
     def trusted_request(self) -> bool:
         """Reject cross-site browser requests and DNS rebinding to the local service."""
         host = self.headers.get("Host", "")
@@ -3572,20 +3696,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        video = re.fullmatch(r'/api/distribution/video/(preview|batch)/([0-9a-f]{32})', path)
+        if video:
+            self.serve_distribution_video(*video.groups())
+            return
         if path == "/api/accounts/login/status":
             json_response(self, account_login_status())
             return
         if path == '/api/distribution':
             profile=urllib.parse.parse_qs(parsed.query).get('profile_dir',[active_profile_dir()])[0]
             service,plans=distribution_services()
-            json_response(self,{'ok':True,**service.snapshot(profile), 'plan':plans.get(profile), 'vision':vision_service.public_config(sys.modules[__name__]),'personas':{p:db_get_setting(f'distribution_persona:{profile}:{p}',{}) for p in ('xhs','douyin','channels')},'profile_dir':profile})
+            # 04：规则缺口、账号话题模板、可用合集和已确认的托管模板一并返回，界面据此提供重新读取和手动保存。
+            plan_rows=plans.list_plans(profile)
+            first=plan_rows[0] if plan_rows and not plan_rows[0]['archived'] else plans.status(profile,'')
+            json_response(self,{'ok':True,**service.snapshot(profile), 'plan':first, 'plans':plan_rows, 'vision':vision_service.public_config(sys.modules[__name__]),'personas':{p:db_get_setting(f'distribution_persona:{profile}:{p}',{}) for p in ('xhs','douyin','channels')},'profile_dir':profile,
+                         'scheduler':{'running':bool(plans.thread and plans.thread.is_alive() and service.thread and service.thread.is_alive()),
+                                      'last_scan_at':plans.last_scan_at,'scan_count':plans.scan_count},
+                         'schedule_windows':schedule_windows(sys.modules[__name__],profile),
+                         'templates':plans.templates(profile),'albums':plans.albums_available(profile),
+                         'hosted_template':{**HOSTED_TEMPLATE,'purposes':PURPOSES,'tag_limits':TAG_LIMIT}})
             return
         if path == "/api/automation":
             profile = urllib.parse.parse_qs(parsed.query).get("profile_dir", [active_profile_dir()])[0]
             json_response(self, automation_engine().snapshot(profile))
             return
         if path == "/api/notifications/options":
-            import mac_runtime
             json_response(self, {"ok": True, "sounds": list(mac_notifications.SOUNDS), "voices": mac_notifications.voices(), "runtime": mac_runtime.status(sys.modules[__name__])})
             return
         if path == "/":
@@ -3685,6 +3820,7 @@ const timer = setInterval(poll, 1000);
                         "text_provider_label": model_config["provider_label"],
                         "text_model_label": model_config["model_label"],
                         "daily_limit": db_get_setting("daily_limit", 3),
+                        "human_pace": human_pace.config(sys.modules[__name__]),
                         "pace_min": db_get_setting("pace_min", 40),
                         "pace_max": db_get_setting("pace_max", 90),
                         "pace_cap": db_get_setting("pace_cap", 0),
@@ -3708,7 +3844,8 @@ const timer = setInterval(poll, 1000);
             )
             return
         if path == "/api/version":
-            json_response(self, {"ok": True, "version": APP_VERSION, "xhs_sync_review": True})
+            json_response(self, {"ok": True, "version": APP_VERSION, "xhs_sync_review": True,
+                                 **background_service.identity(APP_ROOT)})
             return
         if path == "/api/update/check":
             try:
@@ -3872,8 +4009,31 @@ const timer = setInterval(poll, 1000);
     def do_POST(self) -> None:
         if not self.trusted_request():
             return
+        global ACTIVE_POSTS
+        action = urllib.parse.urlparse(self.path).path
+        exclusive = action in ("/api/update/install", "/api/lifecycle/stop")
+        with LIFECYCLE_LOCK:
+            if QUIESCING.is_set() or (exclusive and ACTIVE_POSTS):
+                error_response(self, "有其他操作正在进行，请稍后重试", 409)
+                return
+            if exclusive:
+                QUIESCING.set()
+            ACTIVE_POSTS += 1
+        accepted = False
         try:
-            self._post()
+            if action == "/api/lifecycle/stop":
+                if (not HTTP_SERVER or self.headers.get("Origin") or
+                        self.headers.get("X-Assistant-Stop") != "local" or
+                        read_json(self) != background_service.identity(APP_ROOT)):
+                    raise ValueError("停止请求与当前安装不匹配")
+                reason = update_install_block_reason()
+                if reason:
+                    raise PublishError(reason)
+                accepted = True
+                begin_shutdown()
+                json_response(self, {"ok": True}, 202)
+                return
+            accepted = self._post() is True
         except PublishError as exc:
             error_response(self, str(exc), 409)
         except UpdateError as exc:
@@ -3884,6 +4044,12 @@ const timer = setInterval(poll, 1000);
             error_response(self, "命令执行超时，发布页可能卡住了", 504)
         except Exception as exc:
             error_response(self, str(exc), 500)
+
+        finally:
+            with LIFECYCLE_LOCK:
+                ACTIVE_POSTS -= 1
+                if exclusive and not accepted and not QUEUE_STOP.is_set():
+                    QUIESCING.clear()
 
     def import_material_image(self) -> None:
         try:
@@ -3916,6 +4082,12 @@ const timer = setInterval(poll, 1000);
                 if not matched or matched[0]['profile']!=profile:
                     raise ValueError('分发任务不属于当前账号，请刷新后重试')
             action=path.rsplit('/',1)[-1]
+            if action.startswith('plan-'):
+                identity={'plan_id':payload.get('plan_id'),'version':payload.get('version')}
+                if not isinstance(identity['plan_id'],str) or type(identity['version']) is not int:
+                    raise ValueError('计划编号或版本缺失，请刷新页面')
+                if not identity['plan_id'] and action not in ('plan-save','plan-preview','plan-preview-confirm','plan-preview-cancel'):
+                    raise ValueError('请先保存每日计划')
             if path.startswith('/api/vision/'):
                 if action=='save':result={'vision':vision_service.save(app,payload)}
                 elif action=='test':result=vision_service.test(app,payload)
@@ -3928,18 +4100,43 @@ const timer = setInterval(poll, 1000);
             elif action=='approve-many':
                 require_active_profile(payload)
                 result=service.approve_many(profile,payload.get('ids'))
-            elif action=='resume':result=service.resume(payload['id'],payload.get('remaining_only') is True)
+            elif action=='resume':result=service.resume(payload['id'],payload.get('remaining_only') is True,payload.get('platforms'))
             elif action=='cancel':result=service.cancel(payload['id'])
             elif action=='resolve':result=service.resolve(payload)
+            elif action=='marks':
+                # 已发布标记与目录改名清单：只读回数据库，不做推断。
+                import published_marks
+                with app.db_connection() as db:published_marks.init(db)
+                result={'marks':published_marks.plan(app)}
+            elif action=='rename':
+                # 素材盘重新挂载后补做改名；仍然走同一套冲突、占用和哈希核对。
+                import published_marks
+                if not payload.get('batch'):raise ValueError('请指定要补做改名的任务')
+                result={'rename':published_marks.rename(app,str(payload['batch']))}
             elif action=='reconcile':result=service.reconcile(payload['id'],payload['platform'])
-            elif action=='plan-save':result={'plan':plans.save(profile,payload.get('config') or {})}
-            elif action=='plan-enable':result={'plan':plans.enabled(profile,payload.get('enabled') is True)}
-            elif action=='plan-build':result=plans.build(profile)
+            elif action=='plan-save':
+                result={'plan':plans.save(profile,payload.get('config') or {},name=payload.get('name'),**identity)}
+            elif action=='plan-enable':
+                result={'plan':plans.enabled(profile,payload.get('enabled') is True,
+                                             payload.get('auto_submit_confirmed') is True,**identity)}
+            elif action=='plan-host-preview':
+                result={'plan':plans.enabled(profile,True,payload.get('auto_submit_confirmed') is True,
+                                             preview_id=str(payload.get('preview_id') or ''),**identity)}
+            elif action=='plan-archive':result={'plan':plans.archive(profile,**identity)}
+            elif action=='plan-preview':result={'preview':plans.preview(profile,payload.get('config') or {},**identity)}
+            elif action=='plan-preview-confirm':
+                result=plans.confirm_preview(profile,payload.get('preview_id'),str(payload.get('action') or ''),
+                                             payload.get('confirmed') is True,**identity)
+            elif action=='plan-preview-cancel':
+                result={'preview':plans.cancel_preview(profile,payload.get('preview_id'),**identity)}
+            elif action=='plan-category':
+                result={'plan':plans.remember_category(profile,payload.get('client'),payload.get('category'),**identity)}
+            elif action=='plan-build':result=plans.build(profile,**identity)
             elif action=='plan-run-once':
                 slot=str(payload.get('slot') or '').strip()
                 if slot and not re.fullmatch(r'\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}',slot):
                     raise ValueError('单次时段格式应为 YYYY-MM-DD HH:MM，或留空立即执行')
-                result=plans.build_once(profile,slot.replace('T',' ') or None)
+                result=plans.build_once(profile,slot.replace('T',' ') or None,**identity)
             elif action=='persona-research':result=vision_service.research_persona(app,payload)
             elif action=='persona-save':
                 platform=payload.get('platform')
@@ -4027,13 +4224,12 @@ const timer = setInterval(poll, 1000);
             if not state["update_available"] or requested_version != release["version"]:
                 error_response(self, "版本信息已变化，请重新检查更新", 409)
                 return
+            if not HTTP_SERVER or HTTP_SERVER.server_port != background_service.PORT:
+                raise UpdateError("仅能从当前安装的主服务执行在线升级")
             launch_update(release, APP_ROOT, os.getpid())
+            begin_shutdown()
             json_response(self, {"ok": True, "accepted": True, "version": release["version"]}, 202)
-            QUEUE_STOP.set()
-            QUEUE_WAKE.set()
-            if HTTP_SERVER:
-                threading.Timer(0.4, HTTP_SERVER.shutdown).start()
-            return
+            return True
         if path == "/api/config":
             if payload.get("profile_dir") and payload["profile_dir"] != active_profile_dir():
                 raise PublishError("后台任务已切换账号，请刷新后再保存当前账号设置")
@@ -4126,6 +4322,7 @@ const timer = setInterval(poll, 1000);
                 "pptoken_model",
                 "moments_tag",
                 "folder_order",
+                "human_pace",
             ):
                 if key in payload:
                     db_set_setting(key, payload[key])
@@ -4143,9 +4340,9 @@ const timer = setInterval(poll, 1000);
             from publish_checks import page_for
             with BROWSER_LOCK:
                 profile = require_active_profile(payload)
-                select_profile_connection(profile)
-                check_task_identity({"expected_user_id": account_identity(profile).get("user_id")})
-                page = page_for(XHS_SKILL_DIR)
+                client = select_profile_connection(profile)
+                check_task_identity({"expected_user_id": account_identity(profile).get("user_id"), "expected_client":client})
+                page = page_for(XHS_SKILL_DIR, client=client)
                 activities = page.evaluate("""(() => {
                     if (location.hostname !== 'creator.xiaohongshu.com' || !document.querySelector('.publish-page-content-setting-content'))
                         throw Error('请先在当前账号的官方小红书发布页添加素材，再读取活动');
@@ -4226,6 +4423,7 @@ const timer = setInterval(poll, 1000);
                 str(payload.get("root_path") or ""),
                 str(payload.get("copy_mode") or "") or None,
                 str(payload.get("keyword") or ""),
+                selection=payload.get("selection"),
             )
             json_response(self, {"ok": True, "created": created, "profile_dir": profile, "items": queue_rows(profile_dir=profile)})
             return
@@ -4320,6 +4518,8 @@ const timer = setInterval(poll, 1000);
                         unknown_cleared = db.execute(
                             f"SELECT COUNT(*) FROM publish_jobs WHERE id IN ({marks}) AND status='unknown'", ids
                         ).fetchone()[0]
+                        if unknown_cleared:
+                            raise ValueError("队列含结果不明的任务，请先逐条核实，未清除任何任务")
                         db.execute(f"DELETE FROM publish_jobs WHERE id IN ({marks})", ids)
                         db.execute(f"DELETE FROM automation_materials WHERE job_id IN ({marks})", ids)
             QUEUE_WAKE.set()
@@ -4331,6 +4531,20 @@ const timer = setInterval(poll, 1000);
                 "items": queue_rows(profile_dir=profile),
                 "enabled": manual_queue_enabled(profile),
             })
+            return
+        if path == "/api/material/cover":
+            root = str(payload.get("root_path") or "")
+            video = str(payload.get("video_path") or "")
+            cover = ""
+            if root and video:
+                # 已发小红书的成片仍可补其他平台，保留其独立封面。
+                for item in material_catalog.scan(root, kind="video", include_published=True):
+                    if video in (item.get("files") or []):
+                        if item.get("cover_conflict"):
+                            raise ValueError(item["cover_conflict"])
+                        cover = item.get("cover") or ""
+                        break
+            json_response(self, {"ok": True, "cover": cover})
             return
         if path == "/api/scan":
             root = payload.get("root_path") or db_get_setting("root_path", "")
@@ -4633,14 +4847,11 @@ const timer = setInterval(poll, 1000);
             return
         if path == "/api/accounts/refresh":
             profile = str(payload.get("profile") or active_profile_dir())
-            adopt = bool(payload.get("adopt"))
             if not BROWSER_LOCK.acquire(blocking=False):
                 error_response(self, "浏览器正在处理任务，请稍后刷新账号资料", 409)
                 return
             try:
-                result = refresh_account_identity(profile, adopt=adopt)
-                if adopt and payload.get("snooze"):
-                    result["snooze_until"] = snooze_account_mismatch(profile)
+                result = refresh_account_identity(profile)
             except AccountMismatch as exc:
                 json_response(self, exc.payload(), 409)
                 return
@@ -4652,7 +4863,7 @@ const timer = setInterval(poll, 1000);
             json_response(self, result)
             return
         if path == "/api/accounts/login":
-            # 打开官方登录页并开始监听；登录完成后前端轮询 status 自动绑定
+            # 用户主动打开官方页，仅确认原账号或首次绑定。
             if not BROWSER_LOCK.acquire(blocking=False):
                 error_response(self, "浏览器正在处理任务，请稍后再开始登录", 409)
                 return
@@ -4761,6 +4972,8 @@ const timer = setInterval(poll, 1000);
             identity = account_identity(profile)
             if not identity.get("user_id"):
                 raise PublishError("请先识别当前小红书账号")
+            if payload.get("publish_mode")=="scheduled" or payload.get("schedule_time"):
+                raise PublishError("定时任务不能改为立即发布，请重新核对时间")
             frozen = freeze_payload({**payload, "profile_dir": profile, "publish_mode": "immediate", "schedule_time": "", "strict_fields": True, "expected_user_id": identity["user_id"]})
             job = enqueue_job(frozen, "")
             set_manual_queue_enabled(profile, True)
@@ -4793,25 +5006,7 @@ const timer = setInterval(poll, 1000);
                 )
             return
         if path == "/api/xhs/click-publish-ignore":
-            # 用户看过差异、选择忽略，由软件直接点发布
-            profile = require_active_profile(payload)
-            history_id = int(payload.get("history_id") or 0)
-            if history_id <= 0:
-                error_response(self, "缺少有效的历史记录 ID", 400)
-                return
-            result = force_click_publish(profile, history_id)
-            if result["ok"]:
-                json_response(self, {"ok": True, "submitted": True, "history_id": history_id,
-                                     "confirmation": result.get("confirmation") or {}})
-            else:
-                error_response(
-                    self,
-                    (result.get("message")
-                     or (result.get("result") or {}).get("stderr")
-                     or (result.get("result") or {}).get("stdout")
-                     or "点击发布失败")[:300],
-                    502,
-                )
+            error_response(self, "提交前差异不能忽略，请核对账号、内容、素材和定时后重新填写", 409)
             return
         if path == "/api/history/mark-published":
             # 你在官方页面亲眼确认已发布，但软件没匹配到时，允许人工标注一次
@@ -4851,7 +5046,11 @@ const timer = setInterval(poll, 1000);
             pending = manual_pending(profile)
             if not pending or int(payload.get("id") or 0) != int(pending["history_id"]):
                 raise ValueError("待确认记录已变化，请刷新")
-            update_history_status(int(pending["history_id"]), "abandoned")
+            with db_connection() as db:
+                changed = db.execute("""UPDATE publish_history SET status='abandoned'
+                    WHERE id=? AND profile_dir=? AND status='prefilled'""", (pending["history_id"], profile)).rowcount
+                if not changed:
+                    raise ValueError("只有未提交的预填记录可丢弃，请先核实发布结果")
             clear_manual_pending(int(pending["history_id"]), profile)
             json_response(self, {"ok": True})
             return
@@ -4876,11 +5075,13 @@ const timer = setInterval(poll, 1000);
     def submit_publish(self, payload: dict[str, Any]) -> None:
         try:
             profile = require_active_profile(payload)
+            _ensure_xhs_not_halted(profile)
             if manual_pending(profile):
                 raise PublishError("当前账号还有待人工确认的发布页面，请先确认已发布或放弃待确认记录，避免覆盖")
             if not payload.get("images") or not str(payload.get("title") or "").strip() or not str(payload.get("content") or "").strip():
                 raise PublishError("请先确认图片、标题和正文")
-            result = submit_publish({**payload, "profile_dir": profile})
+            service, _ = distribution_services()
+            result = service.submit_image(profile, {**payload, "profile_dir": profile})
             json_response(self, result)
         except PublishError as exc:
             error_response(self, str(exc), 400)
@@ -4894,7 +5095,8 @@ const timer = setInterval(poll, 1000);
         elif path == "/api/automation/bind":
             engine.bind_identity(profile)
         elif path == "/api/automation/enable":
-            engine.set_enabled(profile, bool(payload.get("enabled")))
+            # 全自动启用必须带本人刚确认过的标记；后端不依赖界面是否弹过确认框。
+            engine.set_enabled(profile, bool(payload.get("enabled")), payload.get("auto_submit_confirmed") is True)
         elif path == "/api/automation/build":
             engine.build_batch(profile, payload.get("limit", 10), preview=True)
         elif path == "/api/automation/apply":
@@ -4906,8 +5108,10 @@ const timer = setInterval(poll, 1000);
         elif path == "/api/automation/resolve":
             engine.resolve(profile, payload["id"], bool(payload.get("accepted")))
         elif path == "/api/automation/runtime":
-            import mac_runtime
-            mac_runtime.configure(sys.modules[__name__], bool(payload.get("login_start")), bool(payload.get("prevent_sleep")))
+            require_active_profile(payload)
+            runtime = mac_runtime.configure(sys.modules[__name__], payload.get("login_start"), payload.get("prevent_sleep"))
+            json_response(self, {**engine.snapshot(profile), "runtime": runtime})
+            return
         elif path == "/api/notifications/save":
             mac_notifications.save_settings(sys.modules[__name__], payload)
         elif path == "/api/notifications/ack":
@@ -4942,7 +5146,7 @@ DAILY_PLANS=None
 DISTRIBUTION_INIT_LOCK=threading.Lock()
 
 
-def distribution_services():
+def distribution_services(*, start=True):
     global DISTRIBUTION,DAILY_PLANS,PLATFORM_PUBLISHER
     with DISTRIBUTION_INIT_LOCK:
         if PLATFORM_PUBLISHER is None:PLATFORM_PUBLISHER=Publisher(sys.modules[__name__])
@@ -4950,8 +5154,56 @@ def distribution_services():
         if DISTRIBUTION is None:
             DISTRIBUTION=DistributionService(sys.modules[__name__],PLATFORM_PUBLISHER)
             DAILY_PLANS=DailyPlans(sys.modules[__name__],DISTRIBUTION)
-            DISTRIBUTION.start()
+            if start:
+                DISTRIBUTION.start()
         return DISTRIBUTION,DAILY_PLANS
+
+
+@contextmanager
+def running_services(*, check_only=False, gate=None):
+    """一个库只能有一个调度者。先互斥再恢复数据库，避免第二个进程打断在途提交。"""
+    global DISTRIBUTION, DAILY_PLANS, PLATFORM_PUBLISHER, AUTOMATION, QUEUE_THREAD
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with DB_PATH.with_suffix(".scheduler.lock").open("a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("本安装目录已有后台服务，请使用正在运行的发布助手") from None
+        try:
+            init_db()
+            service, plans = distribution_services(start=False)
+            if gate is not None:
+                gate.close()
+            if check_only:
+                yield
+                return
+            QUIESCING.clear()
+            start_queue_worker()
+            automation_engine().start()
+            service.start()
+            plans.start()
+            mac_runtime.apply_awake(sys.modules[__name__])
+            yield
+        finally:
+            QUEUE_STOP.set()
+            QUEUE_WAKE.set()
+            threads = [QUEUE_THREAD]
+            for worker in (DAILY_PLANS, DISTRIBUTION, AUTOMATION):
+                if worker:
+                    worker.stop.set()
+                    threads.append(worker.thread)
+            if AUTOMATION:
+                threads.append(AUTOMATION.alert_thread)
+            if DISTRIBUTION:
+                DISTRIBUTION.wake.set()
+            for thread in threads:
+                if thread and thread.is_alive():
+                    thread.join()
+            marking = getattr(DAILY_PLANS, 'mark_thread', None)
+            if marking and marking.is_alive():
+                marking.join()
+            mac_runtime.stop_awake()
+            DISTRIBUTION = DAILY_PLANS = PLATFORM_PUBLISHER = AUTOMATION = QUEUE_THREAD = None
 
 
 def main() -> None:
@@ -4959,17 +5211,40 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=5818, type=int)
+    parser.add_argument("--maintenance-fd", type=int)
+    parser.add_argument("--check-upgrade", action="store_true")
     args = parser.parse_args()
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    HTTP_SERVER = server
-    init_db()
-    start_queue_worker()
-    automation_engine().start()
-    distribution_services()[1].start()
-    import mac_runtime
-    mac_runtime.apply_awake(sys.modules[__name__])
-    print(f"XHS Assistant running at http://{args.host}:{args.port}")
-    server.serve_forever()
+    from contextlib import ExitStack
+    with ExitStack() as gate:
+        gate.enter_context(lifecycle.maintenance(APP_ROOT, shared=True, inherited=args.maintenance_fd))
+        handler = UpgradeCheck if args.check_upgrade else Handler
+        with ThreadingHTTPServer((args.host, args.port), handler) as server, running_services(
+                check_only=args.check_upgrade, gate=gate):
+            HTTP_SERVER = server
+            server.daemon_threads = False
+            print(f"XHS Assistant running at http://{args.host}:{server.server_port}", flush=True)
+            try:
+                if args.check_upgrade:
+                    server.timeout = 20
+                    server.handle_request()
+                else:
+                    server.serve_forever()
+            finally:
+                HTTP_SERVER = None
+
+
+class UpgradeCheck(Handler):
+    """试装只启动一次版本检查。无调度、回查、浏览器操作或页面服务。"""
+    def do_GET(self):
+        if self.path != "/api/version":
+            self.send_error(404)
+            return
+        super().do_GET()
+
+    def do_POST(self):
+        self.send_error(403)
+
+
 
 
 if __name__ == "__main__":

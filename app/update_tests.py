@@ -126,8 +126,8 @@ class UpdaterArchiveTests(unittest.TestCase):
                 "validate_archive",
                 return_value=["app/server.py", "app/updater.py", "start.command", "requirements-mac.txt"],
             ), patch.object(updater, "wait_for_process_exit"), patch.object(
-                updater, "install_archive", side_effect=UpdateInstallError("replace failed")
-            ), patch.object(updater, "start_server") as restart:
+                updater, "install_checked", side_effect=UpdateInstallError("replace failed")
+            ), patch.object(updater.background_service, "port_owner", return_value="free"), patch.object(updater, "start_server") as restart:
                 with self.assertRaises(UpdateInstallError):
                     updater.run_update(ASSET_URL, CHECKSUM_URL, "2026.11.5", 1234, app_root)
                 restart.assert_called_once()

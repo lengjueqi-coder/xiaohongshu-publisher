@@ -26,11 +26,22 @@ class PreviewCopyTests(unittest.TestCase):
         self.db.start(); self.addCleanup(self.db.stop)
         server.init_db()
 
+    def test_manual_fixed_copy_matches_default_and_preserves_saved_preferences(self):
+        fixed = server.get_fixed_template()
+        self.assertFalse(fixed['enabled'])
+        self.assertEqual(fixed['content'], '一路顺风')
+        self.assertEqual(fixed['tags'], server.HOSTED_TEMPLATE['tags'])
+        for date in ('11月1日', '1月2日', '26.1.12', '2026-12-03', '2026年11月1日'):
+            self.assertEqual(server.fixed_copy_title(date+' 合成01'), '27届艺考生 × 合成01')
+        custom = server.save_fixed_template(dict(enabled=True, title_prefix='拍摄', content='样例', tags=['演示']))
+        self.assertEqual(server.get_fixed_template(), custom)
+        self.assertEqual(server.build_fixed_copy('11月2日 合成02')['title'], '拍摄 × 合成02')
+
     def test_white_watermark_never_darkens_and_opacity_is_monotonic(self):
         results = []
         for opacity in (0, 25, 70):
             params = {**imagefx.DEFAULT_PARAMS, "watermark_enabled": True,
-                      "watermark_text": "唐唐", "watermark_opacity": opacity}
+                      "watermark_text": "示例", "watermark_opacity": opacity}
             image = imagefx.compose_one(self.source, params)
             self.assertGreaterEqual(image.getextrema()[0][0], 80)
             results.append(ImageStat.Stat(image).mean[0])
@@ -112,10 +123,13 @@ class PreviewCopyTests(unittest.TestCase):
             with self.assertRaisesRegex(form.PublishError,"未关闭"):
                 form._apply_topic_template_best_effort(Mock(),"模板")
 
-    def test_topic_is_sent_in_one_bridge_call(self):
-        page=Mock(); page.evaluate.return_value=True
+    def test_topic_is_typed_char_by_char_then_clicked_for_real(self):
+        page=Mock(); page.evaluate.return_value={'x':100,'y':200}
         form._input_single_tag(page,".ql-editor","演员资料照")
-        page.type_text.assert_called_once_with("#演员资料照",delay_ms=100)
+        page.type_text.assert_not_called()
+        page.human_type.assert_called_once()
+        self.assertEqual(page.human_type.call_args.args[0],'#演员资料照')
+        page.human_click.assert_called_once_with(100,200)
 
     def test_publish_mode_only_changes_switch_when_needed(self):
         page = Mock()
@@ -136,6 +150,20 @@ class PreviewCopyTests(unittest.TestCase):
         page.evaluate.return_value = {"visible": True, "text": "扫码验证\n为保护账号安全"}
         with self.assertRaisesRegex(form.PublishError, "安全验证"):
             form.click_publish_button(page)
+
+    def test_click_publish_stops_when_captcha_appears_after_click(self):
+        page = Mock()
+        page.click_publish_button.return_value = {'clicked':True,'method':'button'}
+        page.evaluate.side_effect = [
+            {"visible": False, "text": "", "selector": ""},
+            "https://creator.xiaohongshu.com/publish/publish?source=official",
+            {"url": "https://creator.xiaohongshu.com/publish/publish",
+             "confirmed": False, "alerts": ["发布失败，请稍后重试"]},
+            {"visible": True, "text": "扫码验证 为保护账号安全", "selector": ".fe-captcha-app"},
+        ]
+        with patch.object(form.time, "sleep"):
+            with self.assertRaisesRegex(form.PublishError, "安全验证"):
+                form.click_publish_button(page)
 
     def test_schedule_drives_official_picker_and_reads_back_exact_time(self):
         page = Mock(); order = []

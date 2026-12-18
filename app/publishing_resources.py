@@ -281,8 +281,9 @@ def _open_temp_publish_page(page):
     小红书的合集弹层和话题模板入口只在发布页渲染，而且通常要页面上有图片
     才会出现“加入合集”，所以需要这样把页面撑开；不会点击发布。
     """
-    from xhs.publish import _click_publish_tab, _navigate_to_publish_page, _wait_for_upload_complete
+    from xhs.publish import _click_publish_tab, _navigate_to_publish_page, _wait_for_upload_complete, require_empty_publish_page
     _navigate_to_publish_page(page)
+    require_empty_publish_page(page)
     try:
         _click_publish_tab(page, "上传图文")
     except Exception:
@@ -292,6 +293,9 @@ def _open_temp_publish_page(page):
         if page.evaluate(_PAGE_READY_JS):
             break
         time.sleep(.4)
+    else:
+        raise ValueError('未确认空白表单，已停止读取')
+    require_empty_publish_page(page)
     placeholder = _placeholder_image()
     if not placeholder:
         raise ValueError("无法生成占位图片，请稍后重试同步")
@@ -354,44 +358,25 @@ def _restore_page(page, url, opened_temp):
         pass
 
 
-def read_resources(skill_dir):
+def read_resources(skill_dir, *, client):
     scripts = str(skill_dir/'scripts')
     if scripts not in sys.path:
         sys.path.insert(0, scripts)
     from xhs.bridge import BridgePage
     from xhs.publish import _click_topic_template_entry, _template_state
+    if not client:raise ValueError('工作室未连接')
     page = BridgePage()
+    page.client_id = client
     url = page.evaluate('location.href')
-    opened_temp = False
-    if 'creator.xiaohongshu.com' not in url or not page.evaluate(_PAGE_READY_JS):
-        try:
-            _open_temp_publish_page(page)
-            opened_temp = True
-        except Exception as exc:
-            raise ValueError(
-                f'打开临时发布页读取合集和话题模板失败：{exc}。请确认 Chrome 已打开且已登录小红书，然后再试。'
-            ) from exc
-    else:
-        # 已经在发布页：合集入口要页面上有图才会出现。
-        # 空页面补一张占位图；只有一张图且没有标题正文时，视为上次没清掉的占位图，
-        # 读完同样用「发布笔记」重置掉。
-        try:
-            state = page.evaluate(_PUBLISH_STATE_JS) or {}
-        except Exception:
-            state = {}
-        empty_draft = not state.get('title') and not state.get('body')
-        images = int(state.get('images') or 0)
-        if empty_draft and images <= 1:
-            if not images:
-                try:
-                    from xhs.publish import _wait_for_upload_complete
-                    placeholder = _placeholder_image()
-                    if placeholder:
-                        page.set_file_input(".upload-input", [placeholder])
-                        _wait_for_upload_complete(page, 1)
-                except Exception:
-                    pass
-            opened_temp = True
+    # A user may have repurposed this background tab. Never reset a pre-existing draft.
+    if not re.fullmatch(r'https://www\.xiaohongshu\.com/explore/?(?:[?#].*)?',url or ''):
+        raise ValueError('原后台页已变化，请先保存草稿并关闭该工作页，未执行复位')
+    _open_temp_publish_page(page)
+    opened_temp = True
+    previews=(skill_dir/'scripts/xhs/image_previews.js').read_text(encoding='utf-8')
+    original_refs=page.evaluate(previews)
+    if not isinstance(original_refs,list) or len(original_refs)!=1 or not original_refs[0]:
+        raise ValueError('未确认临时页面的唯一预览，已停止复位')
 
     result = {
         'templates': [],
@@ -545,6 +530,10 @@ def read_resources(skill_dir):
         message = '未找到合集入口；保留上次成功缓存，可手动输入合集名称'
         result['status']['albums']['message'] = message
         result['errors'].append(message)
+    final=page.evaluate(_PUBLISH_STATE_JS)
+    if (not isinstance(final,dict) or final.get('title') or final.get('body') or final.get('images')!=1
+            or page.evaluate(previews)!=original_refs):
+        raise ValueError('临时页面内容有变化，已保留原页，未执行复位')
     _restore_page(page, url, opened_temp)
     result['status']['temp_page'] = opened_temp
     return result

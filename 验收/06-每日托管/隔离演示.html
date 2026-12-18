@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file: 'unsafe-inline'; style-src file: 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>每日托管 · 本地交互演示</title>
+<link rel="stylesheet" href="../../app/static/automation.css">
+<link rel="stylesheet" href="../../app/static/distribution.css">
+<style>
+*{box-sizing:border-box} body{margin:0;background:#f5f6f9;color:#242b38;font:14px/1.6 system-ui;--accent:#c62f47}
+header.notice{position:sticky;z-index:5;top:0;padding:12px 24px;text-align:center;background:#ffedc8;color:#643c00}
+#pageAutomation>div:not(#autoFeedback){display:none}
+#autoRuntime{scroll-margin:80px} #dailyDistribution{background:white;border-radius:16px}
+button{border:1px solid #dfe3e8;border-radius:8px;padding:8px 12px;background:white;cursor:pointer}
+button.primary{background:var(--accent);color:white}button:disabled{opacity:.55;cursor:default}
+</style>
+<header class="notice"><strong>离线演示</strong>　所有账号、目录和开关均为模拟。仅演示配置，刷新即重置，不会发布或注册服务。</header>
+<div hidden><section id="pageSettings"></section><section id="pageProfile"></section><button id="automationAlertBtn"></button></div>
+<main id="pageAutomation"></main>
+<script>
+'use strict';
+const state={activeProfile:'演示账号',accounts:[]}, platformWorkspace={getSettings:()=>({})};
+const currentPayload=()=>({}),log=()=>{},showView=()=>{};
+const escapeHtml=value=>{const span=document.createElement('span');span.textContent=String(value);return span.innerHTML;};
+const plans=[],windows=['上午 10:00-11:00','午后 15:00-15:50','晚上 20:00-21:00'];
+const runtime={supported:true,pid:'模拟',login_start:false,loaded:false,prevent_sleep:false};
+const snapshot={profile_dir:state.activeProfile,plan:{config:{styles:[]}},alerts:[],jobs:[],notifications:{},common_windows:windows};
+async function api(url,body){
+  if(url==='/api/notifications/options')return {sounds:[],voices:[],runtime};
+  if(url.startsWith('/api/automation?'))return snapshot;
+  if(url==='/api/automation/runtime'){
+    Object.assign(runtime,{login_start:body.login_start,loaded:body.login_start,prevent_sleep:body.prevent_sleep});
+    return {...snapshot,runtime};
+  }
+  throw Error('演示仅支持计划和后台选项');
+}
+window.fetch=async (url,options={})=>{
+  const reply=data=>({ok:true,json:async()=>structuredClone(data)});
+  if(url.startsWith('/api/distribution?'))return reply({plans,batches:[],vision:{},personas:{},schedule_windows:windows,
+    albums:{official:null,manual:[]},templates:[],scheduler:{running:false},
+    hosted_template:{title:'27届艺考生 × {客户名}',content:'一路顺风',tags:['艺考照','27届艺考照','北京艺考照','艺考妆造','艺考证件照']}});
+  if(url==='/api/choose-folder')return reply({path:'/演示目录/合成素材'});
+  if(url==='/api/distribution/plan-preview')return reply({preview:{local_only:true,message:'此演示只展示计划配置。图片加工与三端预约见离线演练日志。'}});
+  const action=url.split('/').pop();
+  if(!['plan-save','plan-enable','plan-archive'].includes(action))throw Error('演示已阻止该操作');
+  const body=JSON.parse(options.body), c=body.config;
+  let plan=plans.find(p=>p.plan_id===body.plan_id);
+  if(action==='plan-save'){
+    if(!c.root_path)throw Error('请先选择模拟目录');
+    if(!plan){plan={plan_id:'demo-'+(1+plans.length),version:0};plans.push(plan);}
+    plan.name=body.name;
+    plan.config={...c,enabled:false,account_names:{xhs:'合成甲',douyin:'合成乙',channels:'合成丙'}};
+  }else if(action==='plan-enable'){
+    const n=plans.reduce((a,p)=>a+(p.config.enabled?p.config.daily_count:0),0);
+    if(body.enabled&&n+plan.config.daily_count>3)throw Error('演示账号每天最多 3 组');
+    plan.config.enabled=body.enabled;
+  }else plan.archived=true;
+  plan.version++;
+  return reply({plan});
+};
+</script>
+<script src="../../app/static/automation.js"></script>
+<script src="../../app/static/distribution.js"></script>
+<script>window.loadAutomation();</script>
+</html>

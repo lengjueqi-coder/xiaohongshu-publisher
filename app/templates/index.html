@@ -4,9 +4,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>小红书发布助手</title>
-    <link rel="stylesheet" href="/static/platforms.css?v=2026.12.14.3" />
-    <link rel="stylesheet" href="/static/styles.css?v=2026.12.14.3" />
-    <link rel="stylesheet" href="/static/automation.css?v=2026.12.14.3-common-windows" />
+    <link rel="stylesheet" href="/static/platforms.css?v=2026.12.18.1" />
+    <link rel="stylesheet" href="/static/styles.css?v=2026.12.18.1" />
+    <link rel="stylesheet" href="/static/automation.css?v=2026.12.18.1" />
   </head>
   <body>
     <header class="workspace-header">
@@ -134,6 +134,7 @@
 
           <!-- 批量发布设置（选择批量发布后展开） -->
           <div id="planBar" class="plan-bar" hidden>
+            <div class="dist-actions"><span>小红书图文队列</span><button type="button" class="ghost" id="openFolderBatch">图文或视频多平台批量（最多 15 组）</button></div>
             <div class="plan-folder-row">
               <span class="plan-folder-label">素材文件夹</span>
               <input id="batchFolderPath" class="batch-folder-input" readonly placeholder="点击右侧选择批量素材文件夹" />
@@ -148,6 +149,7 @@
               <label class="plan-item plan-count">每天
                 <input id="dailyLimit" type="number" min="1" max="5" value="3" /> 条
               </label>
+              <label class="plan-item">选材（与单发共用）<select id="batchFolderOrder"><option value="sequential">按文件夹顺序</option><option value="latest">最新未发布优先</option></select></label>
               <label class="plan-item plan-ai-copy"><input type="checkbox" id="batchAiCopyChk" checked /> AI 文案</label>
               <span class="plan-calc">预计 <b id="planDays">5</b> 天 · 已确认 <b id="planProgress">0</b>/<b id="planTotalView">15</b> 条</span>
               <div class="plan-actions">
@@ -169,6 +171,7 @@
 
           <!-- 自动托管面板（选择自动托管后展开） -->
           <div id="hostPanel" class="host-panel" hidden>
+            <div class="dist-actions"><span>小红书图文专属计划</span><button type="button" class="ghost" id="openFolderPlans">精修、花絮和成片多平台托管</button></div>
             <div class="host-status-card">
               <div class="host-status-main">
                 <span id="hostStateBadge" class="host-badge host-paused">已暂停</span>
@@ -185,12 +188,11 @@
             </div>
             <div class="host-grid">
               <label class="host-wide">素材根目录<div class="host-row"><input id="host_root_path" placeholder="选择大文件夹，支持年份 / 月份 / 子文件夹" /><button id="hostChooseRoot" type="button">选择文件夹</button></div></label>
-              <label>选材规则<select id="host_folder_order"><option value="sequential">按文件夹顺序（从早到晚）</option><option value="latest">优先最新加入且没发过的</option></select></label>
+              <label>托管选材顺序<select id="host_selection"><option value="ordered">按文件夹和文件顺序</option><option value="latest">最新素材优先</option></select></label>
               <label>运行方式<select id="host_mode"><option value="automatic">全自动制作并提交</option><option value="review">自动制作，先人工审核</option></select></label>
               <label>每天发布数量<input id="host_daily_count" type="number" min="1" max="2" /></label>
               <label>发布时间段<select id="host_window_mode"><option value="random">随机一个常用时间段</option><option value="fixed">固定一个常用时间段</option></select></label>
               <label id="hostFixedLabel">固定时间段<select id="host_fixed_window"></select></label>
-              <label>选图顺序<select id="host_selection"><option value="ordered">按文件夹自然顺序（第一个、第二个…）</option><option value="random">从当前子文件夹随机</option></select></label>
               <label>文案来源<select id="host_copy_mode"><option value="local">内置文案风格</option><option value="ai">AI 生成</option><option value="library">配套文案库</option><option value="manual">我自己写（空白草稿）</option></select></label>
               <label>最少选几张<input id="host_min_images" type="number" min="1" max="18" /></label>
               <label>最多选几张<input id="host_max_images" type="number" min="1" max="18" /></label>
@@ -199,7 +201,8 @@
               <label>地点<input id="host_location" placeholder="留空不设置" /></label>
             </div>
             <div id="hostFolderPreview" class="folder-preview is-empty"></div>
-            <div class="host-note">每个直接放图的子文件夹默认只用一次；素材按文件夹自然顺序依次发布。Mac 需保持开机联网、素材磁盘可用。单发 / 批量发布与自动托管互不冲突，已发过的文件夹会被自动跳过。</div>
+            <div class="host-note">托管选材顺序单独保存，同时决定文件夹和图片的顺序。每个直接放图的子文件夹默认只用一次，已发过的文件夹会自动跳过。Mac 需保持开机联网、素材磁盘可用。</div>
+            <p id="hostMigration" class="host-note" role="status" hidden></p>
             <div class="host-actions">
               <button id="hostSave" class="primary" type="button">保存规则</button>
               <button id="hostEnable" class="primary" type="button">启用计划</button>
@@ -216,6 +219,7 @@
               <div class="video-icon">🎬</div>
               <h2>视频与多平台分发</h2>
               <p id="xhsVideoName">尚未选择视频</p><button type="button" class="primary" onclick="window.platformWorkspace.chooseXhsVideo()">选择视频</button>
+              <label class="inline-field grow"><span>或直接粘贴视频路径</span><input id="xhsVideoPath" placeholder="/…/客户/成片.mp4" /></label>
             </div>
           </div>
 
@@ -250,7 +254,7 @@
                   选择素材文件夹
                 </button>
                 <label class="folder-order-field" title="决定软件从大文件夹里先挑哪一组素材">
-                  <span>选材规则</span>
+                  <span>选材规则（与批量共用）</span>
                   <select id="folderOrderSelect">
                     <option value="sequential">按文件夹顺序（从早到晚）</option>
                     <option value="latest">优先最新加入且没发过的</option>
@@ -294,11 +298,11 @@
               </div>
               <div class="fixed-template-panel" id="fixedTemplatePanel" hidden>
                 <label class="fixed-template-field"><span>标题前缀</span><input id="fixedTitlePrefix" maxlength="20" placeholder="27届艺考生" /></label>
-                <label class="fixed-template-field"><span>正文</span><input id="fixedContent" maxlength="200" placeholder="艺路顺风" /></label>
+                <label class="fixed-template-field"><span>正文</span><input id="fixedContent" maxlength="40" placeholder="一路顺风" /></label>
                 <label class="fixed-template-field wide"><span>固定话题（逗号分隔）</span><input id="fixedTags" placeholder="艺考照, 艺考证件照" /></label>
                 <div class="fixed-template-preview">
                   <span class="muted">标题会写成</span>
-                  <code id="fixedTitlePreview">27届艺考生×文件夹名</code>
+                  <code id="fixedTitlePreview">27届艺考生 × 文件夹名</code>
                   <button id="saveFixedTemplateBtn" class="mini-text ghost" type="button">保存模板</button>
                   <span id="fixedTemplateStatus" class="muted" role="status"></span>
                 </div>
@@ -779,6 +783,12 @@
 
       <!-- ========== 右栏：封面 / 水印 / LOGO / 拼图 ========== -->
       <aside class="right-panel" id="rightPanel">
+        <section class="video-cover-panel" aria-live="polite">
+          <h2>成片封面</h2>
+          <img id="xhsVideoCover" alt="独立视频封面" hidden />
+          <p id="xhsVideoCoverStatus">选择成片后核对独立封面</p>
+          <p>成片直接使用，不再叠加水印、Logo 或拼图。</p>
+        </section>
         <div class="right-tabs">
           <button class="right-tab active" data-rtab="cover" type="button">封面效果预览</button>
           <button class="right-tab" data-rtab="watermark" type="button">水印预览</button>
@@ -837,7 +847,7 @@
         <div class="right-controls" data-rc="watermark" style="display:none">
           <label class="mini-field">
             <span>水印文字（自动生成斜45°网格虚线水印）</span>
-            <input type="text" id="watermarkTextInput" placeholder="输入水印文字，如：摄影师唐唐" />
+            <input type="text" id="watermarkTextInput" placeholder="输入水印文字，如：摄影师示例" />
           </label>
           <label class="mini-field">
             <span>网格密度 <b id="watermarkScaleVal">120%</b></span>
@@ -846,6 +856,10 @@
           <label class="mini-field">
             <span>透明度 <b id="watermarkOpacityVal">40%</b></span>
             <input type="range" id="watermarkOpacity" min="1" max="100" value="40" />
+          </label>
+          <label class="mini-field">
+            <span>托管拼图阈值：原图达到这个张数时，分发和每日计划先做一张 2×2 拼图放在最前（0 为关闭，最少按 4 张）</span>
+            <input type="number" id="collageThreshold" min="0" max="18" step="1" value="4" />
           </label>
           <label class="check-line small"><input type="checkbox" id="watermarkSaveChk" /> 保存到本地（原名-logo水印 文件夹）</label>
         </div>
@@ -961,44 +975,33 @@
 
     <dialog id="publishVerifyDialog" class="template-dialog account-mismatch-dialog">
       <div class="template-dialog-head"><h2>自动提交被拦下了</h2></div>
-      <p class="muted">内容已经填进小红书发布页，但提交前核对发现下面这些地方和你要发的不一样，所以软件没有替你点发布：</p>
+      <p class="muted">提交前核对未通过，或尚未收到平台确认。请查看下方原因。</p>
       <pre id="publishVerifyIssues" class="verify-issues"></pre>
-      <p class="muted">差异你可以忽略：点「忽略差异，直接发布」软件就替你点发布；也可以点「我自己去点发布」留着页面自己动手。不想发就点「放弃这条」。</p>
+      <p class="muted">请先核对官方页面、定时和笔记管理。结果未明前不要重复提交。</p>
       <div class="dialog-actions">
         <button id="publishVerifyDiscard" class="ghost" type="button">放弃这条</button>
-        <button id="publishVerifyManual" class="ghost" type="button">我自己去点发布</button>
-        <button id="publishVerifyIgnore" class="primary" type="button">忽略差异，直接发布</button>
+        <button id="publishVerifyManual" class="ghost" type="button">保留记录，先核对</button>
       </div>
     </dialog>
 
     <dialog id="accountLoginDialog" class="template-dialog account-mismatch-dialog">
-      <div class="template-dialog-head"><h2>登录或切换小红书账号</h2></div>
-      <p class="muted">请到刚打开的小红书官方页面里：① 点右上角头像 → 退出登录；② 再登录你要用的账号。登录成功后软件会自动识别并更新，不需要再点刷新。</p>
+      <div class="template-dialog-head"><h2>登录并核对小红书账号</h2></div>
+      <p class="muted">请在刚打开的官方页面登录工作室原账号。首次连接会记录账号 ID，已有绑定不会被其他账号替换。</p>
       <p id="accountLoginStatus" class="muted" role="status">正在打开小红书页面…</p>
       <div class="dialog-actions">
         <button id="accountLoginCancel" class="ghost" type="button">停止检测</button>
       </div>
     </dialog>
 
-    <dialog id="accountMismatchDialog" class="template-dialog account-mismatch-dialog">
-      <div class="template-dialog-head"><h2>浏览器账号和软件记录不一致</h2></div>
-      <p id="accountMismatchText" class="muted"></p>
-      <label class="account-mismatch-snooze"><input type="checkbox" id="accountMismatchSnooze" /> 24 小时内不再提示（这段时间自动按浏览器里的账号同步）</label>
-      <div class="dialog-actions">
-        <button id="accountMismatchCancel" class="ghost" type="button">保留软件记录</button>
-        <button id="accountMismatchOk" class="primary" type="button">同步为浏览器里的账号</button>
-      </div>
-    </dialog>
+    <div id="runLog" class="run-log">等待操作（本机候选 2026.12.18.1，现场待验）。</div>
 
-    <div id="runLog" class="run-log">等待操作（版本 2026.12.14.3）。</div>
-
-    <script src="/static/app.js?v=2026.12.14.3"></script>
-    <script src="/static/platforms.js?v=2026.12.14.3"></script>
-    <script src="/static/automation.js?v=2026.12.14.3"></script>
-    <script src="/static/hosting.js?v=2026.12.14.3"></script>
-    <link rel="stylesheet" href="/static/distribution.css?v=2026.12.14.3" />
-    <link rel="stylesheet" href="/static/status.css?v=2026.12.14.3" />
-    <script src="/static/distribution.js?v=2026.12.14.3"></script>
-    <script src="/static/status.js?v=2026.12.14.3"></script>
+    <script src="/static/app.js?v=2026.12.18.1"></script>
+    <script src="/static/platforms.js?v=2026.12.18.1"></script>
+    <script src="/static/automation.js?v=2026.12.18.1"></script>
+    <script src="/static/hosting.js?v=2026.12.18.1"></script>
+    <link rel="stylesheet" href="/static/distribution.css?v=2026.12.18.1" />
+    <link rel="stylesheet" href="/static/status.css?v=2026.12.18.1" />
+    <script src="/static/distribution.js?v=2026.12.18.1"></script>
+    <script src="/static/status.js?v=2026.12.18.1"></script>
   </body>
 </html>

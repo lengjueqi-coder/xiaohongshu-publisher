@@ -13,12 +13,90 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from platform_bridge import Page, URLS, background_session, rpc, tabs
 import browser_profiles
+import material_catalog
+from account_identity import account_pages
+from publishing_policy import schedule_minute
+import publish_guard
+import receipt_policy as receipts
 
 NAMES={'douyin':'抖音','channels':'视频号'}
+LOGIN_TTL = 60
+LOGIN_HINTS = {
+    'saved': '仅保存了账号，点击“核对登录”读取官方页面。',
+    'unbound': '请先在该工作室的 Chrome 资料中登录并连接官方账号。',
+    'unpaired': '请先连接该工作室原来的 Chrome 用户资料。',
+    'offline': '请打开该工作室的 Chrome 用户资料，检查扩展连接后再核对。',
+    'wrong_profile': 'Chrome 资料与原绑定不一致，请切回原资料后重新连接。',
+    'missing': '未打开官方页面，请在该工作室的 Chrome 资料中打开后台再核对。',
+    'closed': '原标签页已失效。请在原 Chrome 资料中打开官方后台，登录原账号后再核对。',
+    'ambiguous': '有多个候选页面。请先保存草稿，只保留原账号的一个官方页面再核对。',
+    'login': '登录已过期或尚未登录。请在官方页登录原账号后再核对。',
+    'verification': '官方页面要求本人验证，请在 Chrome 中完成后再核对。',
+    'changed': '官方账号 ID 与原账号不同，未更换绑定。请切回原账号再核对。',
+    'unreadable': '未读到稳定账号 ID。请确认账号权限并等待官方页面加载完成后再核对。',
+    'busy': '服务正忙，未核对登录。请等当前操作结束后重试。',
+    'expired': '上次核实结果已过期，请重新核对登录。',
+    'reload': '扩展缺少只读标签列表功能，请在原 Chrome 资料中更新并重新加载 XHS Bridge。',
+    'verified': '官方账号 ID 与原账号一致。',
+}
+
+
+def login_state(snapshot, expected):
+    if not isinstance(snapshot, dict):
+        return 'unreadable'
+    url = (snapshot.get('url') or '').lower()
+    notices = ' '.join(str(e) for e in snapshot.get('errors') or [])
+    if 'login' in url or snapshot.get('logged_in') is False or re.search('登录失效|请先登录|扫码登录|登录已过期', notices):
+        return 'login'
+    if snapshot.get('conflict'):
+        return 'changed'
+    if snapshot.get('risky') or re.search('安全验证|验证码|人机验证', notices):
+        return 'verification'
+    actual = snapshot.get('account_id', snapshot.get('user_id'))
+    if not isinstance(actual, str) or not re.fullmatch(r'[A-Za-z0-9_.@-]{1,160}',actual) or actual=='0' or not isinstance(expected, str) or not expected.strip():
+        return 'unreadable'
+    return 'verified' if actual == expected else 'changed'
+
+
+def login_error(error):
+    message = str(error).lower()
+    if any(text in message for text in ('no tab', 'invalid tab', 'tab not found', '标签页已', '标签已')):
+        return 'closed'
+    if '重新加载' in message or '重载' in message:
+        return 'reload'
+    if isinstance(error, TimeoutError) or re.search('超时|正忙|忙碌|timed? ?out|busy', message):
+        return 'busy'
+    category = publish_guard.classify(message)
+    return category if category in ('login', 'verification') else 'unreadable'
+
+
 TZ=ZoneInfo('Asia/Shanghai')
+_WORK_TAB_LOCKS={}
+_WORK_TAB_LOCKS_GUARD=threading.Lock()
+
+
+def work_tab_lock(key):
+    """同一账号、同一平台的标签发现/创建必须串行。"""
+    with _WORK_TAB_LOCKS_GUARD:
+        return _WORK_TAB_LOCKS.setdefault(key, threading.Lock())
+
+
+def work_tab_kind(platform, url):
+    """这个官方标签是发布页还是作品管理页；其他页面（用户自己的）返回空。"""
+    from urllib.parse import urlsplit
+    path = urlsplit(url or '').path
+    if platform == 'douyin':
+        if path.startswith('/creator-micro/content/manage'): return 'manage'
+        if path.startswith('/creator-micro/content/'): return 'publish'
+        return ''
+    if platform == 'channels' and path.startswith('/platform/post/'):
+        # 发布页是 create / finderNewLifeCreate，作品管理是 list / finderNewLifePostList。
+        return 'manage' if path.rstrip('/').rsplit('/', 1)[-1].lower().endswith('list') else 'publish'
+    return ''
 DECLARATIONS={
  'douyin':['无需添加自主声明','内容由AI生成','内容为个人观点或见解','内容为转载信息','内容含营销推广信息','虚构演绎，仅供娱乐'],
  'channels':['无需标注','含AI生成内容','内容为虚构剧情，仅供娱乐','个人观点，仅供参考','内容包含营销广告','内容为自行拍摄','内容为转载'],
@@ -71,7 +149,7 @@ def validate(payload, now=None, *, defer_size=False):
     tags=d.get('tags',[])
     if not isinstance(tags,list) or any(not isinstance(t,str) or not t or t!=t.strip() or re.search(r'[\s#@]',t) for t in tags):raise ValueError('话题请逐个填写，不带空格、# 或 @')
     if len(tags)!=len(set(tags)):raise ValueError('话题重复，请先去重')
-    if len(tags)+(1 if d.get('activity') and d['activity']!='不参与活动' else 0)>5 and platform=='douyin':raise ValueError('抖音话题最多 5 个')
+    if len(tags)+(1 if d.get('activity') and d['activity']!='不参与活动' else 0)>5 and platform=='douyin':raise ValueError('抖音官方限制每条作品最多 5 个话题（小红书可填 10 个），请减少抖音话题后再同步')
     if len(tags)>10:raise ValueError('每条内容最多填写 10 个话题')
     full=content+''.join(' #'+t for t in tags)
     if len(full)>1000:raise ValueError('正文与话题合计不能超过 1000 个字符，软件不会自动截断')
@@ -101,6 +179,10 @@ def validate(payload, now=None, *, defer_size=False):
         if not isinstance(raw,str):raise ValueError('素材路径无效')
         f=Path(raw).expanduser().resolve()
         if not f.is_file() or f.suffix.lower() not in allowed:raise ValueError('素材不存在或类型不支持：'+f.name)
+        if media=='video' and not material_catalog.remaining_targets(f,[platform]):
+            raise ValueError(NAMES[platform]+' 成片目录已有已发布标记，请先核对发布记录')
+        if media=='image' and material_catalog.is_video_cover(f):
+            raise ValueError('成片的独立封面不能作为图文发布，请重新选择图片')
         if not 0<f.stat().st_size<=max_bytes:
             # 小红书同组分发会先压缩再上传，这里不拦原始大图；压缩后的成品会在入队时再校验。
             if not defer_size:raise ValueError('素材大小不符合平台要求：'+f.name)
@@ -122,7 +204,7 @@ def validate(payload, now=None, *, defer_size=False):
     if mode not in ('immediate','scheduled'):raise ValueError('发布方式无效')
     if mode=='scheduled' and platform=='douyin' and d.get('visibility','public')!='public':raise ValueError('抖音选择定时会恢复为公开；私密或好友可见请使用立即发布')
     if mode=='scheduled':
-        try:when=datetime.strptime(d.get('schedule_time','').replace('T',' '),'%Y-%m-%d %H:%M').replace(tzinfo=TZ)
+        try:when=datetime.strptime(schedule_minute(d.get('schedule_time')),'%Y-%m-%d %H:%M').replace(tzinfo=TZ)
         except ValueError:raise ValueError('定时请填写北京时间，精确到分钟') from None
         current=now or datetime.now(TZ)
         if not current+timedelta(hours=2)<=when<=current+timedelta(days=14):raise ValueError('定时请选择北京时间 2 小时后、14 天内；上传后会再次校验')
@@ -139,6 +221,27 @@ def submit_ready(snapshot):
         str(b.get('text') or '').strip() in ('发布', '立即发布', '发表') and not b.get('disabled')
         for b in snapshot.get('buttons') or []
     )
+
+
+def wait_submit_ready(page, platform, timeout=None):
+    """等官方“发布/发表”按钮变亮再提交：视频还在转码时按钮是灰的，不能当提交失败。"""
+    labels = ('发布', '立即发布') if platform == 'douyin' else ('发表',)
+    label = labels[0]
+    end = time.monotonic() + (timeout or (1200 if platform == 'channels' else 300))
+    while time.monotonic() < end:
+        snapshot = page.snapshot()
+        if 'login' in (snapshot.get('url') or '').lower() or snapshot.get('logged_in') is False:
+            raise ValueError(LOGIN_HINTS['login'])
+        if snapshot.get('risky'):
+            raise ValueError('官方要求本人安全验证（' + NAMES[platform] + '），本次没有提交，请先在 Chrome 完成验证')
+        buttons = snapshot.get('buttons') or []
+        if 'buttons' not in snapshot: return snapshot
+        if not buttons: raise ValueError('未能确认官方提交按钮，已停止，请核对发布页')
+        button = next((b for b in buttons if str(b.get('text') or '').strip() in labels), None)
+        if button and not button.get('disabled'):
+            return snapshot
+        time.sleep(2)
+    raise ValueError(NAMES[platform] + '的“' + label + '”按钮一直不可用（视频可能仍在转码），本次没有点击提交，稍后重新核对即可')
 
 
 def compare(payload, snapshot, expected_media=None):
@@ -187,8 +290,14 @@ def compare(payload, snapshot, expected_media=None):
         check('平台附加分发','不同时发布',next((x for x in radio if x in ['不同时发布','同时发布到']),None))
     scheduled=payload.get('publish_mode')=='scheduled'
     selected=('定时发布' if scheduled else '立即发布') if p=='douyin' else ('定时' if scheduled else '不定时')
-    check('发布方式',True,selected in radio)
-    if scheduled:check('北京时间',payload['schedule_time'],f.get('schedule_time'))
+    modes = ('定时发布','立即发布') if p=='douyin' else ('定时','不定时')
+    check('发布方式',[selected],[item for item in radio if item in modes])
+    if scheduled:
+        try:
+            actual = schedule_minute(f.get('schedule_time'))
+        except ValueError:
+            actual = None
+        check('北京时间',schedule_minute(payload.get('schedule_time')),actual)
     for key,label in [('location','位置'),('collection','合集'),('activity','活动'),('music','音乐'),('hotspot','热点')]:
         if key in payload and payload[key]!='':check(label,payload[key],f.get(key))
     check('官方错误提示',[],snapshot.get('errors',[]))
@@ -211,14 +320,34 @@ def apply_cover(page, d):
     current=page.dom('cover_state') or {}
     if native and native==current.get('src'):return
     page.background_input()
-    page.dom('open_cover_editor')
-    for _ in range(40):
-        time.sleep(.25)
-        if page.dom('cover_editor_ready'):break
-    else:raise ValueError('封面编辑弹窗没有打开，已停止，不会用默认帧顶替')
-    expr=("document.querySelector('wujie-app').shadowRoot.querySelector('.edit-cover-dialog input[type=file]')"
-          if d['platform']=='channels' else
-          'document.querySelector(\'.dy-creator-content-modal input[type=file][accept*="image"]\')')
+    if not page.dom('cover_editor_ready'):
+        # 上一次失败可能把弹窗留在页面上，已开着就直接用，不再重复点开。
+        page.dom('open_cover_editor')
+        for _ in range(40):
+            time.sleep(.25)
+            if page.dom('cover_editor_ready'):break
+        else:raise ValueError('封面编辑弹窗没有打开，已停止，不会用默认帧顶替')
+    if d['platform']=='channels':
+        expr="document.querySelector('wujie-app').shadowRoot.querySelector('.edit-cover-dialog input[type=file]')"
+    else:
+        # 弹窗里有 4 个 file input：前两个属“AI 生成参考图”，后两个才是封面上传框。
+        # 以前按 accept 取第一个，文件塞进了 AI 参考图框，封面始终没换上去。
+        expr="""(() => {
+            const modal=document.querySelector('.dy-creator-content-modal');
+            if(!modal)throw Error('抖音封面弹窗不在页面上');
+            const inputs=[...modal.querySelectorAll('input[type=file]')];
+            const hit=inputs.find((el)=>{
+                let p=el.parentElement;
+                for(let k=0;k<5&&p;k++,p=p.parentElement){
+                    const t=(p.innerText||'');
+                    if(t.includes('点击上传文件或拖拽'))return true;
+                    if(t.includes('生成参考图'))return false;
+                }
+                return false;
+            });
+            if(!hit)throw Error('没有找到封面上传框');
+            return hit;
+        })()"""
     page.call('files',expression=expr,files=[d['cover']])
     if d['platform']=='channels':
         for _ in range(120):
@@ -226,7 +355,16 @@ def apply_cover(page, d):
             if page.dom('cover_upload_ready'):break
         else:raise ValueError('封面图片没有进入官方裁剪框，已停止，不会用默认帧顶替')
     else:
-        time.sleep(6)
+        # 封面图进入裁剪框后才点“完成”，不再用固定 sleep 赌时序。
+        for _ in range(60):
+            time.sleep(.25)
+            ready=page.call('evaluate',expression="""(() => {
+                const modal=document.querySelector('.dy-creator-content-modal');
+                if(!modal)return false;
+                return [...modal.querySelectorAll('img,canvas')].some((e)=>e.getClientRects().length>0);
+            })()""")
+            if ready:break
+        else:raise ValueError('抖音封面图没有进入裁剪框，已停止，不会用默认帧顶替')
     if d['platform']=='douyin':
         confirmed=page.call('evaluate',expression="""(() => {
             const modal=document.querySelector('.dy-creator-content-modal');
@@ -250,10 +388,14 @@ def apply_cover(page, d):
     for _ in range(80):
         time.sleep(.25)
         after=page.dom('cover_state') or {}
+        # 抖音：弹窗必须关掉，且封面缩略图换成新图，两条都满足才算真设置成功。
+        closed=d['platform']!='douyin' or not page.dom('cover_editor_ready')
         if d['platform']=='channels':
             evidence=str(page.dom('cover_toast') or '')
             if '封面已更新' in evidence or (after.get('src') and after.get('src')!=current.get('src')):break
-        elif after.get('src') and after.get('src')!=current.get('src'):break
+        elif closed and after.get('src') and after.get('src')!=current.get('src'):break
+    if d['platform']=='douyin' and page.dom('cover_editor_ready'):
+        raise ValueError('封面弹窗点“完成”后没有关闭，已停止')
     if not after.get('src') or after.get('src')==current.get('src'):
         raise ValueError('封面回读失败：官方页面没有换成独立封面，已停止')
     d['native_cover']={**after,'evidence':evidence}
@@ -300,7 +442,12 @@ class Publisher:
 
     def _tabs(self):
         client = self._client()
-        return tabs(client) if client else tabs()
+        if self.profile() and not client:
+            return []
+        # No fallback to the tabs of a different, unpaired Chrome profile.
+        if not client:
+            return tabs()
+        return [tab for tab in tabs(client) if tab.get('client_id') == client]
 
     def _upload_key(self, platform, tab):
         # IDs can be reused after a restart or belong to another account group.
@@ -319,8 +466,15 @@ class Publisher:
             with self.app.db_connection() as db:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('CREATE TABLE IF NOT EXISTS platform_bindings (platform TEXT PRIMARY KEY, binding TEXT NOT NULL)')
+                db.execute('''CREATE TABLE IF NOT EXISTS platform_login_checks (
+                    profile TEXT NOT NULL, platform TEXT NOT NULL, binding_key TEXT NOT NULL,
+                    result TEXT NOT NULL, checked_at REAL NOT NULL, recovered INTEGER NOT NULL,
+                    PRIMARY KEY(profile, platform))''')
+                if 'invalidated' not in {row[1] for row in db.execute('PRAGMA table_info(platform_login_checks)')}:
+                    db.execute('ALTER TABLE platform_login_checks ADD COLUMN invalidated INTEGER NOT NULL DEFAULT 0')
                 db.execute('CREATE TABLE IF NOT EXISTS platform_uploads (platform TEXT NOT NULL, tab_id INTEGER NOT NULL, manifest TEXT NOT NULL, PRIMARY KEY(platform,tab_id))')
                 db.execute('CREATE TABLE IF NOT EXISTS platform_attempts (fingerprint TEXT PRIMARY KEY, receipt TEXT NOT NULL, created_at REAL NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS platform_work_tabs (profile TEXT NOT NULL, platform TEXT NOT NULL, role TEXT NOT NULL, tab_id INTEGER NOT NULL, PRIMARY KEY(profile,platform,role))')
                 db.execute('CREATE TABLE IF NOT EXISTS platform_receipts (id TEXT PRIMARY KEY, platform TEXT NOT NULL, payload TEXT NOT NULL, binding TEXT NOT NULL, checks TEXT NOT NULL, media TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, message TEXT NOT NULL DEFAULT \'\')')
                 if owner and not db.execute("SELECT 1 FROM sqlite_master WHERE name='platform_profile_bindings'").fetchone():
                     # Preserve the old table for rollback. Never import it again on a different profile.
@@ -334,23 +488,38 @@ class Publisher:
                         WHERE json_valid(binding) AND json_extract(binding,'$.profile_dir') IS NULL""", (owner,))
                 for platform,tab,manifest in db.execute('SELECT platform,tab_id,manifest FROM platform_uploads'):
                     self.uploads[(platform,tab)]=json.loads(manifest)
+                # 软件在提交阶段退出时，凭证停在“提交中”：结果不明，对应平台保持停发，等本人核对。
+                publish_guard.init(db)
+                unfinished=db.execute("SELECT platform,COALESCE(json_extract(binding,'$.profile_dir'),'') FROM platform_receipts WHERE status='submitting'").fetchall()
+                for platform,owner in unfinished:
+                    if platform in publish_guard.PLATFORMS:
+                        publish_guard._write(db,owner,platform,'unknown','软件在提交阶段退出，请先到官方作品管理核对')
+                db.execute("UPDATE platform_receipts SET status='unknown',message='软件在提交阶段退出，请先核对官方作品，禁止自动重发' WHERE status='submitting'")
             self._ready=True
+
+    @staticmethod
+    def _stored_binding(db, profile, platform):
+        if profile:
+            row=db.execute('SELECT binding FROM platform_profile_bindings WHERE profile=? AND platform=?',(profile,platform)).fetchone()
+        else:
+            row=db.execute('SELECT binding FROM platform_bindings WHERE platform=?',(platform,)).fetchone()
+        if not row:
+            return None
+        binding=json.loads(row[0])
+        if binding.get('profile_dir','')!=profile or binding.get('platform')!=platform:
+            raise ValueError('账号组与平台绑定不一致，请重新连接')
+        return binding
 
     def binding(self, platform, profile=None):
         self.init()
         profile = profile or self.profile()
         with self.app.db_connection() as db:
-            if profile:
-                row=db.execute('SELECT binding FROM platform_profile_bindings WHERE profile=? AND platform=?',(profile,platform)).fetchone()
-            else:
-                row=db.execute('SELECT binding FROM platform_bindings WHERE platform=?',(platform,)).fetchone()
-        if not row:raise ValueError('请先连接'+NAMES.get(platform,platform)+'官方页面')
-        binding=json.loads(row[0])
-        if binding.get('profile_dir','')!=profile or binding.get('platform')!=platform:
-            raise ValueError('账号组与平台绑定不一致，请重新连接')
+            binding = self._stored_binding(db, profile, platform)
+        if not binding:raise ValueError('请先连接'+NAMES.get(platform,platform)+'官方页面')
         client=self._client(profile)
+        if profile and not client:raise ValueError(LOGIN_HINTS['unpaired'])
         if client and client!=binding.get('client_id'):
-            raise ValueError('当前 Chrome 资料与'+NAMES[platform]+'连接不一致，请重新连接该平台')
+            raise ValueError(LOGIN_HINTS['wrong_profile'])
         return binding
 
     def _save_binding(self, db, binding):
@@ -362,19 +531,23 @@ class Publisher:
             db.execute('INSERT OR REPLACE INTO platform_bindings VALUES (?,?)',
                        (binding['platform'],json.dumps(binding)))
 
-    def bind(self, request):
+    def bind(self, request, *, interactive=False):
         platform=request.get('platform'); client=request.get('client_id'); tab=request.get('tab_id')
         if platform not in URLS:raise ValueError('平台无效')
         profile=self.profile()
+        if profile and (not client or client != self._client(profile)):
+            raise ValueError(LOGIN_HINTS['wrong_profile'])
         available=self._tabs()
         if not any(t['id']==tab and t['client_id']==client and t['platform']==platform for t in available):raise ValueError('所选官方标签页已失效，请刷新列表')
         binding={'platform':platform,'client_id':client,'tab_id':int(tab)}
         if profile:binding['profile_dir']=profile
-        p=Page(binding);snapshot=p.snapshot()
+        p=Page(binding);snapshot=p.snapshot(fresh_identity=True)
         for attempt in range(30):
+            state=login_state(snapshot, snapshot.get('account_id'))
+            if state in ('login','verification'):raise ValueError(LOGIN_HINTS[state])
             if snapshot.get('account_id') and snapshot.get('account'):break
             time.sleep(.4)
-            p=Page(binding);snapshot=p.snapshot()
+            p=Page(binding);snapshot=p.snapshot(fresh_identity=True)
         binding['account']=snapshot.get('account','')
         binding['account_id']=snapshot.get('account_id','')
         if not binding['account_id'] or not binding['account']:
@@ -390,65 +563,299 @@ class Publisher:
             raise ValueError('无法识别官方账号，请等待登录完成后重新连接')
         if request.get('expected_account_id') and binding['account_id']!=request['expected_account_id']:
             raise ValueError('新发布页的账号与已绑定账号不同，请检查 Chrome 登录账号')
-        if snapshot.get('risky') or 'login' in snapshot.get('url',''):
-            raise ValueError('请先在官方页面完成登录和验证')
+        state=login_state(snapshot, binding['account_id'])
+        if state!='verified':raise ValueError(LOGIN_HINTS[state])
+        if interactive and profile:
+            # Account discovery may take seconds. Never bind a tab replaced or moved during that read.
+            before = next(t for t in available if t['id']==tab and t['client_id']==client and t['platform']==platform)
+            available = self._tabs()
+            if not any(t['id']==tab and t['client_id']==client and t['platform']==platform and
+                       t.get('url')==before.get('url') for t in available):
+                raise ValueError(LOGIN_HINTS['closed'])
         if self.profile()!=profile or (self._client() and self._client()!=client):
             raise ValueError('账号组已切换，请重新连接')
         self.init()
         with self.app.db_connection() as db:
+            # The caller cannot override an existing ID, even by supplying a
+            # different expected_account_id. Recheck ownership inside the write.
+            db.execute('BEGIN IMMEDIATE')
+            original = self._stored_binding(db, profile, platform)
+            if (self.profile()!=profile or (profile and self._client(profile)!=client)
+                    or (interactive and profile!=self.active_profile())):
+                raise ValueError(LOGIN_HINTS['wrong_profile'])
+            if original:
+                if original.get('client_id') != client:
+                    raise ValueError(LOGIN_HINTS['wrong_profile'])
+                state = login_state(snapshot, original.get('account_id'))
+                if state != 'verified':
+                    raise ValueError(LOGIN_HINTS[state])
+                if original.get('tab_id') != tab and len({t['id'] for t in available
+                        if t['platform']==platform and t['client_id']==client}) != 1:
+                    raise ValueError(LOGIN_HINTS['ambiguous'])
             self._save_binding(db,binding)
             self._invalidate(db,platform)
+            self._record_login(db, profile, platform, digest(binding), 'verified')
         return {'binding':binding,'snapshot':public_snapshot(snapshot)}
 
     def page(self, platform):
         binding=self.binding(platform);page=Page(binding)
-        current=page.snapshot()
-        if current.get('risky'):raise ValueError('官方页面要求登录/安全验证，请在 Chrome 中处理后再继续')
-        if binding.get('account') and current.get('account') and current['account']!=binding['account']:raise ValueError('官方页面账号已经变化，请重新连接确认')
-        if not binding.get('account_id') or not current.get('account_id'):
+        current=page.snapshot(fresh_identity=True)
+        self._check_operator(binding, current)
+        return page
+
+    def _check_operator(self, binding, current):
+        platform=binding['platform']
+        if current.get('risky'):self._halt(platform,'verification','官方页面要求登录/安全验证');raise ValueError('官方页面要求登录/安全验证，请在 Chrome 中处理后再继续')
+        # 先判断是否停在登录页：登录过期时官方页面读不到账号，不能只报“身份未核实”。
+        if login_state(current,binding.get('account_id'))=='login':
+            self._halt(platform,'login','官方登录已过期');raise ValueError('官方登录已过期，请在 Chrome 扫码登录')
+        changed=binding.get('account') and current.get('account') and current['account']!=binding['account']
+        if changed or (binding.get('account_id') and current.get('account_id') and binding['account_id']!=current['account_id']):
+            self._halt(platform,'login','官方页面账号与已核验账号不一致')
+        if changed:raise ValueError('官方页面账号已经变化，请重新连接确认')
+        if login_state(current,binding.get('account_id'))=='unreadable':
             raise ValueError('账号身份未核实，请重新连接官方账号')
-        if binding['account_id']!=current['account_id']:
+        if login_state(current,binding.get('account_id'))!='verified':
             raise ValueError('官方页面账号已经变化，请重新连接确认')
         if current.get('ready') and not current.get('account'):raise ValueError('无法识别官方发布页的当前账号，请重新连接确认')
-        if 'login' in current['url']:raise ValueError('官方登录已过期，请在 Chrome 扫码登录')
-        return page
+
+    def _halt(self, platform, category, detail):
+        # 平台要求验证、登录失效或账号变化时记录停发；没有原因类别或记录失败都不影响本次报错。
+        if not category:return
+        try:publish_guard.halt(self.app,self.profile(),platform,category,detail)
+        except Exception:pass
+
+    def _saved_tab(self, platform, role):
+        try:
+            with self.app.db_connection() as db:
+                row=db.execute('SELECT tab_id FROM platform_work_tabs WHERE profile=? AND platform=? AND role=?',
+                               (self.profile() or '', platform, role)).fetchone()
+        except Exception:
+            return None
+        return int(row[0]) if row else None
+
+    def _save_tab(self, platform, role, tab_id):
+        with self.app.db_connection() as db:
+            db.execute('INSERT OR REPLACE INTO platform_work_tabs VALUES (?,?,?,?)',
+                       (self.profile() or '', platform, role, int(tab_id)))
+
+    def _forget_tab(self, platform, role, tab_id=None):
+        with self.app.db_connection() as db:
+            if tab_id is None:
+                db.execute('DELETE FROM platform_work_tabs WHERE profile=? AND platform=? AND role=?',
+                           (self.profile() or '', platform, role))
+            else:
+                db.execute('DELETE FROM platform_work_tabs WHERE profile=? AND platform=? AND role=? AND tab_id=?',
+                           (self.profile() or '', platform, role, int(tab_id)))
+
+    # 复位后先等官方页面“骨架”加载完；发布表单的编辑器要上传素材后才出现，不能拿它当加载标志。
+    # 视频号的表单渲染在 wujie-app 的 shadowRoot 里，普通 querySelector 找不到上传控件。
+    LOAD_PROBE="""(() => {const host=document.querySelector('wujie-app');
+      const roots=[document,host&&host.shadowRoot].filter(Boolean);
+      const find=s=>roots.some(r=>r.querySelector(s));
+      return {path:location.pathname,state:document.readyState,
+        file:find('input[type=file]'),
+        cards:find('[class*=creator-work-card],.post-feed-item,[class*=feed-card],.post-feed')};})()"""
+
+    def _reset(self, page, url, role='publish', timeout=45):
+        """在同一个标签里导航回官方页面，登录状态和账号都不变。"""
+        from urllib.parse import urlsplit
+        if self.profile():
+            binding=self.binding(page.platform)
+            if binding.get('client_id')!=page.client or (role=='publish' and binding.get('tab_id')!=page.tab_id):
+                raise ValueError(LOGIN_HINTS['wrong_profile'])
+            before=page.snapshot(fresh_identity=True)
+            self._check_operator(binding,before)
+            fields=before.get('fields') or {}
+            if before.get('risky') or 'login' in (before.get('url') or ''):
+                raise ValueError('官方要求登录或安全验证，请在原页面处理后重新核对')
+            if before.get('image_count') or before.get('video') or any(fields.get(k) for k in ('title','short_title','content')):
+                raise ValueError('官方页面有草稿或素材，请先在原页面确认并保留草稿，未执行复位')
+        page.call('evaluate', expression='location.replace(%s)' % json.dumps(url, ensure_ascii=False),background=True)
+        path = urlsplit(url).path
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            time.sleep(.5)
+            try: probe = page.call('evaluate', expression=self.LOAD_PROBE)
+            except RuntimeError:
+                continue
+            if not isinstance(probe, dict) or probe.get('path') != path or probe.get('state') != 'complete':
+                continue
+            if role == 'publish' and not probe.get('file'):
+                continue
+            return page.snapshot()
+        raise ValueError('官方页面没有在原来的标签里重新加载完成，请确认这个标签没有被关闭或拦截')
+
+    def _work_tab(self, platform, client, url, role, preferred=None, allow_user_tab=True):
+        """一个平台只留一个固定工作标签：先复用，实在没有才新开。"""
+        # 同一平台并发打开时只允许一个线程去发现/创建标签，避免点两下就多开一条。
+        with work_tab_lock((self.profile(), platform, client)):
+            return self._discover_work_tab(platform, client, url, role, preferred, allow_user_tab)
+
+    def _discover_work_tab(self, platform, client, url, role, preferred=None, allow_user_tab=True):
+        same=[t for t in self._tabs() if t['platform']==platform and t['client_id']==client]
+        alive={t['id'] for t in same}
+        active={t['id'] for t in same if t.get('active')}
+        # A verified work tab can disappear immediately before reset. Do not
+        # fall through to a different tab or silently replace its contents.
+        pinned = bool(preferred and self.profile() and role == 'publish')
+        choices=[]
+        if preferred: choices.append(int(preferred))
+        saved=self._saved_tab(platform,role)
+        if saved and (not self.profile() or role!='publish' or preferred): choices.append(saved)
+        if allow_user_tab and not self.profile():
+            # 用户自己已经开着同一种官方页面时优先接管，不再另开新标签。
+            choices.extend(t['id'] for t in same if work_tab_kind(platform,t.get('url'))==role)
+        for tab_id in dict.fromkeys(choices):
+            if tab_id not in alive:
+                if pinned:raise ValueError(LOGIN_HINTS['closed'])
+                # 记录过的标签已经关掉：清掉记录，继续找下一个可用标签。
+                self._forget_tab(platform,role,tab_id)
+                continue
+            if tab_id in active:
+                if pinned:
+                    raise ValueError('正在查看官方工作页，后台操作已暂停。请切到其他标签后重新核对')
+                continue
+            page=Page({'platform':platform,'client_id':client,'tab_id':tab_id})
+            try: snapshot=self._reset(page,url,role=role)
+            except RuntimeError as exc:
+                if pinned:raise ValueError(LOGIN_HINTS[login_error(exc)]) from exc
+                # 错误页或已失效的标签不再使用，也不会被当成固定工作标签。
+                self._forget_tab(platform,role,tab_id)
+                continue
+            if tab_id!=(preferred or 0): self._save_tab(platform,role,tab_id)
+            return page,snapshot,tab_id
+        opened=rpc(client,platform,'open_background',url=url);time.sleep(.5)
+        tab_id=int(opened['id'])
+        self._save_tab(platform,role,tab_id)
+        return Page({'platform':platform,'client_id':client,'tab_id':tab_id}),None,tab_id
 
     def open(self, request):
         platform=request.get('platform');kind=request.get('media_type','image')
         if platform not in URLS or kind not in URLS[platform]:raise ValueError('平台/类型无效')
+        url=URLS[platform][kind]
         available=self._tabs();clients=list(dict.fromkeys(t['client_id'] for t in available))
         client=request.get('client_id') or self._client() or (clients[0] if len(clients)==1 else '')
         if self._client() and client!=self._client():raise ValueError('请选择当前 Chrome 资料中的官方标签页')
         if not client:raise ValueError('请先选择 Chrome 中的一个官方标签页')
-        if platform=='channels':
+        self.init()
+        with self.app.db_connection() as db:
+            binding=self._stored_binding(db,self.profile(),platform)
+        if (self.profile() and self._client()!=client) or (binding and binding.get('client_id')!=client):
+            raise ValueError(LOGIN_HINTS['wrong_profile'])
+        expected=request.get('expected_account_id') or (binding or {}).get('account_id') or ''
+        if binding and self.profile():
+            # Never reset a candidate page to discover whether it belongs to us.
+            if not expected or expected!=binding.get('account_id'):
+                raise ValueError(LOGIN_HINTS['changed'])
+            state, tab = self._inspect_tabs(binding, available)
+            if state!='verified':
+                raise ValueError(LOGIN_HINTS[state])
+            if tab != binding.get('tab_id'):
+                raise ValueError('原标签页已失效，请先点击“核对登录”恢复原账号关联。')
+        page,snapshot,tab_id=self._work_tab(platform,client,url,'publish',preferred=(binding or {}).get('tab_id'))
+        if snapshot and expected and snapshot.get('account_id') and snapshot['account_id']!=expected:
+            raise ValueError(NAMES[platform]+'官方页面的账号与已确认账号不同，请检查 Chrome 登录账号')
+        return self.bind({'platform':platform,'client_id':client,'tab_id':tab_id,
+                          'expected_account_id':expected or None})
+
+    def _tab_closer(self, client):
+        """旧扩展没有关闭标签的能力，不能假装清理过。"""
+        try:bridge=browser_profiles.control('ping_server')
+        except Exception:bridge={}
+        caps=set((bridge.get('capabilities') or {}).get(client, []))
+        return 'platforms_tabs_v1' in caps
+
+    def cleanup_xhs_tabs(self):
+        """收起小红书多出来的官方发布页/管理页，只留固定工作页。"""
+        client=self._client() or ''
+        if not client:
+            return {'closed':[],'blocked':False,'message':'当前没有绑定的浏览器连接，跳过小红书页面清理'}
+        if not browser_profiles.supports(client,'xhs_cleanup') or not browser_profiles.supports(client,'quiet_tabs_v2'):
+            return {'closed':[],'blocked':True,'message':'扩展需要重新加载后才能清理小红书多余页面'}
+        try:
+            result=browser_profiles.control('xhs_cleanup',_client=client)
+        except RuntimeError as exc:
+            return {'closed':[],'blocked':False,'message':str(exc)}
+        closed=result.get('closed') or []
+        return {'closed':[{'platform':'xhs','tab_id':tab_id} for tab_id in closed],
+                'kept':result.get('left') or [],'blocked':False,
+                'message':('已关闭 %d 个多余的小红书官方标签' % len(closed)) if closed else '没有多余的小红书页面需要清理'}
+
+    def cleanup_tabs(self, request=None):
+        """关掉本软件以前遗留的多余官方工作标签，保留固定标签和用户自己的页面。"""
+        closed=[];left=[];blocked=False
+        for platform in ('douyin','channels'):
             try:binding=self.binding(platform)
             except ValueError:binding=None
-            if binding and binding['client_id']==client:
-                try:page=self.page(platform)
+            client=(binding or {}).get('client_id') or self._client()
+            if not client:continue
+            if not self._tab_closer(client):
+                blocked=True;continue
+            candidates=[t for t in self._tabs() if t['platform']==platform and t['client_id']==client and work_tab_kind(platform,t.get('url'))]
+            keep={self._saved_tab(platform,'publish'),self._saved_tab(platform,'manage'),(binding or {}).get('tab_id')}
+            keep.discard(None)
+            if not keep & {t['id'] for t in candidates}:
+                # 没有记录过的固定标签时，留一个（优先用户正在看的那个），其余才算遗留。
+                keeper=next((t for t in candidates if t.get('active')),candidates[0] if candidates else None)
+                if keeper:keep.add(keeper['id'])
+            for tab in candidates:
+                if tab['id'] in keep:continue
+                if tab.get('active'):
+                    # 用户正在看的页面不动，宁可少关。
+                    left.append({'platform':platform,'tab_id':tab['id'],'url':tab.get('url',''),'reason':'正在查看，未关闭'})
+                    continue
+                try:rpc(client,platform,'close',tab_id=tab['id'])
                 except RuntimeError as exc:
-                    if not any(x in str(exc).lower() for x in ('no tab','tab not found','标签页已','invalid tab')):raise
-                    page=None
-                current=page.snapshot() if page else None
-                if current and not current['image_count'] and not current.get('video') and not any((current.get('fields',{}).get(k) or '').strip() for k in ('content','title','short_title')):
-                    # Keep the official SPA session when it is safe to reuse an
-                    # empty form or manager. A fresh tab may require a QR login.
-                    from urllib.parse import urlsplit
-                    page.dom('navigate_empty_channels',path=urlsplit(URLS[platform][kind]).path)
-                    return self.bind({**binding,'expected_account_id':binding['account_id']})
-        new=rpc(client,platform,'open_background',url=URLS[platform][kind]);time.sleep(.5)
-        return self.bind({'platform':platform,'client_id':client,'tab_id':new['id'],
-                          'expected_account_id':request.get('expected_account_id')})
+                    left.append({'platform':platform,'tab_id':tab['id'],'url':tab.get('url',''),'reason':str(exc)})
+                    continue
+                closed.append({'platform':platform,'tab_id':tab['id'],'url':tab.get('url','')})
+        if closed:
+            # 只把回读确实不在的标签写成已关闭。
+            still={t['id'] for t in self._tabs()}
+            closed=[item for item in closed if item['tab_id'] not in still]
+        xhs=self.cleanup_xhs_tabs()
+        closed.extend(xhs.get('closed') or [])
+        blocked=blocked or bool(xhs.get('blocked'))
+        if xhs.get('kept'):
+            left.extend(xhs['kept'])
+        if blocked and not closed:
+            raise ValueError('请在对应 Chrome 用户资料的扩展管理页重新加载新版 XHS Bridge，再清理多余发布页')
+        message=('已关闭 %d 个多余的官方标签' % len(closed)) if closed else '没有多余发布页需要清理'
+        if left and not closed:
+            message='没有可关闭的多余页面，另有 %d 个页面正在查看或无法关闭' % len(left)
+        return {'closed':closed,'kept':left,'message':message}
+
+    def close_manage_tabs(self):
+        """结果核对完成后收起固定管理标签，平时每个平台只留发布页标签。"""
+        count=0
+        for platform in ('douyin','channels'):
+            tab_id=self._saved_tab(platform,'manage')
+            if not tab_id:continue
+            try:binding=self.binding(platform)
+            except ValueError:binding=None
+            client=(binding or {}).get('client_id') or self._client()
+            if not client or not self._tab_closer(client):continue
+            try:rpc(client,platform,'close',tab_id=tab_id)
+            except RuntimeError as exc:
+                if any(x in str(exc).lower() for x in ('no tab','tab not found','标签页已')):
+                    self._forget_tab(platform,'manage',tab_id)
+                continue
+            self._forget_tab(platform,'manage',tab_id)
+            count+=1
+        return count
 
     @background_session()
     def upload(self, request):
         platform=request['platform'];kind=request['media_type'];files=request['files']
+        publish_guard.ensure_allowed(self.app,self.profile(),platform)
         # Reuse strict media validation without requiring a finished caption.
         checked=validate(dict(platform=platform,media_type=kind,files=files,title='上传',content='',tags=[],declaration=DECLARATIONS[platform][0]))
         page=self.page(platform);snapshot=page.snapshot()
         key=self._upload_key(platform,page.tab_id)
         old=self.uploads.get(key)
         resume=bool(old and old['files']==checked['files'] and old['stats']==file_stats(checked['files']) and pending_upload(old))
-        if not resume and snapshot['ready'] and (snapshot['image_count'] or snapshot.get('video')):raise ValueError('当前官方页面已有素材。请点击“新建发布页”后再上传，避免覆盖现有草稿')
+        if not resume and snapshot['ready'] and (snapshot['image_count'] or snapshot.get('video')):raise ValueError('当前官方页面已有素材。请点击“复位发布页”后再上传，避免覆盖现有草稿')
         page.background_input()
         prefix="document.querySelector('wujie-app').shadowRoot" if platform=='channels' else 'document'
         expr=prefix+f'.querySelector(\'input[type="file"][accept*="{kind}"]\')'
@@ -491,7 +898,7 @@ class Publisher:
         if before['media_type']!=d['media_type']:raise ValueError('官方页面的图文/视频类型与工作台不一致，请新建对应发布页')
         uploaded=self.uploads.get(self._upload_key(platform,page.tab_id))
         if not uploaded or uploaded['files']!=d['files'] or uploaded['stats']!=file_stats(d['files']):
-            raise ValueError('素材没有由本工作台核验上传。请新建发布页并通过工作台上传一次')
+            raise ValueError('素材没有由本工作台核验上传。请复位发布页并通过工作台上传一次')
         if uploaded['media']!=media_stamp(before):raise ValueError('官方页面素材发生变化，请重新上传核验')
         if platform=='douyin' or d['media_type']=='image':page.text('title',d.get('title',''))
         else:page.text('short_title',d.get('short_title',''))
@@ -523,6 +930,7 @@ class Publisher:
     def prepare(self, request):
         """Create/upload only when needed, preserving previously verified drafts."""
         d=validate(request);platform=d['platform']
+        publish_guard.ensure_allowed(self.app,self.profile(),platform)
         binding=self.binding(platform)
         ready=False
         if binding:
@@ -570,18 +978,27 @@ class Publisher:
 
     @background_session()
     def verify(self, request):
-        d=validate(request);page=self.page(d['platform']);snapshot=page.snapshot()
+        d=validate(request);publish_guard.ensure_allowed(self.app,self.profile(),d['platform']);page=self.page(d['platform'])
+        binding=self.binding(d['platform'])
+        snapshot=page.snapshot(fresh_identity=True)
+        self._check_operator(binding,snapshot)
         uploaded=self.uploads.get(self._upload_key(d['platform'],page.tab_id))
         if not uploaded or uploaded['files']!=d['files'] or uploaded['stats']!=file_stats(d['files']):raise ValueError('素材上传记录失效，请重新上传')
         if d.get('repost_origin')=='external':page.verify_repost_origin()
         checks=compare(d,snapshot,uploaded['media'])
         ok=all(c['ok'] for c in checks)
         token=uuid.uuid4().hex if ok else ''
+        media=dict(uploaded['media'])
+        if d.get('cover'):
+            media['cover_stats']=file_stats([d['cover']])
+        if d['media_type']=='video':
+            media['reviewed_video']=(snapshot.get('video') or {}).get('src') or ''
+            media['reviewed_cover']=(snapshot.get('cover') or {}).get('src') or ''
         self.init()
         with self.app.db_connection() as db:
             self._invalidate(db,d['platform'])
             if ok:
-                db.execute('INSERT INTO platform_receipts (id,platform,payload,binding,checks,media,status,created_at) VALUES (?,?,?,?,?,?,?,?)',(token,d['platform'],json.dumps(d,ensure_ascii=False),json.dumps(self.binding(d['platform'])),json.dumps(checks,ensure_ascii=False),json.dumps(uploaded['media']),'verified',time.time()))
+                db.execute('INSERT INTO platform_receipts (id,platform,payload,binding,checks,media,status,created_at) VALUES (?,?,?,?,?,?,?,?)',(token,d['platform'],json.dumps(d,ensure_ascii=False),json.dumps(binding),json.dumps(checks,ensure_ascii=False),json.dumps(media),'verified',time.time()))
         return {'verified':ok,'receipt':token,'checks':checks,'snapshot':public_snapshot(snapshot)}
 
     @background_session()
@@ -591,9 +1008,11 @@ class Publisher:
         with self.app.db_connection() as db:
             row=db.execute('SELECT platform,payload,binding,media,status,created_at FROM platform_receipts WHERE id=?',(token,)).fetchone()
         if not row or row[4]!='verified':raise ValueError('校验凭证已用过或失效，请重新核对；不会自动重试发布')
-        if time.time()-row[5]>1800:raise ValueError('校验已超过 30 分钟，请重新核对')
+        if not 0<=time.time()-row[5]<=1800:raise ValueError('校验已超过 30 分钟，请重新核对')
         d=validate(json.loads(row[1]));binding=json.loads(row[2])
         if binding.get('profile_dir','')!=self.profile():raise ValueError('核对凭证属于其他账号组，请重新核对')
+        # 碰发布页之前先查停发保护：停发中的平台不做任何页面操作。
+        publish_guard.ensure_allowed(self.app,self.profile(),row[0])
         page=self.page(row[0])
         uploaded=self.uploads.get(self._upload_key(d['platform'],page.tab_id))
         if not uploaded or uploaded['files']!=d['files'] or uploaded['stats']!=file_stats(d['files']):
@@ -602,11 +1021,39 @@ class Publisher:
         if request.get('payload_digest') and request['payload_digest']!=digest(d):raise ValueError('文案或设置已修改，请重新填写核验')
         page.background_input()
         if d.get('repost_origin')=='external':page.verify_repost_origin()
-        s=page.snapshot(fresh_identity=True)
-        if s.get('account_id')!=binding.get('account_id'):
-            raise ValueError('点击前核对发现官方页面账号已经变化，请重新连接确认')
-        checks=compare(d,s,json.loads(row[3]))
-        if not all(c['ok'] for c in checks):raise ValueError('官方页面在校验后发生变化，已阻止提交：'+','.join(c['field'] for c in checks if not c['ok']))
+        # 视频（尤其视频号转码）没完成时官方按钮是灰的：先等它变亮。等不到就不点，
+        # 也不占用“已尝试提交”，下次核对还能正常提交。
+        try:
+            wait_submit_ready(page,row[0])
+            # Transcoding can take minutes. Read everything again after the wait,
+            # including the operator, currently bound tab and the scheduling lead.
+            if self.binding(row[0])!=binding or not 0<=time.time()-row[5]<=1800:
+                raise ValueError('账号关联已变化或核对已过期，请重新核对')
+            d=validate(d)
+            if uploaded['stats']!=file_stats(d['files']):
+                raise ValueError('素材在核对后发生变化，请重新上传核对')
+            media=json.loads(row[3])
+            if d.get('cover') and media.pop('cover_stats',None)!=file_stats([d['cover']]):
+                raise ValueError('独立封面文件已变化，请重新核对')
+            s=page.snapshot(fresh_identity=True)
+            self._check_operator(binding,s)
+            if d['media_type']=='video':
+                if media.pop('reviewed_video',None)!=(s.get('video') or {}).get('src'):
+                    raise ValueError('视频预览发生变化，请重新核对')
+                if media.pop('reviewed_cover',None)!=((s.get('cover') or {}).get('src') or ''):
+                    raise ValueError('视频封面发生变化，请重新核对')
+            if 'buttons' in s and not submit_ready(s):
+                raise ValueError('官方提交按钮已不可用，请重新核对')
+            checks=compare(d,s,media)
+        except ValueError as exc:
+            # 官方页面出现安全验证时记为停发；其他等待或核对问题照常报错，不停发。
+            self._halt(row[0],publish_guard.classify(exc) or '',str(exc)[:200]);raise
+        failed=[c['field'] for c in checks if not c['ok']]
+        if failed:
+            # 官方页面已经给出明确提示（限制操作、验证、登录）时先记停发，再阻止本次提交，并带上原始提示。
+            self._halt(row[0],publish_guard.classify('；'.join(s.get('errors') or [])) or '','；'.join(s.get('errors') or [])[:200])
+            raise ValueError('官方页面在校验后发生变化，已阻止提交：'+','.join(failed)+('：'+'；'.join(s['errors']) if s.get('errors') else ''))
+        publish_guard.ensure_allowed(self.app,self.profile(),row[0])
         # Claim BEFORE the click. If the process dies after clicking, never submit again.
         with self.app.db_connection() as db:
             fingerprint=self.submission_key(d,binding)
@@ -621,14 +1068,20 @@ class Publisher:
             while time.monotonic()<end:
                 time.sleep(1)
                 last=page.snapshot()
-                if last.get('risky'):
-                    status='unknown';message='官方要求本人安全验证，请在 Chrome 完成并核对作品；软件不会自动重试';break
                 if ('/content/manage' in last['url'] or (row[0]=='channels' and ('/post/list' in last['url'] or '/finderNewLifePostList' in last['url']))):
                     status='submitted';message='官方页面已跳转到作品管理；发布/审核状态以官方列表为准';break
-                if last.get('errors'):status='unknown';message='官方返回：'+'；'.join(last['errors']);break
+                # 点击后同时出现验证层和错误提示时，保留官方给出的原始原因（例如操作频繁），不只报“安全验证”。
+                errors='；'.join(last.get('errors') or [])
+                if errors or last.get('risky'):
+                    self._halt(row[0],publish_guard.classify(errors) or ('verification' if last.get('risky') else 'unknown'),errors[:200])
+                    status='unknown'
+                    message='官方返回：'+errors if errors else '官方要求本人安全验证，请在 Chrome 完成并核对作品；软件不会自动重试'
+                    break
             else:status='unknown';message='已经点击一次发布，尚未确认结果。请到官方页面核对，勿重复提交'
         except Exception as exc:
             status='unknown';message='提交结果待核对：'+str(exc)
+        # 点过发布后只要结果不明、平台要求验证或拒收，该平台就停发，等本人核对；已接收则不停发。
+        publish_guard.note_result(self.app,self.profile(),row[0],{'status':status,'message':message})
         with self.app.db_connection() as db:db.execute('UPDATE platform_receipts SET status=?,message=? WHERE id=?',(status,message,token))
         return {'status':status,'message':message,'receipt':token}
 
@@ -686,26 +1139,36 @@ class Publisher:
             if not content:continue
             for suffix in ('',tags):
                 captions.update((content+suffix,title+content+suffix,title+'。'+content+suffix))
-        references=[created_at] if created_at else []
-        if references and payload.get('publish_mode')=='scheduled' and payload.get('schedule_time'):
-            scheduled=datetime.fromisoformat(payload['schedule_time']).replace(tzinfo=TZ)
-            references.append(scheduled.timestamp())
-        def matches_work(row):
-            timestamp=row.get('created_at')
-            if not row.get('id') or not timestamp or not any(abs(timestamp-t)<=300 for t in references):
+        try:
+            target = receipts.slot_epoch(payload)
+        except ValueError as exc:
+            return {'status':'unknown','message':str(exc)}
+        pinned = payload.get('expected_work_id')
+        def matches_work(row, *, locating=False):
+            if not row.get('id') or not created_at or (pinned and str(row['id']) != pinned):
+                return False
+            details = receipts.status_text(row,payload)
+            if not (receipts.matches_time(row, details, target, created_at, payload.get('verified_slot') if pinned else None)
+                    or (locating and target and receipts.matches_time(row, details, None, created_at))):
                 return False
             actual=compact(row.get('title'))
             if platform=='channels' and payload['media_type']=='image':
-                return bool(title and actual==title)
+                if not title or actual != title:
+                    return False
+                return not row.get('description') or compact(row['description']) in captions
+            if platform=='channels' and actual and actual not in captions and actual not in (
+                    title, compact(payload.get('short_title')), compact(channels_short_title(payload.get('title')))):
+                return False
             if platform=='douyin' and title and actual!=title and actual not in captions:
                 return False
             if not raw_content:return bool(title and actual==title)
             visible=[actual,compact(row.get('description'))]
             visible.extend(compact(line) for line in row['text'].splitlines())
             return any(value in captions for value in visible)
-        if path!=manager and not any(matches_work(row) for row in rows):
-            opened=rpc(binding['client_id'],platform,'open_background',url=manager)
-            page=Page({**binding,'tab_id':opened['id']})
+        # 在当前页已定位到提交时创建的作品时，仅缺预约分钟不能作为切换页面的理由。
+        if path!=manager and not any(matches_work(row, locating=True) for row in rows):
+            # 作品管理也用同一个固定标签，不再每次核对都新开一个。
+            page,_,_=self._work_tab(platform,binding['client_id'],manager,'manage')
             rows=[]
         elif platform=='douyin' and path==manager and not any(matches_work(row) for row in rows):
             page.call('evaluate',expression="(() => {setTimeout(()=>location.reload(),100);return true;})()")
@@ -716,99 +1179,294 @@ class Publisher:
             try:rows=page.dom('management')
             except RuntimeError as exc:
                 if not any(x in str(exc).lower() for x in ('frame with id','cannot access','showing error page')):raise
-        snapshot=page.snapshot()
-        if snapshot.get('account_id')!=binding.get('account_id'):raise ValueError('作品管理账号与任务不一致，未确认结果')
+        snapshot=page.snapshot(fresh_identity=True)
+        if login_state(snapshot,binding.get('account_id'))!='verified':raise ValueError('作品管理账号与任务不一致或无法核实，未确认结果')
         matches=[row for row in rows if matches_work(row)]
         if len(matches)!=1:return {'status':'unknown','message':'官方列表没有找到唯一对应作品，请人工核对；不会重新发布','candidates':len(matches)}
-        row=matches[0];text=row['text']
-        status_text=row.get('status_text',text)
-        # 定时作品在视频号列表里也会带 status=1，且文案常含“处理中”；必须先用
-        # 列表上的定时字样判定，不能因为原生状态就把“将于…发表”写成已发布。
-        if re.search('未通过|审核失败|发布失败|已删除',status_text):state='unknown';message='官方作品存在异常，请人工处理'
-        elif re.search(r'将于[^\n]{0,30}发表|待发表|定时发表|定时发布',status_text):state='scheduled';message='已在官方列表找到定时作品：'+text[:500]
-        elif platform=='channels' and row.get('native_status')==1 and row.get('id'):state='published';message='已在官方作品管理找到对应作品及作品 ID'
-        elif re.search('审核中|处理中',status_text):state='submitted';message='官方作品正在审核或处理'
-        elif re.search('已发布|发布成功',status_text):state='published';message='官方列表明确显示已发布'
-        elif platform=='douyin' and re.search(r'播放\s*\d|播放量',text):
-            # 抖音作品管理对已发布作品不写「已发布」，但会给出播放/点赞数据；
-            # 审核中的作品没有这些数据。这同样是官方列表的明确结果。
-            state='published';message='抖音作品管理已显示该作品和播放数据'
-        else:state='submitted';message='已在官方列表找到对应作品，最终审核状态仍需确认'
-        return {'status':state,'message':message,'work_id':row.get('id',''),'url':row.get('url',''),'official_text':text[:1500],'checked_at':time.time()}
+        row = matches[0]
+        now = time.time()
+        state, message = receipts.classify(platform, row, payload, receipts.status_text(row, payload), target, now)
+        status = {'published':'published', 'scheduled':'scheduled', 'reviewing':'submitted',
+                  'unresolved':'submitted'}.get(state, 'unknown')
+        result = {'status':status, 'message':message, 'work_id':str(row['id']), 'url':row.get('url',''),
+                  'official_text':row['text'][:1500], 'checked_at':now}
+        if target is not None:
+            result['verified_slot'] = target
+        return result
+
+    @staticmethod
+    def _record_login(db, profile, platform, key, result, recovered=False):
+        db.execute('INSERT OR REPLACE INTO platform_login_checks (profile,platform,binding_key,result,checked_at,recovered) VALUES (?,?,?,?,?,?)',
+                   (profile, platform, key, result, time.time(), int(recovered)))
+
+    def _last_checks(self, profile, accounts):
+        with self.app.db_connection() as db:
+            # A transient disconnect or failed check must not revive an earlier green status.
+            for platform, account in accounts.items():
+                if account.get('state') in ('busy','offline','unpaired','wrong_profile'):
+                    db.execute("UPDATE platform_login_checks SET invalidated=1 WHERE profile=? AND platform=? AND result='verified' AND invalidated=0",
+                               (profile,platform))
+            checks = db.execute('''SELECT platform,binding_key,result,checked_at,recovered,invalidated
+                FROM platform_login_checks WHERE profile=?''', (profile,)).fetchall()
+        for platform, key, result, when, recovered, invalidated in checks:
+            account = accounts.get(platform)
+            if not account or account.get('key') != key:
+                continue
+            expired = bool(invalidated) or not 0 <= time.time() - when < LOGIN_TTL
+            account.update(last_result=result, checked_at=when, expires_at=when+LOGIN_TTL,
+                           expired=expired, recovered=bool(recovered))
+            if account['state'] == 'saved':
+                account['state'] = 'expired' if expired and result == 'verified' else result
+        xhs=accounts.get('xhs')
+        if xhs and xhs['state']=='verified':
+            identity=self.app.account_identity(profile)
+            if (identity.get('status') in ('unavailable','logged_out') and identity.get('failed_at',0)>=xhs['checked_at']):
+                xhs.update(state='login' if identity.get('status')=='logged_out' else 'unreadable',expired=True)
+        for account in accounts.values():
+            account['detail'] = LOGIN_HINTS[account['state']]
+            if account['state'] == 'verified' and account.get('recovered'):
+                account['detail'] = '已核实原账号 ID，已恢复标签页关联。'
+
+    @staticmethod
+    def _inspect_tabs(binding, available):
+        """Only read an existing tab. More than one replacement is ambiguous."""
+        platform, client = binding['platform'], binding['client_id']
+        origin = urlsplit(URLS[platform]['image']).netloc
+        candidates = {}
+        for tab in available:
+            if tab.get('platform') != platform or tab.get('client_id') != client:
+                continue
+            url = urlsplit(tab.get('url') or '')
+            if url.scheme != 'https' or url.netloc != origin:
+                continue
+            if type(tab.get('id')) is int and tab['id'] > 0:
+                candidates[tab['id']] = tab
+        if not candidates:
+            return 'closed', None
+        if not binding.get('account_id'):
+            return 'unreadable', None
+        current = binding.get('tab_id')
+        if current in candidates:
+            candidates = {current: candidates[current]}
+        # Do not guess which tab is safe to take over, even for identical IDs.
+        if len(candidates) != 1:
+            return 'ambiguous', None
+        tab_id, tab = next(iter(candidates.items()))
+        if 'login' in (tab.get('url') or '').lower():
+            return 'login', None
+        try:
+            snapshot = Page({**binding, 'tab_id': tab_id}).snapshot(fresh_identity=True)
+            state = login_state(snapshot, binding['account_id'])
+            if state=='verified' and snapshot.get('url'):
+                observed=urlsplit(snapshot['url'])
+                if observed.scheme!='https' or observed.netloc!=origin:
+                    return 'closed', None
+        except Exception as exc:
+            state = login_error(exc)
+        return state, tab_id if state == 'verified' else None
+
+    @staticmethod
+    def _inspect_xhs(client, caps, user_id):
+        # evaluate without an explicit tabId would create a new browser tab.
+        if 'tabs_report_v1' not in caps or 'xhs_background_tabs' not in caps:
+            return 'reload'
+        result = 'missing'
+        for official in account_pages(client):
+            state = login_state(official, user_id)
+            if state == 'verified' and official.get('logged_in') is True:
+                result = state
+            elif state in ('changed', 'login', 'verification'):
+                return state
+            elif result == 'missing':
+                result = 'unreadable'
+        return result
+
+    def _activity(self, profile):
+        """Aggregate counts only. Older installations may not have the plan tables yet."""
+        stats = {p:dict(hosted=0, pending=0, issues=0) for p in publish_guard.PLATFORMS}
+        with self.app.db_connection() as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'automation_plans' in tables:
+                for enabled, error in db.execute(
+                        'SELECT enabled,last_error FROM automation_plans WHERE profile_dir=?', (profile,)):
+                    stats['xhs']['hosted'] += bool(enabled)
+                    stats['xhs']['issues'] += bool(error)
+            if 'distribution_plans' in tables:
+                sql = 'SELECT config,error FROM distribution_plans WHERE profile=?'
+                if 'archived' in {r[1] for r in db.execute('PRAGMA table_info(distribution_plans)')}:
+                    sql += ' AND archived=0'
+                for raw, error in db.execute(sql, (profile,)):
+                    config = json.loads(raw)
+                    targets = config.get('only_preview', {}).get('targets', config.get('targets', []))
+                    for p in stats:
+                        if p in targets:
+                            stats[p]['hosted'] += bool(config.get('enabled'))
+                            stats[p]['issues'] += bool(error and not config.get('waiting'))
+            if 'publish_jobs' in tables:
+                for state, count in db.execute(
+                        'SELECT status,count(*) FROM publish_jobs WHERE profile_dir=? GROUP BY status', (profile,)):
+                    if state in ('draft','queued','paused','submitting'):
+                        stats['xhs']['pending'] += count
+                    if state in ('failed','unknown','attention'):
+                        stats['xhs']['issues'] += count
+            if {'distribution_steps','distribution_batches'} <= tables:
+                for p, state, count in db.execute("""SELECT s.platform,s.state,count(*)
+                        FROM distribution_steps s JOIN distribution_batches b ON s.batch_id=b.id
+                        WHERE b.profile=? AND b.state!='cancelled' GROUP BY s.platform,s.state""", (profile,)):
+                    if p not in stats:
+                        continue
+                    if state in ('queued','preparing','prepared','verified','paused','submitting'):
+                        stats[p]['pending'] += count
+                    if state in ('unknown','failed','attention'):
+                        stats[p]['issues'] += count
+        return stats
 
     def runtime(self, verify=False):
-        """Passive polls must never open tabs or block behind a long video upload."""
+        """Only a user-requested check may read official tabs or repair a binding."""
         self.init()
-        profile=self.profile()
-        client=self._client(profile)
+        profile = self.profile()
+        client = self._client(profile)
+        deadline = time.monotonic() + 40
+        bridge_busy = False
         try:
-            bridge=browser_profiles.control('ping_server')
-        except Exception:
-            bridge={}
-        clients=bridge.get('clients') or []
-        caps=set((bridge.get('capabilities') or {}).get(client, []))
-        connected=bool(client and client in clients)
-        bridge_state=('ready' if {'platforms_background_v1','xhs_background_tabs'}<=caps else 'reload') if connected else ('offline' if client else 'unpaired')
-        info={'profile_dir':profile,'bridge':bridge_state,'accounts':{},'busy':False}
-        identity=self.app.account_identity(profile)
-        xhs_status='saved' if connected else 'offline'
-        info['accounts']['xhs']={'name':identity.get('nickname',''),
-                                 'key':digest([identity.get('user_id'),client]),
-                                 'state':xhs_status if identity.get('user_id') else 'unbound'}
-        saved={}
-        for platform in NAMES:
-            try:
-                binding=self.binding(platform,profile)
-                saved[platform]=binding
-                status='saved' if binding.get('client_id') in clients else 'offline'
-                info['accounts'][platform]={'name':binding.get('account',''),'state':status,'key':digest(binding)}
-            except ValueError as exc:
-                info['accounts'][platform]={'name':'','state':'unbound','detail':str(exc)}
-        if not verify:
-            return info
-        if not self.app.BROWSER_LOCK.acquire(blocking=False):
-            info['busy']=True
-            return info
+            bridge = browser_profiles.control('ping_server')
+        except Exception as exc:
+            bridge_busy = login_error(exc) == 'busy'
+            bridge = {}
+        caps = set((bridge.get('capabilities') or {}).get(client, []))
+        connected = bool(client and client in (bridge.get('clients') or []))
+        bridge_state = ('ready' if {'platforms_background_v1','xhs_background_tabs','quiet_tabs_v2','tabs_report_v1','no_cookies_v1'} <= caps else 'reload'
+                        ) if connected else ('offline' if client else 'unpaired')
+        accounts = {}
+        info = dict(profile_dir=profile, bridge=bridge_state, accounts=accounts, busy=bridge_busy,
+                    extension_permissions='current' if 'no_cookies_v1' in caps else 'legacy',
+                    halts=publish_guard.all(self.app, profile))
         try:
-            if connected and 'xhs_background_tabs' in caps and identity.get('user_id'):
-                account=info['accounts']['xhs']
+            info['activity'] = self._activity(profile)
+        except (sqlite3.Error, ValueError, TypeError):
+            info['activity'] = None
+        identity = self.app.account_identity(profile)
+        accounts['xhs'] = dict(name=identity.get('nickname',''), account_id=identity.get('user_id',''),
+                               key=digest([identity.get('user_id'), client]),
+                               state='saved' if identity.get('user_id') else 'unbound')
+        saved = {}
+        with self.app.db_connection() as db:
+            for platform in NAMES:
                 try:
-                    expression=(Path(__file__).parent/'static'/'account-identity.js').read_text('utf-8')
-                    official=browser_profiles.control('evaluate',_client=client,expression=expression)
-                    if not official.get('logged_in') or not official.get('user_id'):
-                        account['state']='unverified'
-                    elif official.get('user_id')!=identity['user_id']:
-                        account['state']='changed'
-                    else:
-                        account['state']='verified'
-                        account['name']=official.get('nickname') or account['name']
-                except Exception:
-                    account['state']='unverified'
-            for platform,binding in saved.items():
-                account=info['accounts'][platform]
-                if account['state']=='offline':continue
+                    binding = self._stored_binding(db, profile, platform)
+                except ValueError:
+                    accounts[platform] = dict(name='', state='wrong_profile')
+                    continue
+                if not binding:
+                    accounts[platform] = dict(name='', state='unbound')
+                    continue
+                state = 'saved' if binding.get('client_id') == client else 'wrong_profile'
+                accounts[platform] = dict(name=binding.get('account',''), account_id=binding.get('account_id',''),
+                                          state=state, key=digest(binding), tab_id=binding.get('tab_id'))
+                if state == 'saved':
+                    saved[platform] = binding
+        for account in accounts.values():
+            if account['state'] != 'unbound' and not connected:
+                account['state'] = 'busy' if bridge_busy else bridge_state
+        if verify:
+            if not self.app.BROWSER_LOCK.acquire(blocking=False):
+                info['busy'] = True
+                for account in accounts.values():
+                    if account['state'] == 'saved':
+                        account['state'] = 'busy'
+            else:
                 try:
-                    snapshot=Page(binding).snapshot(fresh_identity=True)
-                    if snapshot.get('risky') or not snapshot.get('account_id') or 'login' in snapshot.get('url',''):
-                        account['state']='unverified'
-                    elif snapshot.get('account_id')!=binding.get('account_id'):
-                        account['state']='changed'
-                    else:
-                        account['state']='verified'
-                        account['name']=snapshot.get('account') or account['name']
-                except Exception:
-                    account['state']='unverified'
-        finally:
-            self.app.BROWSER_LOCK.release()
+                    if connected:
+                        self._verify_logins(profile, client, caps, accounts, saved, deadline)
+                finally:
+                    self.app.BROWSER_LOCK.release()
+        self._last_checks(profile, accounts)
+        if accounts['xhs']['state'] == 'unbound':
+            accounts['xhs']['detail'] = '请先从工作台右上角的账号菜单连接当前工作室的小红书账号。'
         return info
+
+    def _verify_logins(self, profile, client, caps, accounts, saved, deadline):
+        def same_workspace():
+            return bool(profile and profile == self.active_profile() and self._client(profile) == client)
+
+        if not same_workspace():
+            raise ValueError(LOGIN_HINTS['wrong_profile'])
+        available, list_error = [], None
+        if saved:
+            try:
+                available = tabs(client)
+            except Exception as exc:
+                list_error = login_error(exc)
+        for platform, account in accounts.items():
+            if account['state'] != 'saved':
+                continue
+            if not same_workspace():
+                raise ValueError(LOGIN_HINTS['wrong_profile'])
+            candidate = None
+            try:
+                if time.monotonic() >= deadline:
+                    result = 'busy'
+                elif platform == 'xhs':
+                    result = self._inspect_xhs(client, caps, account['account_id'])
+                elif list_error:
+                    result = list_error
+                else:
+                    result, candidate = self._inspect_tabs(saved[platform], available)
+                    if result == 'closed' and any(t.get('id') == saved[platform].get('tab_id')
+                            and t.get('platform') == platform and t.get('client_id') == client for t in available):
+                        # The original tab may have been closed between enumeration and the read.
+                        available = tabs(client)
+                        result, candidate = self._inspect_tabs(saved[platform], available)
+                    if result=='verified' and candidate!=saved[platform].get('tab_id'):
+                        # The candidate set can change while the page returns its ID.
+                        refreshed = [t for t in tabs(client) if t.get('client_id')==client and t.get('platform')==platform]
+                        if len(refreshed)>1:
+                            result = 'ambiguous'
+                        elif not refreshed or not any(t.get('id')==candidate and t.get('url')==refreshed[0].get('url')
+                                for t in available if t.get('platform')==platform and t.get('client_id')==client
+                                and refreshed[0].get('id')==candidate):
+                            result = 'closed'
+            except Exception as exc:
+                result = login_error(exc)
+            recovered = False
+            with self.app.db_connection() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if not same_workspace():
+                    raise ValueError(LOGIN_HINTS['wrong_profile'])
+                if time.monotonic() >= deadline:
+                    result = 'busy'
+                if platform=='xhs':
+                    if self.app.account_identity(profile).get('user_id')!=account['account_id']:
+                        raise ValueError('原账号关联已变化，请重新核对')
+                else:
+                    original = saved[platform]
+                    if original != self._stored_binding(db, profile, platform):
+                        raise ValueError('原账号关联已变化，请刷新工作台后重新核对。')
+                    if result == 'verified' and candidate != original.get('tab_id'):
+                        # Never call bind/open/reset: these invalidate receipts or touch drafts.
+                        restored = {**original, 'tab_id': candidate}
+                        self._save_binding(db, restored)
+                        account['key'] = digest(restored)
+                        account['tab_id'] = candidate
+                        recovered = True
+                self._record_login(db, profile, platform, account['key'], result, recovered)
 
     def handle(self, action, request):
         request=dict(request)
-        profile=request.pop('workspace_profile',None) or self.active_profile()
+        requested_profile=request.pop('workspace_profile',None)
+        profile=requested_profile or self.active_profile()
         if profile!=self.active_profile():
             raise ValueError('账号组已切换，请刷新当前工作台')
         if action=='runtime':
-            return self.runtime(request.get('verify') is True)
+            with profile_scope(self,profile) if profile else nullcontext():
+                return self.runtime(request.get('verify') is True)
+        if action=='halt-release':
+            # 只解除当前账号组的停发，且必须由本人明确确认；任何自动流程都走不到这里。
+            with self.app.BROWSER_LOCK:
+                if not profile or requested_profile != self.active_profile():
+                    raise ValueError('请在当前账号组核对后解除停发')
+                return publish_guard.release(self.app, profile, request['platform'], request.get('confirmed'),
+                                             review_key=request.get('review_key') or '')
         with self.app.BROWSER_LOCK, profile_scope(self,profile) if profile else nullcontext():
             if profile!=self.active_profile():
                 raise ValueError('账号组已切换，请刷新当前工作台')
@@ -817,17 +1475,34 @@ class Publisher:
                 return (platform_xhs.prepare if action=='xhs-prepare' else platform_xhs.submit)(self.app,request)
             if action=='tabs':
                 available=self._tabs();self.init()
-                bindings={}
+                bindings, saved, accounts = {}, {}, {}
+                if profile:
+                    identity=self.app.account_identity(profile)
+                    accounts['xhs']=dict(state='saved' if identity.get('user_id') else 'unbound',
+                                         account_id=identity.get('user_id'),key=digest([identity.get('user_id'),self._client(profile)]))
                 for platform in NAMES:
                     try:
                         binding=self.binding(platform)
-                    except ValueError:
+                    except ValueError as exc:
+                        accounts[platform] = dict(state='unbound' if '请先连接' in str(exc) else 'wrong_profile')
                         continue
+                    saved[platform] = binding
                     if any(t['platform']==platform and t['id']==binding['tab_id'] and t['client_id']==binding['client_id'] for t in available):
                         bindings[platform]=binding
-                return {'tabs':available,'bindings':bindings,'profile_dir':profile}
-            if action=='bind':return self.bind(request)
+                    state='saved' if platform in bindings else 'closed'
+                    accounts[platform] = dict(state=state, key=digest(binding))
+                    if state=='closed':
+                        with self.app.db_connection() as db:
+                            db.execute("UPDATE platform_login_checks SET result='closed',checked_at=?,recovered=0 WHERE profile=? AND platform=? AND binding_key=? AND result='verified'",
+                                       (time.time(),profile,platform,digest(binding)))
+                self._last_checks(profile, accounts)
+                bindings = {p:b for p,b in bindings.items() if accounts[p]['state']=='verified'}
+                return {'tabs':available,'bindings':bindings,'saved_bindings':saved,
+                        'accounts':accounts,'profile_dir':profile}
+            if action=='bind':return self.bind(request, interactive=True)
             if action=='open':return self.open(request)
+            if action=='cleanup-tabs':return self.cleanup_tabs(request)
+            if action=='close-manage-tabs':return {'closed':self.close_manage_tabs()}
             if action=='upload':return self.upload(request)
             if action=='fill':return self.prepare(request)
             if action=='prepare':return self.prepare(request)
@@ -835,7 +1510,7 @@ class Publisher:
             if action=='submit':return self.submit(request)
             if action=='options':return self.options(request)
             if action=='snapshot':return {'snapshot':public_snapshot(self.page(request['platform']).snapshot())}
-            if action=='focus':self.page(request['platform']).call('focus');return {}
+            if action=='focus':self.page(request['platform']).call('focus',userInitiated=True);return {}
             if action=='history':
                 import platform_xhs
                 return {'history':sorted(self.history()+platform_xhs.history(self.app),key=lambda r:r['created_at'],reverse=True)[:50]}

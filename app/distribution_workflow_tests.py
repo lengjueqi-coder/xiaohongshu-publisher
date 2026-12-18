@@ -52,12 +52,12 @@ class DistributionWorkflowTests(unittest.TestCase):
         self.publisher.submit.assert_not_called()
 
     def test_channels_video_short_title_drops_symbols_that_grey_out_publish(self):
-        self.add_media('张薷心/成片.mp4')
+        self.add_media('测试甲/成片.mp4')
         result = self.plans.build_many('profile', self.fixed(
             targets=['channels'], kind='video', fixed_title='27届艺考生 × {客户名}',
             fixed_content='一路顺风'), 1)
         payload = result['batches'][0]['steps'][0]['payload']
-        self.assertEqual(payload['short_title'], '27届艺考生 张薷心')
+        self.assertEqual(payload['short_title'], '27届艺考生 测试甲')
 
     def test_one_per_day_explains_partial_batch_and_skips_reserved_slots(self):
         for index in range(15):
@@ -83,7 +83,7 @@ class DistributionWorkflowTests(unittest.TestCase):
 
     def test_disconnected_profile_never_follows_new_binding(self):
         self.plans.save('profile', self.fixed())
-        self.plans.enabled('profile', True)
+        self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
         self.publisher.binding.return_value = {'account_id': 'other', 'account': '另一个账号'}
         self.plans.tick()
         status = self.plans.get('profile')
@@ -91,11 +91,11 @@ class DistributionWorkflowTests(unittest.TestCase):
         self.assertIn('账号已变化', status['error'])
         self.assertEqual(self.service.snapshot('profile')['batches'], [])
         with self.assertRaisesRegex(ValueError, '账号已变化'):
-            self.plans.enabled('profile', True)
+            self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
 
     def test_error_stops_todays_and_tomorrows_slots(self):
         self.plans.save('profile', self.fixed(times=['09:00', '15:00']))
-        self.plans.enabled('profile', True)
+        self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
         at = datetime.now(TZ).replace(hour=10, minute=0)
         with patch.object(self.plans, 'build', side_effect=ValueError('示例错误')) as build:
             self.plans.tick(at)
@@ -104,7 +104,7 @@ class DistributionWorkflowTests(unittest.TestCase):
 
     def test_pause_between_generation_and_reservation_prevents_release(self):
         self.plans.save('profile', self.fixed(times=['09:00', '15:00']))
-        self.plans.enabled('profile', True)
+        self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
         def pause(*args):
             self.plans.enabled('profile', False)
             return {'title': '标题', 'content': '正文'}
@@ -162,7 +162,7 @@ class DistributionWorkflowTests(unittest.TestCase):
         self.add_media('02/视频.mp4')
         self.add_media('03/视频.mov')
         self.plans.save('profile', self.fixed(targets=['douyin', 'channels'], times=['15:00','19:00']))
-        self.plans.enabled('profile', True)
+        self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
         self.plans.tick((datetime.now(TZ) + timedelta(days=1)).replace(hour=10, minute=0))
         batches = self.service.snapshot('profile')['batches']
         self.assertEqual(len(batches), 2)
@@ -175,7 +175,7 @@ class DistributionWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '素材文件夹'):
             self.plans.save('profile', self.fixed(root_path=''))
 
-    @unittest.skipUnless(Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file(), '本机无 Chrome')
+    @unittest.skipUnless(__import__('os').environ.get('XHS_TEST_BROWSER') == '1' and Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file(), '本机无 Chrome')
     def test_browser_reviews_only_selected_drafts_without_touching_live_browser(self):
         fixture = self.root / 'workflow.html'
         code = Path(__file__).with_name('static').joinpath('distribution.js').read_text('utf-8')

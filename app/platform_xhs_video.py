@@ -21,10 +21,16 @@ def prepare(app,payload):
         args=['fill-publish-video','--title-file',str(title),'--content-file',str(body),'--video',str(path),'--visibility',payload.get('visibility','公开可见')]
         if payload.get('tags'):args+=['--tags',*payload['tags']]
         if payload.get('schedule_time'):args+=['--schedule-at',payload['schedule_time']]
-        result=app.run_xhs_cli(args,timeout=720,extra_env=app.pace_environment())
+        env=app.pace_environment()
+        if payload.get('work_tab_id'):
+            env['XHS_EXPECTED_PUBLISH_TAB']=str(payload['work_tab_id'])
+        result=app.run_xhs_cli(args,timeout=720,extra_env=env)
     if not result.get('ok'):raise ValueError('小红书视频填写失败：'+str(result.get('stderr') or result.get('stdout') or '')[-1000:])
-    payload = {**payload, 'work_tab_id': (result.get('json') or {}).get('work_tab_id')}
-    page=page_for(app.XHS_SKILL_DIR, expected_tab=payload['work_tab_id'])
+    tab=(result.get('json') or {}).get('work_tab_id')
+    if not tab or (payload.get('work_tab_id') and tab!=payload['work_tab_id']):
+        raise ValueError('小红书视频工作页已变化，请重新核对')
+    payload = {**payload, 'work_tab_id':tab}
+    page=page_for(app.XHS_SKILL_DIR, expected_tab=payload['work_tab_id'], client=payload.get('expected_client'))
     from xhs.publish import _set_original,_set_album_best_effort,_set_location_best_effort
     _set_original(page,bool(payload.get('original',True)))
     if payload.get('album'):_set_album_best_effort(page,payload['album'])

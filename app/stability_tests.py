@@ -31,7 +31,7 @@ class StabilityTests(unittest.TestCase):
 
     def test_form_rejects_wrong_long_body_extra_images_and_extra_text(self):
         payload = {"title": "标题", "content": "这是一篇需要完整保留的正文", "images": ["a"], "tags": ["摄影"]}
-        state = {"title": "标题", "content": payload["content"] + " #摄影", "image_count": 1,
+        state = {"title": "标题", "content": payload["content"] + " #摄影", "topics": ["摄影"], "image_count": 1,
                  "original": True, "visibility": "公开可见"}
         publish_checks.validate_state(state, payload)
         for changes in ({"content": "另外一篇完全不同但长度足够的正文"}, {"image_count": 2},
@@ -62,12 +62,19 @@ class StabilityTests(unittest.TestCase):
             server.verify_prepared_publish({"payload": payload}, payload)
 
     def test_legacy_click_requires_reviewed_manual_draft_and_single_use(self):
-        draft = {"profile_dir": "Default", "title": "标题", "content": "正文", "expected_user_id": "owner"}
+        draft = {"profile_dir": "Default", "title": "标题", "content": "正文", "expected_user_id": "owner",
+                 "expected_client":"workspace-A", "work_tab_id":71}
         history_id = server.record_history(draft, "prefilled")
         with patch.object(server, "select_profile_connection"), patch.object(server, "check_task_identity") as identity, \
                 patch.object(server, "verify_prepared_publish") as verify, patch.object(server, "click_publish", return_value={"ok":True}) as click:
             with self.assertRaisesRegex(server.PublishError, "核对凭证"):
                 server.submit_manual_pending(history_id, {})
+            for missing in ("expected_client","work_tab_id"):
+                old={k:v for k,v in draft.items() if k!=missing}
+                server.db_set_setting("manual_pending:Default", {"history_id":history_id, "verification_payload":old})
+                with self.assertRaisesRegex(server.PublishError, "核对凭证"):
+                    server.submit_manual_pending(history_id,{})
+                verify.assert_not_called()
             server.db_set_setting("manual_pending:Default", {"history_id":history_id, "verification_payload":draft})
             with self.assertRaisesRegex(server.PublishError, "核对凭证"):
                 server.submit_manual_pending(history_id + 1, {})
@@ -215,7 +222,8 @@ class BridgeOriginTests(unittest.IsolatedAsyncioTestCase):
                 async with websockets.connect(f"ws://127.0.0.1:{port}", origin=origin, proxy=None) as ws:
                     await ws.send(json.dumps({"role": "cli", "method": "ping_server"}))
                     response = json.loads(await ws.recv())
-                    self.assertEqual(response["result"]["version"], 4)
+                    # 02A：桥接服务升级到 5（拒绝转发 Cookie 命令），旧版进程需要被替换。
+                    self.assertEqual(response["result"]["version"], 5)
             with self.assertRaises(websockets.exceptions.InvalidStatus):
                 async with websockets.connect(f"ws://127.0.0.1:{port}", origin="https://example.com", proxy=None):
                     self.fail("Unexpected cross-site connection")

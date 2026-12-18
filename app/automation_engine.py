@@ -12,7 +12,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
+import publish_guard
 from publishing_policy import PLAN_LEAD_MINUTES, require_schedule_lead, schedule_epoch, natural_path_key
+import receipt_policy as receipts
 
 import imagefx
 import mac_notifications as notifications
@@ -76,7 +78,10 @@ class AutomationEngine:
             row = db.execute("SELECT * FROM automation_plans WHERE profile_dir=?", (profile,)).fetchone()
         if row:
             result = dict(row)
-            result["config"] = {**DEFAULT_PLAN, **json.loads(result["config"]), "selection":"ordered"}
+            result["config"] = {**DEFAULT_PLAN, **json.loads(result["config"])}
+            if result["config"]["selection"] not in ("ordered", "latest"):
+                result["config"]["selection"] = "ordered"
+                result["migration_note"] = "原随机选图已改为顺序选择，可切换为最新优先。"
             return result
         config = {**DEFAULT_PLAN, "root_path": self.app.account_setting("root_path", "", profile),
                   "visibility": self.app.account_setting("visibility", "公开可见", profile),
@@ -103,7 +108,7 @@ class AutomationEngine:
             ZoneInfo(config["timezone"])
             if config["mode"] not in {"review", "automatic"} or config["layout"] not in {"original", "2x2", "3x3", "collage_only"}:
                 raise ValueError("运行模式或拼图方式无效")
-            config["selection"] = "ordered"
+            config["selection"] = "latest" if config.get("selection") == "latest" else "ordered"
             if config["copy_mode"] not in {"local", "ai", "library", "manual"}:
                 raise ValueError("选图或文案方式无效")
             if config["copy_mode"] == "manual" and config["mode"] == "automatic":
@@ -190,9 +195,8 @@ class AutomationEngine:
                 raise ValueError("请先暂停计划")
             if profile != self.app.active_profile_dir():
                 raise ValueError("请先切换到要绑定的运营账号")
-            identity = self.app.read_connected_identity(self.app.XHS_SKILL_DIR)
-            if identity.get("status") != "verified" or not identity.get("user_id"):
-                raise ValueError("尚未读取到小红书用户 ID，请打开该账号已登录的小红书主页后重试")
+            client = self.app.bridge_client(profile)
+            identity = self.app.verified_profile_identity(profile, client)
             plan = self.get_plan(profile)
             config = {**plan["config"], "expected_user_id": identity["user_id"], "account_name": identity["nickname"]}
             with self.app.db_connection() as db:
@@ -202,19 +206,21 @@ class AutomationEngine:
             self.app.db_set_setting(f"account_identity:{profile}", {**identity, "checked_at": self.app.now_iso()})
             return self.get_plan(profile)
 
-    def set_enabled(self, profile, enabled):
+    def set_enabled(self, profile, enabled, confirmed=False):
         with self.lock:
             plan = self.get_plan(profile)
             config = plan["config"]
             if enabled:
                 with self.app.db_connection() as db:
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='distribution_plans'").fetchone():
-                        other=db.execute('SELECT config FROM distribution_plans WHERE profile=?',(profile,)).fetchone()
-                        if other:
+                        for other in db.execute('SELECT config FROM distribution_plans WHERE profile=?',(profile,)):
                             distribution=json.loads(other[0])
                             if distribution.get('enabled') and 'xhs' in distribution.get('targets',[]):raise ValueError('请先暂停多平台每日计划，避免两个计划重复发布小红书')
                 if not plan["config"].get("expected_user_id"):
                     raise ValueError("请先保存计划并绑定当前小红书账号")
+                # 全自动模式必须由本人明确确认授权；没有确认标记就不启用，只保留草稿和预览。
+                if config["mode"] == "automatic" and not confirmed:
+                    raise publish_guard.ConsentMissing(publish_guard.CONSENT_MESSAGE)
                 if not Path(plan["config"]["root_path"]).is_dir():
                     raise ValueError("素材磁盘或目录不可用")
                 common = self.app.account_setting("schedule_windows", [], profile)
@@ -235,8 +241,10 @@ class AutomationEngine:
             with self.app.db_connection() as db:
                 db.execute('BEGIN IMMEDIATE')
                 if enabled and db.execute("SELECT 1 FROM sqlite_master WHERE name='distribution_plans'").fetchone():
-                    other=db.execute('SELECT config FROM distribution_plans WHERE profile=?',(profile,)).fetchone()
-                    if other and json.loads(other[0]).get('enabled') and 'xhs' in json.loads(other[0]).get('targets',[]):raise ValueError('请先暂停多平台每日计划')
+                    for other in db.execute('SELECT config FROM distribution_plans WHERE profile=?',(profile,)):
+                        distribution=json.loads(other[0])
+                        if distribution.get('enabled') and 'xhs' in distribution.get('targets',[]):
+                            raise ValueError('请先暂停多平台每日计划')
                 db.execute("UPDATE automation_plans SET config=?,enabled=?,state=?,last_error='',updated_at=? WHERE profile_dir=?", (json.dumps(config, ensure_ascii=False), int(enabled), "running" if enabled else "paused", self.app.now_iso(), profile))
                 # Manual tasks are never enabled or paused by an automation plan.
                 db.execute("UPDATE publish_jobs SET status=?,updated_at=? WHERE profile_dir=? AND status=? AND json_extract(payload,'$.automation')=1",
@@ -244,6 +252,11 @@ class AutomationEngine:
             if enabled:
                 self.app.db_set_setting("queue_enabled", True)
                 self.app.QUEUE_WAKE.set()
+            # 自动提交授权只在本人确认启用全自动时生效；暂停计划后需要重新确认。
+            if enabled:
+                if config["mode"] == "automatic": publish_guard.grant_auto_submit(self.app, profile)
+            else:
+                publish_guard.revoke_auto_submit(self.app, profile)
             return self.get_plan(profile)
 
     def incident(self, profile, message, kind="publish_error"):
@@ -251,6 +264,7 @@ class AutomationEngine:
             db.execute("UPDATE automation_plans SET enabled=0,state='attention',last_error=?,updated_at=? WHERE profile_dir=?", (str(message)[:1000], self.app.now_iso(), profile))
             db.execute("UPDATE publish_jobs SET status='paused',updated_at=? WHERE profile_dir=? AND status='queued' AND json_extract(payload,'$.automation')=1", (self.app.now_iso(), profile))
         notifications.add_alert(self.app, profile, profile, kind, message)
+        publish_guard.revoke_auto_submit(self.app, profile)
 
     def slot(self, profile, config, now):
         zone = ZoneInfo(config["timezone"])
@@ -336,7 +350,7 @@ class AutomationEngine:
             with self.app.db_connection() as db:
                 used = self._used_folder_paths(db, profile)
             candidates = [f for f in self.app.scan_folders(config["root_path"], profile=profile) if f.path not in used]
-            candidates = self.app.order_candidates(candidates, self.app.folder_order_mode(), profile)
+            candidates = self.app.order_candidates(candidates, "latest" if config.get("selection") == "latest" else "sequential", profile)
             created = []
             for folder in candidates[:max(1, min(30, int(limit)))]:
                 slot = self.slot(profile, config, now)
@@ -353,7 +367,7 @@ class AutomationEngine:
             if not candidates and plan["enabled"]:
                 notice = (
                     self.app.FOLDER_ORDER_LATEST_EMPTY
-                    if self.app.folder_order_mode() == self.app.FOLDER_ORDER_LATEST
+                    if config.get("selection") == "latest"
                     else "素材已用完，等待你补充新子文件夹；计划仍会定期扫描。"
                 )
                 notifications.add_alert(self.app, profile, profile, "materials_empty", notice)
@@ -367,6 +381,8 @@ class AutomationEngine:
         config = dict(config)
         # The saved plan is a snapshot; explicit empty fields and switches are authoritative.
         source_images = list(folder.images)
+        if config.get("selection") == "latest":
+            source_images.sort(key=lambda path: Path(path).stat().st_mtime_ns, reverse=True)
         if len(source_images) < config["min_images"]:
             raise ValueError(f"素材组“{folder.name}”只有 {len(source_images)} 张图片，少于规则要求的 {config['min_images']} 张")
         selected = source_images[:config["max_images"]]
@@ -487,7 +503,7 @@ class AutomationEngine:
                 changed += 1
         return {"ok": True, "changed": changed}
 
-    def build_review_batch(self, profile, total, daily, root_path="", copy_mode=None, keyword=""):
+    def build_review_batch(self, profile, total, daily, root_path="", copy_mode=None, keyword="", selection=None):
         """按"本次条数 / 每天条数"生成待审核队列（发布笔记页的批量计划）。"""
         total = int(total)
         daily = int(daily)
@@ -497,6 +513,8 @@ class AutomationEngine:
             raise ValueError("每天条数需在 1–5 之间")
         with self.lock:
             config = dict(self.get_plan(profile)["config"])
+            if selection is not None:
+                config["selection"] = "latest" if selection == "latest" else "ordered"
             if copy_mode:
                 if copy_mode not in {"ai", "manual"}:
                     raise ValueError("队列文案方式无效")
@@ -530,9 +548,9 @@ class AutomationEngine:
             candidates = [f for f in self.app.scan_publish_units(config["root_path"], keyword, profile=profile) if f.path not in used]
             # 顺序模式按文件夹自然顺序；最新优先模式只留没发过的，按加入时间倒序。
             candidates.sort(key=lambda c: natural_path_key(c.relative_path))
-            candidates = self.app.order_candidates(candidates, self.app.folder_order_mode(), profile)
+            candidates = self.app.order_candidates(candidates, "latest" if config.get("selection") == "latest" else "sequential", profile)
             if not candidates:
-                if self.app.folder_order_mode() == self.app.FOLDER_ORDER_LATEST:
+                if config.get("selection") == "latest":
                     raise ValueError(self.app.FOLDER_ORDER_LATEST_EMPTY)
                 raise ValueError("素材文件夹里没有新的子文件夹；每个直接放图片的子文件夹只会用一次")
             created = []
@@ -700,16 +718,23 @@ class AutomationEngine:
             return
         payload = json.loads(row["payload"])
         payload["receipt_reference_time"] = row.get("completed_at") or row.get("started_at") or row.get("history_created_at")
+        previous = {}
         try:
             from publish_checks import read_management, match_receipt
+            previous = json.loads(row["receipt_json"] or "{}")
+            with self.app.db_connection() as db:
+                db.row_factory = sqlite3.Row
+                history = dict(db.execute("SELECT * FROM publish_history WHERE id=?", (row["history_id"],)).fetchone())
+                payload.update(self.app.history_evidence(db, history))
+            payload.setdefault("visibility", history["visibility"])
             with self.app.BROWSER_LOCK:
                 if self.app.manual_pending(row["profile_dir"]):
                     return  # Never navigate away from a human's unsubmitted draft.
-                self.app.switch_chrome_profile(row["profile_dir"])
+                connection = self.app.switch_chrome_profile(row["profile_dir"], allow_pair=False)
                 self.app.check_task_identity(payload)
-                receipt = match_receipt(read_management(self.app.XHS_SKILL_DIR), payload)
+                receipt = match_receipt(read_management(self.app.XHS_SKILL_DIR,client=connection["client"]), payload, now=now)
             if receipt["status"] in {"published", "reviewing", "scheduled", "rejected"}:
-                self.app.update_history_status(row["history_id"], receipt["status"])
+                self.app.update_history_status(row["history_id"], receipt["status"], receipt=receipt)
             if receipt["status"] == "published":
                 with self.app.db_connection() as db:
                     archive_row = db.execute(
@@ -724,7 +749,7 @@ class AutomationEngine:
                         "archive_error",
                         f"任务 #{row['id']} 已在笔记管理确认发布，但素材{archive_result}。请手动核对归档。",
                     )
-            due_epoch = float(payload.get("schedule_epoch") or 0)
+            due_epoch = receipts.slot_epoch(payload) or 0
             reference_epoch = due_epoch or datetime.fromisoformat(payload["receipt_reference_time"]).timestamp()
             if receipt["status"] == "rejected" or (now-reference_epoch > 7200 and receipt["status"] != "published"):
                 self.app.db_set_setting("queue_enabled", False)
@@ -740,6 +765,9 @@ class AutomationEngine:
             self.app.db_set_setting("queue_enabled", False)
             self.incident(row["profile_dir"], f"任务 #{row['id']} 无法核对平台结果：{exc}。已暂停后续发布。", "receipt_error")
             next_check = now + 3600
+        if receipts.work_id(previous) and not receipts.work_id(receipt):
+            receipt.update(note_id=receipts.work_id(previous), url=previous.get("url", ""),
+                           verified_slot=previous.get("verified_slot"))
         with self.app.db_connection() as db:
             db.execute("INSERT INTO automation_receipts(job_id,next_check,receipt) VALUES(?,?,?) ON CONFLICT(job_id) DO UPDATE SET next_check=excluded.next_check,receipt=excluded.receipt", (row["id"], next_check, json.dumps(receipt, ensure_ascii=False)))
 

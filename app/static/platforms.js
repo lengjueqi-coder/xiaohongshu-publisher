@@ -20,15 +20,16 @@
     } catch { return {}; }
   }
   function workspace(saved={}) {
-    return {active:'',kind:saved.kind||'image',shared:{title:'',content:'',tags:'',files:[],...saved.shared},settings:{douyin:{...defaults('douyin'),...saved.settings?.douyin},channels:{...defaults('channels'),...saved.settings?.channels}},bindings:{},snapshots:{},receipts:{},outcomes:saved.outcomes||{},tabs:[],busy:false,targets:new Set(['douyin']),checks:[],message:'连接官方页面后，即可同步素材、文案和发布设置。',view:'publish'};
+    return {active:'',kind:saved.kind||'image',shared:{title:'',content:'',tags:'',files:[],...saved.shared},settings:{douyin:{...defaults('douyin'),...saved.settings?.douyin},channels:{...defaults('channels'),...saved.settings?.channels}},bindings:{},savedBindings:{},login:{},snapshots:{},receipts:{},outcomes:saved.outcomes||{},tabs:[],busy:false,targets:new Set(['douyin']),checks:[],message:'连接官方页面后，即可同步素材、文案和发布设置。',view:'publish'};
   }
   const s=workspace();
   function changeProfile(profile) {
-    if (!profile || profile===currentProfile) return;
+    if (!profile) return;
+    // 首屏打开时还没有记录过账号：这时只认下来，不能当成“换了账号”清掉刚选的视频。
+    if (!currentProfile) { currentProfile=profile; return; }
+    if (profile===currentProfile) return;
     currentProfile=profile;
-    xhsVideo='';
-    const videoLabel=$('xhsVideoName');
-    if (videoLabel) videoLabel.textContent='尚未选择视频';
+    setXhsVideo('');
     const active=s.active;
     Object.assign(s,workspace(readDraft(profile)),{active,targets:new Set([active||'douyin'])});
     if(active) { render();refresh().then(render).catch(error=>{s.message=error.message;render();}); }
@@ -50,10 +51,58 @@
   function upload(){return `<section class="mp-upload"><input id="mpFileInput" type="file" hidden ${s.kind==='image'?'multiple accept="image/*"':'accept="video/*"'}><button class="mp-drop" type="button" data-action="choose"><span class="mp-plus">＋</span><strong>${s.kind==='image'?'选择图片':'选择视频'}</strong><small>${s.kind==='image'?(s.active==='douyin'?'最多 35 张，单张不超过 50MB':'最多 18 张，单张不超过 20MB'):(s.active==='douyin'?'3 小时以内，单个不超过 64GB':'8 小时以内，单个不超过 20GB')}</small></button><ol class="mp-files">${s.shared.files.map((f,i)=>`<li><span>${i+1}. ${esc(f.split('/').pop())}</span><button type="button" data-remove="${i}" aria-label="移除素材">×</button></li>`).join('')}</ol><div class="mp-inline"><button type="button" data-action="upload">上传到${names[s.active]}</button><button type="button" data-action="reuse">从小红书带入素材和文案</button></div></section>`;}
   function caption(){return `${input('title',s.active==='douyin'?'作品标题':s.kind==='image'?'图文标题':'共用标题',s.active==='douyin'?'添加作品标题':s.kind==='image'?'填写标题，22 个字符内':'用作其他平台标题与本平台短标题')}<div class="mp-row mp-description"><span>${s.active==='douyin'?'作品正文':s.kind==='image'?'图文描述':'视频描述'}</span><div class="mp-editor"><textarea data-field="content" placeholder="${s.active==='douyin'?'添加作品描述…':'添加描述'}">${esc(s.shared.content)}</textarea><div class="mp-editor-foot"><button type="button" data-action="topic">#${s.active==='douyin'?'添加话题':'话题'}</button><button type="button" data-action="native" title="此项需在官方页面选择，暂不支持自动分发">@${s.active==='douyin'?'好友':'视频号'}</button><span>${s.shared.content.length} / 1000</span></div></div></div>${input('tags','话题','用逗号或 # 分隔，例如 摄影,光影')}<p class="mp-common-note">标题、正文、话题和素材在抖音、视频号之间共用。平台设置分别保存。自动核对覆盖本页所列字段；自定义封面、@、链接需在官方页面操作，尚不属于自动分发核对范围。</p>`;}
   function declaration(){return `<label class="mp-row"><span>${s.active==='douyin'?'自主声明':'视频标注'}</span><select data-field="declaration">${declarations[s.active].map(v=>`<option ${s.settings[s.active].declaration===v?'selected':''}>${esc(v)}</option>`).join('')}</select></label>${s.active==='douyin'&&s.settings.douyin.declaration==='内容为转载信息'?`<label class="mp-row"><span>取材来源</span><select data-field="repost_origin"><option value="">请选择</option><option value="external" ${s.settings.douyin.repost_origin==='external'?'selected':''}>取材站外</option><option value="internal" ${s.settings.douyin.repost_origin==='internal'?'selected':''}>取材站内（需在抖音选原作品）</option></select></label>`:''}${s.active==='channels'&&s.settings.channels.declaration==='内容为自行拍摄'?input('shoot_date','拍摄日期','','type="date"')+input('shoot_region','拍摄地点','官方名称，用 / 分隔，例如 中国 / 北京'):''}${s.active==='channels'&&s.settings.channels.declaration==='内容为转载'?input('repost_source','转载来源','填写转载来源'):''}`;}
-  function render(){if(!s.active)return;const p=s.active;const connected=s.bindings[p];const snapshot=s.snapshots[p];const d=s.settings[p];
+  function loginMessage(account){
+    if(!account)return '正在读取工作室账号…';
+    if(account.state==='verified'&&Date.now()>=account.expires_at*1000)return '上次核实结果已过期，请重新核对登录。';
+    return account.detail||'请核对登录。';
+  }
+  function isVerified(account){
+    return account?.state==='verified'&&!account.expired&&account.expires_at*1000>Date.now();
+  }
+  function syncLoginStatus(data,verified){
+    if(data.profile_dir!==state.activeProfile||data.profile_dir!==currentProfile||!s.active)return;
+    const account=data.accounts?.[s.active];
+    if(!account||(!verified&&s.login[s.active]?.state==='closed'))return;
+    if(!isVerified(account)){
+      delete s.bindings[s.active];
+      const reset=$('pagePlatforms').querySelector('[data-action="open"]');
+      if(reset){reset.setAttribute?.('data-unavailable','');reset.disabled=true;}
+    }
+    s.login[s.active]=account;
+    const saved=s.savedBindings[s.active];
+    if(verified&&isVerified(account)&&saved?.account_id===account.account_id&&account.tab_id){
+      s.bindings[s.active]=s.savedBindings[s.active]={...saved,tab_id:account.tab_id};
+      const select=$('mpTabs');
+      if(select)select.value=saved.client_id+':'+account.tab_id;
+      const reset=$('pagePlatforms').querySelector('[data-action="open"]');
+      if(reset){reset.removeAttribute?.('data-unavailable');reset.disabled=s.busy;}
+    }
+    // A passive status refresh must not recreate focused form fields or write drafts.
+    const message=$('pagePlatforms').querySelector('.mp-login');
+    if(message)message.textContent=loginMessage(account);
+    const dot=$('pagePlatforms').querySelector('.mp-status-dot');
+    dot?.classList?.toggle('online',isVerified(account));
+  }
+  function render(){if(!s.active)return;
+    const p=s.active, connected=s.bindings[p], saved=s.savedBindings[p]||connected;
+    const login=s.login[p];
+    const identity=saved?[saved.account,saved.account_id].filter(Boolean).join(' · '):'尚未绑定账号';
     $('pagePlatforms').innerHTML=`<div class="mp-workspace mp-${p}">
       <div class="mp-heading"><div><span>${p==='douyin'?'抖音创作者中心':'视频号 · 助手'}</span><h1>${p==='douyin'?'作品发布':s.kind==='image'?'图文管理 / 发表动态':'视频管理 / 发表动态'}</h1></div><button type="button" data-action="history">发布记录</button></div>
-      <div class="mp-connect"><span class="mp-status-dot ${connected?'online':''}"></span><strong title="${esc(connected?.account_id||'')}">${esc(connected?.account||'尚未连接官方发布页')}</strong><select id="mpTabs"><option value="">选择 Chrome 中的${names[p]}页面</option>${s.tabs.filter(t=>t.platform===p).map(t=>`<option value="${esc(t.client_id+':'+t.id)}" ${connected?.tab_id===t.id?'selected':''}>${esc(t.title)} · ${t.id}</option>`).join('')}</select><button type="button" data-action="refresh">刷新页面列表</button><button type="button" data-action="bind">连接</button><button type="button" data-action="open">新建发布页</button><button type="button" data-action="native">查看官方页</button></div>
+      <div class="mp-connect">
+        <span class="mp-status-dot ${isVerified(login)?'online':''}"></span>
+        <strong title="${esc(identity)}">${esc(identity)}</strong>
+        <select id="mpTabs" aria-label="已打开的${names[p]}官方页面">
+          <option value="">查看 Chrome 中的${names[p]}页面</option>
+          ${s.tabs.filter(t=>t.platform===p).map(t=>`<option value="${esc(t.client_id+':'+t.id)}" ${connected?.tab_id===t.id?'selected':''}>${esc(t.title)} · ${t.id}</option>`).join('')}
+        </select>
+        <button type="button" data-action="refresh">刷新页面列表</button>
+        ${saved?'<button type="button" data-action="recheck">重新核对登录</button>':'<button type="button" data-action="bind">连接所选页面</button>'}
+        <button type="button" data-action="open" title="会重置官方发布页，请先保存草稿" ${saved&&!connected?'data-unavailable':''}>复位发布页</button>
+        <button type="button" data-action="cleanup" title="关掉以前遗留的多余官方标签，保留固定发布页">清理多余发布页</button>
+        <button type="button" data-action="native">查看官方页</button>
+        <small class="mp-login" role="status">${esc(loginMessage(login))}</small>
+      </div>
       <div class="mp-tabs"><button type="button" data-kind="video" class="${s.kind==='video'?'selected':''}">发布视频</button><button type="button" data-kind="image" class="${s.kind==='image'?'selected':''}">发布图文</button></div>
       <div class="mp-body ${p==='channels'?'mp-channels-columns':''}">
         ${p==='channels'?upload():''}
@@ -74,14 +123,20 @@
   async function run(task){if(s.busy)return;s.busy=true;render();try{await task();}catch(e){s.message=e.message;}finally{s.busy=false;render();}}
   function takeSnapshot(platform,data){
     s.snapshots[platform]=data.snapshot;
-    if(data.binding) {s.bindings[platform]=data.binding;window.runtimeStatus?.refresh();}
+    if(data.binding) {s.savedBindings[platform]=s.bindings[platform]=data.binding;window.runtimeStatus?.refresh();}
   }
-  async function refresh(){const r=await call('tabs');s.tabs=r.tabs;if(r.bindings)s.bindings=r.bindings;}
+  async function refresh(){
+    const r=await call('tabs');
+    s.tabs=r.tabs;
+    s.bindings=r.bindings||{};
+    s.savedBindings=r.saved_bindings||s.bindings;
+    s.login=r.accounts||{};
+  }
   async function doFill(platform,frozen=payload(platform)){const r=await call(platform==='xhs'?'xhs-prepare':'prepare',frozen);if(platform!=='xhs')takeSnapshot(platform,r);s.checks=r.checks||[];if(r.verified)s.receipts[platform]={id:r.receipt,payload:JSON.stringify(frozen)};else delete s.receipts[platform];s.message=r.verified?`${names[platform]}：逐项核对通过，尚未发布。`:`${names[platform]}：存在不一致，已停止。`;return r;}
   async function options(field){if(s.busy)return;s.busy=true;render();let r;try{r=await call('options',{platform:s.active,field});}finally{s.busy=false;render();}const dialog=$('mpOptions');$('mpOptionsTitle').textContent='选择官方'+({collection:'合集',music:'音乐',location:'位置',activity:'活动',hotspot:'热点'}[field]);const list=items=>{$('mpOptionList').replaceChildren();if(!items.length)$('mpOptionList').textContent='官方页面没有可用选项，可搜索或在官方页面完成后读取核对。';items.forEach(item=>{const b=document.createElement('button');b.type='button';b.textContent=item.detail||item.label;b.onclick=()=>{s.settings[s.active][field]=item.label;invalidate();dialog.close();render();};$('mpOptionList').append(b);});};list(r.options);$('mpOptionSearch').onclick=async()=>{try{const result=await call('options',{platform:s.active,field,query:$('mpOptionQuery').value});list(result.options);}catch(e){$('mpOptionList').textContent=e.message;}};dialog.showModal();}
   function bindUI(){const root=$('pagePlatforms');
     root.querySelectorAll('[data-field]').forEach(e=>e.addEventListener('input',()=>{const key=e.dataset.field;let value=e.type==='radio'&&key==='allow_download'?e.value==='true':e.value;if(['title','content','tags'].includes(key))s.shared[key]=value;else s.settings[s.active][key]=value;invalidate();if(key==='content'){const counter=root.querySelector('.mp-editor-foot>span');if(counter)counter.textContent=value.length+' / 1000';}if(key==='publish_mode'||key==='declaration')render();}));
-    root.querySelectorAll('[data-kind]').forEach(e=>e.onclick=()=>{if(s.kind===e.dataset.kind)return;s.kind=e.dataset.kind;s.shared.files=[];invalidate();s.message='已切换素材类型，请新建对应的官方发布页后上传。';render();});
+    root.querySelectorAll('[data-kind]').forEach(e=>e.onclick=()=>{if(s.kind===e.dataset.kind)return;s.kind=e.dataset.kind;s.shared.files=[];invalidate();s.message='已切换素材类型，请复位对应的官方发布页后上传。';render();});
     root.querySelectorAll('[data-target]').forEach(e=>e.onchange=()=>{if(e.checked)s.targets.add(e.dataset.target);else s.targets.delete(e.dataset.target);render();});
     root.querySelectorAll('[data-remove]').forEach(e=>e.onclick=()=>{s.shared.files.splice(Number(e.dataset.remove),1);invalidate();render();});
     root.querySelectorAll('[data-options]').forEach(e=>e.onclick=()=>options(e.dataset.options).catch(err=>{s.message=err.message;render();}));
@@ -101,7 +156,7 @@
         run(async()=>{
           const accounts=await call('tabs');if(accounts.bindings)s.bindings=accounts.bindings;
           if(profile!==state.activeProfile)throw Error('账号已切换，请重新核对这份稿件。');
-          const reviewed=reviewAccounts(targets,s.bindings,profile);
+          const reviewed=reviewAccounts(targets,s.bindings,profile,accounts.accounts);
           if(frozen.channels && ((frozen.xhs && frozen.xhs.payload.visibility!=='公开可见') ||
             (frozen.douyin && frozen.douyin.visibility!=='public'))) {
             throw Error('视频号只支持公开发表。请取消勾选视频号，或在确认可公开后调整其他平台的可见范围。');
@@ -116,14 +171,25 @@
       // Read current select before render() rebuilds the form.
       const selected=$('mpTabs')?.value;
       run(async()=>{
-        if(action==='refresh'){await refresh();s.message='请选择对应账号的官方页面并点击连接。';}
+        if(action==='refresh'){await refresh();s.message=loginMessage(s.login[s.active]);}
+        if(action==='recheck'){
+          const profile=state.activeProfile;
+          const data=await window.runtimeStatus?.refresh(true);
+          if(profile!==state.activeProfile)throw Error('工作室已切换，请重新核对。');
+          if(!data)throw Error('核对未完成，请稍后重试。');
+          if(!data.busy)await refresh();
+          s.login[s.active]=data.accounts[s.active];
+          s.message=loginMessage(s.login[s.active]);
+        }
         if(action==='bind'){
           if(!selected)throw Error('请选择一个官方页面');
           const [client,id]=selected.split(':');
-          const current=s.bindings[s.active];
-          if(current&&!window.confirm('重新核对并连接'+names[s.active]+'？\\n当前绑定：'+current.account+' · '+current.account_id+'\\n连接到其他账号后，旧任务将无法继续。'))return;
-          const r=await call('bind',{platform:s.active,client_id:client,tab_id:Number(id)});takeSnapshot(s.active,r);invalidate();s.message='已连接 '+(r.binding.account||names[s.active])+'。';}
-        if(action==='open'){const r=await call('open',{platform:s.active,media_type:s.kind,client_id:s.bindings[s.active]?.client_id});takeSnapshot(s.active,r);await refresh();invalidate();s.message='已新建官方发布页，可上传素材。';}
+          const r=await call('bind',{platform:s.active,client_id:client,tab_id:Number(id)});
+          takeSnapshot(s.active,r);
+          await refresh();
+          s.message='已连接 '+(r.binding.account||names[s.active])+'。';}
+        if(action==='open'){const r=await call('open',{platform:s.active,media_type:s.kind,client_id:s.bindings[s.active]?.client_id});takeSnapshot(s.active,r);await refresh();invalidate();s.message='已把本平台的固定发布页复位，可上传素材。';}
+        if(action==='cleanup'){const r=await call('cleanup-tabs');await refresh();s.message=r.message;}
         if(action==='native'||action==='cover'){await call('focus',{platform:s.active});s.message=action==='cover'?'请在官方页编辑封面；返回后点击“读取官方页核对”。':'官方页面已打开，返回后可重新核对填写结果。';}
         if(action==='choose'){const r=await call('choose-files',{media_type:s.kind});if(r.files.length){s.shared.files=r.files;invalidate();s.message='已选择素材，请上传到对应平台。';}}
         if(action==='upload'){if(!s.shared.files.length)throw Error('请先选择素材');s.message='上传中…';const r=await call('upload',{platform:s.active,media_type:s.kind,files:s.shared.files});takeSnapshot(s.active,r);invalidate();s.message='素材上传完成，接下来填写文案和设置。';}
@@ -137,10 +203,13 @@
   function suspend(){$('pagePlatforms').hidden=true;$('appShell').classList.remove('platform-view');}
   function select(platform){if(s.busy)return;changeProfile(state.activeProfile);document.body.dataset.publishingPlatform=platform;if(platform==='xhs'){s.active='';suspend();$('platformBtn').querySelector('.xhs-badge').textContent='小红书';showView('publish');}else{const previous=s.active;s.active=platform;if(s.targets.size===1&&(!previous||s.targets.has(previous)))s.targets=new Set([platform]);$('platformBtn').querySelector('.xhs-badge').textContent=names[platform];show();refresh().then(render).catch(e=>{s.message=e.message;render();});}$('platformMenu').style.display='none';document.querySelectorAll('[data-platform]').forEach(e=>e.classList.toggle('active',e.dataset.platform===platform));}
 
-  function reviewAccounts(targets,bindings,profile){
+  function reviewAccounts(targets,bindings,profile,accounts={}){
     const identity=state.accounts.find(a=>a.dir===profile)?.identity;
     return Object.fromEntries(targets.map(t=>{
+      if(!isVerified(accounts[t]))throw Error(names[t]+' · '+loginMessage(accounts[t]));
       const account=t==='xhs'?{account:identity?.nickname,account_id:identity?.user_id}:bindings[t];
+      if(accounts[t]?.account_id&&account?.account_id!==accounts[t].account_id)throw Error(names[t]+'的账号已经变化，请重新核对。');
+      if(!account?.account_id&&accounts[t]?.detail)throw Error(names[t]+' · '+accounts[t].detail);
       if(!account?.account_id)throw Error('请先核实'+names[t]+'的发布账号');
       return [t,{account:account.account,account_id:account.account_id}];
     }));
@@ -169,10 +238,48 @@
   };
   async function chooseXhsVideo(){
     try {
-      changeProfile(state.activeProfile);
+      const profile=state.activeProfile;
+      changeProfile(profile);
       const {files} = await call('choose-files',{media_type:'video'});
-      if(files.length){xhsVideo=files[0];$('xhsVideoName').textContent=xhsVideo.split('/').pop();}
+      if(files.length && profile===state.activeProfile)await setXhsVideo(files[0]);
     } catch(error){window.alert(error.message);}
+  }
+  // 系统选择框翻目录不方便时，可以直接粘贴成片.mp4 的完整路径。
+  let coverRevision=0;
+  async function setXhsVideo(path){
+    const value=String(path||'').trim();
+    xhsVideo=value;
+    if($('xhsVideoPath'))$('xhsVideoPath').value=value;
+    if($('xhsVideoName'))$('xhsVideoName').textContent=value?value.split('/').pop():'尚未选择视频';
+    const revision=++coverRevision, profile=state.activeProfile;
+    const img=$('xhsVideoCover'), info=$('xhsVideoCoverStatus');
+    if(!img||!info)return;
+    img.hidden=true;
+    img.removeAttribute?.('src');
+    info.textContent=value?'正在核对封面…':'选择成片后核对独立封面';
+    if(!value)return;
+    const root=$('rootPath')?.value?.trim()||'';
+    if(!root){info.textContent='请先选择素材文件夹，以便核对成片封面。';return;}
+    try {
+      const cover=await findVideoCover(root,value,profile);
+      if(revision!==coverRevision||profile!==state.activeProfile)return;
+      info.textContent=cover?'独立封面 · '+cover.split('/').pop():'未找到独立封面，使用平台默认封面。';
+      if(cover){
+        img.src='/api/image?path='+encodeURIComponent(cover);
+        img.hidden=false;
+      }
+    } catch (error){
+      if(revision===coverRevision&&profile===state.activeProfile)info.textContent=error.message;
+    }
+  }
+  document.addEventListener?.('change',e=>{if(e.target&&e.target.id==='xhsVideoPath')setXhsVideo(e.target.value);});
+  async function findVideoCover(root,videoPath,profile){
+    if(!root||!videoPath)return '';
+    const response=await fetch('/api/material/cover',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({root_path:root,video_path:videoPath,profile_dir:profile})});
+    const data=await response.json();
+    if(!response.ok||data.error||typeof data.cover!=='string')throw Error(data.error||'无法核对视频封面，请重新选择。');
+    return data.cover;
   }
   async function fromXhs(targetNames,x,video=false,prepareOnly=false,includeXhs=true){
     if(s.busy)return;
@@ -180,6 +287,8 @@
     changeProfile(state.activeProfile);
     if(!includeXhs&&!targetNames.length)throw Error('请至少选择一个发布平台。');
     s.busy=true;
+    // 任何一步卡住（网络、官方页面）都不能让整个同步入口永久点不动。
+    const watchdog=setTimeout(()=>{s.busy=false;},180000);
     try {
       const kind=video?'video':'image';
       const version=await (await fetch('/api/version',{cache:'no-store'})).json();
@@ -191,6 +300,11 @@
       if(x.publish_mode==='scheduled'&&!x.schedule_time)throw Error('请先选择定时发布时间。');
       const source={...x,images:video?[]:files,video_path:video?selectedVideo:''};
       if(video)delete source.allow_copy;
+      // 成片文件夹里带了封面就一起带上，三个平台都用这张图做封面。
+      if(video&&!source.cover){
+        const cover=await findVideoCover($('rootPath')?.value?.trim()||x.material_root||x.folder_path||'',selectedVideo,x.profile_dir);
+        if(cover)source.cover=cover;
+      }
       const targets=includeXhs?{xhs:{media_type:kind,payload:source}}:{};
       const warnings=[];
       const visibility={'公开可见':'public','仅自己可见':'private','仅互关好友可见':'friends'}[x.visibility];
@@ -198,17 +312,19 @@
       if(targetNames.includes('channels')&&visibility!=='public'){
         throw Error('视频号只支持公开发表。请取消勾选视频号，或在确认可公开后将稿件改为公开可见。');
       }
-      const {bindings}=await call('tabs');
-      const reviewed=reviewAccounts(includeXhs?['xhs',...targetNames]:targetNames,bindings,x.profile_dir);
-      const summary=includeXhs?[['小红书',reviewed.xhs.account,reviewed.xhs.account_id,x.visibility].join(' · ')]:[];
+      const {bindings,accounts}=await call('tabs');
+      const reviewed=reviewAccounts(includeXhs?['xhs',...targetNames]:targetNames,bindings,x.profile_dir,accounts);
+      const summary=includeXhs?[['小红书',reviewed.xhs.account,reviewed.xhs.account_id,x.visibility,x.album||'不选择合集'].join(' · ')]:[];
       for(const platform of targetNames){
         const binding=bindings[platform];
         if(!binding?.account_id)throw Error('请在'+names[platform]+'工作台连接已登录的官方页面');
         const dy=platform==='douyin';
         const d={...s.settings[platform],platform,media_type:kind,files,title:x.title,content:x.content,tags:x.tags,
-          publish_mode:x.publish_mode,schedule_time:x.schedule_time,collection:x.album||'不选择合集',
+          publish_mode:x.publish_mode,schedule_time:x.schedule_time,
+          collection:(s.settings[platform]||{}).collection||'不选择合集',
           location:x.location||'不显示位置',visibility:dy?visibility:'public',
           declaration:declarationsFromXhs[x.declaration]?.[dy?0:1]||declarations[platform][0]};
+        if(video&&source.cover)d.cover=source.cover;
         d.shoot_region=(d.shoot_region||'').split('/').map(v=>v.trim()).filter(Boolean);
         if(dy&&d.declaration==='内容为转载信息'){
           if(x.repost_origin!=='external')throw Error('请在小红书转载设置选择抖音取材来源。站内转载需到抖音关联原作品。');
@@ -232,7 +348,8 @@
       }
       if(targetNames.length&&(x.mentions?.length||x.activities?.length||x.original||x.allow_copy===false))warnings.push('小红书的 @、关联活动、原创和正文复制设置仅用于小红书。');
       const caption=[(prepareOnly?'仅填写，不提交':'确认发布')+'《'+x.title+'》',
-        (video?'视频 · '+selectedVideo.split('/').pop():files.length+' 张图片')+' · '+(x.schedule_time||'立即发布'),
+        (video?'视频 · '+selectedVideo.split('/').pop():files.length+' 张图片')+' · '+(x.schedule_time?'北京时间 '+x.schedule_time.replace('T',' '):'立即发布'),
+        ...(video?[source.cover?'独立封面 · '+source.cover.split('/').pop():'无独立封面，使用平台默认封面']:[]),
         '',...summary,...warnings].join('\n');
       if(!window.confirm(caption))return;
       const body={profile_dir:x.profile_dir,sync_from:'xhs',source_payload:source,targets,
@@ -246,8 +363,8 @@
         if(!resume.ok)throw Error((await resume.json()).error||'恢复分发失败');
       }
       await window.distributionUI.showRecords();
-    } finally{s.busy=false;}
+    } finally{clearTimeout(watchdog);s.busy=false;}
   }
-  window.platformWorkspace={get active(){return s.active;},get busy(){return s.busy;},show,suspend,select,changeProfile,history(){show();document.querySelector('[data-action=history]').click();},video(){s.kind='video';s.shared.files=[];s.targets=new Set(['xhs','douyin']);select('douyin');},getSettings(){changeProfile(state.activeProfile);return JSON.parse(JSON.stringify(s.settings));},getMaterial(){return {files:[...s.shared.files],kind:s.kind};},applyCopy(copy){s.shared.title=copy.title;s.shared.content=copy.content;if(copy.short_title)s.settings.channels.short_title=copy.short_title;invalidate();render();},chooseXhsVideo,fromXhs};
+  window.platformWorkspace={syncLoginStatus,get active(){return s.active;},get busy(){return s.busy;},show,suspend,select,changeProfile,history(){show();document.querySelector('[data-action=history]').click();},video(){s.kind='video';s.shared.files=[];s.targets=new Set(['xhs','douyin']);select('douyin');},getSettings(){changeProfile(state.activeProfile);return JSON.parse(JSON.stringify(s.settings));},getMaterial(){return {files:[...s.shared.files],kind:s.kind};},applyCopy(copy){s.shared.title=copy.title;s.shared.content=copy.content;if(copy.short_title)s.settings.channels.short_title=copy.short_title;invalidate();render();},chooseXhsVideo,setXhsVideo,fromXhs};
   document.querySelectorAll('[data-platform]').forEach(e=>e.addEventListener('click',()=>select(e.dataset.platform)));
 })();

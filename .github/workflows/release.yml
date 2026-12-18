@@ -33,7 +33,10 @@ jobs:
           node-version: "22"
 
       - name: Apply maintained vendor integration
-        run: python tools/prepare_vendor.py
+        run: |
+          python tools/prepare_vendor.py
+          python tools/prepare_vendor.py
+          (cd app/vendor/xiaohongshu-skills && sha256sum -c ../../../patches/vendor-xiaohongshu-skills.sha256)
 
       - name: Run test suite
         run: python -m unittest discover -s app -p '*tests.py' -v
@@ -43,7 +46,9 @@ jobs:
 
       - name: Build update package
         if: startsWith(github.ref, 'refs/tags/v')
-        run: python tools/package_release.py --tag "$GITHUB_REF_NAME" --output-dir dist
+        run: |
+          python tools/package_release.py --tag "$GITHUB_REF_NAME" --output-dir dist
+          (cd dist && sha256sum -c xhs-assistant-mac.zip.sha256)
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

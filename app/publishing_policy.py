@@ -34,6 +34,16 @@ def natural_path_key(path):
     return [natural_key(part) for part in str(path or "").split("/")]
 
 
+def schedule_minute(value):
+    """Only complete local minutes; reject a missing day, nonzero seconds or trailing text."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(?::00)?", value.strip()):
+        raise ValueError("定时请填写完整日期和时间，精确到分钟")
+    try:
+        return datetime.fromisoformat(value.strip()).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        raise ValueError("定时日期或分钟无效，请重新核对") from None
+
+
 def schedule_epoch(payload):
     raw = str(payload.get("schedule_time") or "").strip()
     if not raw:

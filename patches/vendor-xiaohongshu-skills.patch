@@ -1,8 +1,25 @@
 diff --git a/extension/background.js b/extension/background.js
-index 773fd89..e536236 100644
+index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e6a10ab65 100644
 --- a/extension/background.js
 +++ b/extension/background.js
-@@ -11,6 +11,19 @@
+@@ -4,31 +4,60 @@
+  * 连接 Python bridge server（ws://localhost:9333），接收命令并执行：
+  * - navigate / wait_for_load: chrome.tabs.update + onUpdated
+  * - evaluate / has_element 等: chrome.scripting.executeScript (MAIN world)
+- * - click / input 等 DOM 操作: chrome.tabs.sendMessage → content.js
+- * - screenshot: chrome.tabs.captureVisibleTab
+- * - get_cookies: chrome.cookies.getAll
++ * - click / input 等 DOM 操作: 在官方页面的 MAIN world 执行
++ * - screenshot: chrome.debugger + Page.captureScreenshot
++ *
++ * 权限（与 manifest.json 一致，改动时需同步）：
++ * - tabs：列出、打开、切换、关闭三个平台的官方工作页；读取标签地址用于配对。
++ * - storage：保存工作页标签编号和本扩展的连接编号（不含任何账号或会话信息）。
++ * - scripting：只在已核对过的官方页面读取/填写表单。
++ * - alarms：保持后台连接；定时收起软件自己遗留的官方页。
++ * - debugger：上传本地文件、点击官方按钮、截图；每次用完立即 detach。
++ * - 不声明 cookies 权限，不读取、不记录、不导出任何 Cookie 或会话信息。
+  */
  
  const BRIDGE_URL = "ws://localhost:9333";
  let ws = null;
@@ -22,7 +39,11 @@ index 773fd89..e536236 100644
  
  // 保持 service worker 存活：有开放的 WebSocket 连接时 Chrome 不会终止 SW
  // 额外加 alarm 作为保底
-@@ -21,14 +34,21 @@ chrome.alarms.onAlarm.addListener(() => {
+ chrome.alarms.create("keepAlive", { periodInMinutes: 0.4 });
++// Only an explicit cleanup request may close a recorded, inactive management tab.
+ chrome.alarms.onAlarm.addListener(() => {
+   if (!ws || ws.readyState !== WebSocket.OPEN) connect();
+ });
  
  // ───────────────────────── WebSocket ─────────────────────────
  
@@ -43,12 +64,13 @@ index 773fd89..e536236 100644
    ws.onopen = () => {
      console.log("[XHS Bridge] 已连接到 bridge server");
 -    ws.send(JSON.stringify({ role: "extension" }));
-+    socket.send(JSON.stringify({ role: "extension", client_id:clientId, caps:["app_open", "window_minimize", "platforms_v1", "xhs_background_tabs", "platforms_background_v1"] }));
++    // no_cookies_v1：本版权限已收紧（无 cookies 权限、无页面常驻脚本），软件据此提示旧版扩展。
++    socket.send(JSON.stringify({ role: "extension", client_id:clientId, caps:["app_open", "window_minimize", "platforms_v1", "xhs_background_tabs", "platforms_background_v1", "platforms_tabs_v1", "xhs_cleanup", "tabs_report_v1", "human_actions_v1", "no_cookies_v1", "quiet_tabs_v2"] }));
 +    chrome.tabs.query({}).then(tabs => tabs.forEach(announcePair));
    };
  
    ws.onmessage = async (event) => {
-@@ -40,9 +60,9 @@ function connect() {
+@@ -40,9 +69,9 @@ function connect() {
      }
      try {
        const result = await handleCommand(msg);
@@ -60,7 +82,7 @@ index 773fd89..e536236 100644
      }
    };
  
-@@ -54,6 +74,9 @@ function connect() {
+@@ -54,6 +83,9 @@ function connect() {
    ws.onerror = (e) => {
      console.error("[XHS Bridge] WS 错误", e);
    };
@@ -70,12 +92,12 @@ index 773fd89..e536236 100644
  }
  
  // ───────────────────────── 命令路由 ─────────────────────────
-@@ -62,6 +85,24 @@ async function handleCommand(msg) {
+@@ -62,6 +94,39 @@ async function handleCommand(msg) {
    const { method, params = {} } = msg;
  
    switch (method) {
 +    case "xhs_owned_tab": {
-+      const tab = await ownedXhsTab(params.scope, params.create === true);
++      const tab = await ownedXhsTab(params.scope, params.create === true, params.tabId);
 +      return {id: tab.id};
 +    }
 +    case 'open_tab': {
@@ -87,15 +109,30 @@ index 773fd89..e536236 100644
 +    }
 +    case 'close_tab': {
 +      const tab=await chrome.tabs.get(Number(params.tabId));
++      if(tab.active || tab.pendingUrl)throw new Error('正在查看或切换页面，未关闭');
 +      if(!/^https:\/\/(www\.)?xiaohongshu\.com\//.test(tab.url))throw new Error('只允许关闭临时小红书消费者页面');
 +      await chrome.tabs.remove(tab.id);return true;
 +    }
 +    case "platform":
 +      return await platformCommand(params);
++    case "xhs_cleanup":
++      return await cmdXhsCleanup();
++    case "list_tabs":
++      // 只读清单：客户端据此核对“只保留三个工作页”。
++      return await cmdListTabs();
++    case "human_click":
++      // 像人一样点：多段移动 + 悬停 + 按下抬起之间有停顿，且不会在同一点连点。
++      return await cmdHumanClick(params);
++    case "human_type":
++      // 像人一样打字：逐字输入、自然间隔、偶发按错再退格。
++      return await cmdHumanType(params);
++    case "publish_button":
++      // 找到 closed-shadow 里的真实提交按钮，用真实鼠标轨迹点它。
++      return await cmdPublishButton(params);
      // ── 导航 ──
      case "navigate":
        return await cmdNavigate(params);
-@@ -69,6 +110,13 @@ async function handleCommand(msg) {
+@@ -69,6 +134,13 @@ async function handleCommand(msg) {
      case "wait_for_load":
        return await cmdWaitForLoad(params);
  
@@ -109,18 +146,23 @@ index 773fd89..e536236 100644
      // ── 截图 ──
      case "screenshot_element":
        return await cmdScreenshot(params);
-@@ -76,6 +124,10 @@ async function handleCommand(msg) {
+@@ -76,9 +148,13 @@ async function handleCommand(msg) {
      case "set_file_input":
        return await cmdSetFileInputViaDebugger(params);
  
+-    // ── Cookies ──
 +    // 通过 CDP 发送真实鼠标点击（isTrusted），部分 Vue 组件只认真实事件
 +    case "trusted_click":
 +      return await cmdTrustedClick(params);
 +
-     // ── Cookies ──
++    // ── Cookie 读取已移除：不接触任何标签页，直接拒绝 ──
      case "get_cookies":
-       return await cmdGetCookies(params);
-@@ -101,15 +153,18 @@ async function handleCommand(msg) {
+-      return await cmdGetCookies(params);
++      throw new Error("XHS Bridge 已移除 Cookie 读取能力，不再提供该命令");
+ 
+     // ── 在页面主 world 执行 JS（可访问 window.__INITIAL_STATE__ 等） ──
+     case "evaluate":
+@@ -101,15 +177,18 @@ async function handleCommand(msg) {
  
  // ───────────────────────── 导航 ─────────────────────────
  
@@ -143,20 +185,26 @@ index 773fd89..e536236 100644
    await waitForTabComplete(tab.id, null, timeout);
    return null;
  }
-@@ -147,12 +202,65 @@ async function waitForTabComplete(tabId, expectedUrlPrefix, timeout) {
+@@ -147,24 +226,72 @@ async function waitForTabComplete(tabId, expectedUrlPrefix, timeout) {
    });
  }
  
+-// ───────────────────────── 截图 ─────────────────────────
 +// ───────────────────────── 工作台窗口 ─────────────────────────
-+
+ 
+-async function cmdScreenshot() {
+-  const tab = await getOrOpenXhsTab();
+-  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+-  return { data: dataUrl.split(",")[1] };
 +function isAppUrl(raw) {
 +  try {
 +    return new URL(raw).origin === "http://127.0.0.1:5818";
 +  } catch {
 +    return false;
 +  }
-+}
-+
+ }
+ 
+-// ───────────────────────── Cookies ─────────────────────────
 +async function cmdOpenAppTab({ url }) {
 +  if (!url || !isAppUrl(url)) throw new Error("工作台地址无效");
 +  const target = new URL(url);
@@ -185,7 +233,9 @@ index 773fd89..e536236 100644
 +  await chrome.windows.update(tab.windowId, { focused: true, state: "normal" });
 +  return { tabId: tab.id, windowId: tab.windowId };
 +}
-+
+ 
+-async function cmdGetCookies({ domain = "xiaohongshu.com" }) {
+-  return await chrome.cookies.getAll({ domain });
 +async function cmdMinimizeWindow() {
 +  const windows = await chrome.windows.getAll({ populate: true });
 +  const hosting = windows.find((w) => (w.tabs || []).some((t) => isAppUrl(t.url)));
@@ -195,12 +245,8 @@ index 773fd89..e536236 100644
 +  return { windowId: win.id };
 +}
 +
- // ───────────────────────── 截图 ─────────────────────────
- 
--async function cmdScreenshot() {
--  const tab = await getOrOpenXhsTab();
--  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
--  return { data: dataUrl.split(",")[1] };
++// ───────────────────────── 截图 ─────────────────────────
++
 +async function cmdScreenshot(params) {
 +  const tab = await xhsTarget(params);
 +  const target = {tabId: tab.id};
@@ -212,8 +258,6 @@ index 773fd89..e536236 100644
 +  }
  }
  
- // ───────────────────────── Cookies ─────────────────────────
-@@ -164,7 +272,8 @@ async function cmdGetCookies({ domain = "xiaohongshu.com" }) {
  // ───────────────────────── MAIN world JS 执行 ─────────────────────────
  
  async function cmdEvaluateInMainWorld(method, params) {
@@ -223,7 +267,7 @@ index 773fd89..e536236 100644
    const results = await chrome.scripting.executeScript({
      target: { tabId: tab.id },
      world: "MAIN",
-@@ -268,8 +377,9 @@ function mainWorldExecutor(method, params) {
+@@ -268,8 +395,9 @@ function mainWorldExecutor(method, params) {
  
  // ───────────────────────── 文件上传（chrome.debugger + CDP） ─────────
  
@@ -235,13 +279,179 @@ index 773fd89..e536236 100644
    const target = { tabId: tab.id };
  
    await chrome.debugger.attach(target, "1.3");
-@@ -290,10 +400,31 @@ async function cmdSetFileInputViaDebugger({ selector, files }) {
+@@ -290,10 +418,197 @@ async function cmdSetFileInputViaDebugger({ selector, files }) {
    return null;
  }
  
++// ───────────────────────── 拟人化动作（真实鼠标轨迹 / 逐字输入） ─────────
++
++const _lastClick = {x: null, y: null, at: 0};
++const _sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++const _jitter = (base, spread = 0.35) => Math.max(4, Math.round(base * (1 - spread + Math.random() * spread * 2)));
++const _rand = (low, high) => low + Math.random() * (high - low);
++
++async function _humanClickCore(target, x, y, opts = {}) {
++  const end = {x: Number(x), y: Number(y)};
++  if (!Number.isFinite(end.x) || !Number.isFinite(end.y)) throw new Error('点击坐标无效');
++  const known = _lastClick.x !== null;
++  const start = known && Math.abs(_lastClick.x - end.x) < 900
++    ? {x: _lastClick.x, y: _lastClick.y}
++    : {x: end.x + _rand(-180, 180), y: end.y + _rand(-140, 140)};
++  const steps = Math.max(6, Math.min(28, Math.round(Number(opts.steps) || 14)));
++  const hover = Math.max(40, Math.round(Number(opts.hoverMs) || 260));
++  let previous = start;
++  for (let i = 1; i <= steps; i++) {
++    const p = i / steps;
++    // 先快后慢的曲线，末端再抖一点，避免每次都落在同一个像素。
++    const ease = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
++    const mx = Math.round(start.x + (end.x - start.x) * ease + _rand(-2.5, 2.5));
++    const my = Math.round(start.y + (end.y - start.y) * ease + _rand(-2.5, 2.5));
++    if (mx === previous.x && my === previous.y) continue;
++    await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent',
++      {type: 'mouseMoved', x: mx, y: my, buttons: 0, pointerType: 'mouse'});
++    previous = {x: mx, y: my};
++    await _sleep(_jitter(i < steps * 0.6 ? 9 : 22));
++  }
++  // 落点悬停一下，让 hover 态先出来，再按下。
++  await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent',
++    {type: 'mouseMoved', x: end.x, y: end.y, buttons: 0, pointerType: 'mouse'});
++  await _sleep(hover);
++  const base = {x: end.x, y: end.y, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse'};
++  await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', {...base, type: 'mousePressed'});
++  await _sleep(_jitter(85, 0.5));
++  await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', {...base, buttons: 0, type: 'mouseReleased'});
++  _lastClick.x = end.x; _lastClick.y = end.y; _lastClick.at = Date.now();
++  return {x: end.x, y: end.y, steps, hoverMs: hover};
++}
++
++async function cmdHumanClick(params) {
++  const tab = await xhsTarget(params);
++  const target = {tabId: tab.id};
++  await chrome.debugger.attach(target, '1.3');
++  try {
++    return await _humanClickCore(target, params.x, params.y, params);
++  } finally {
++    await chrome.debugger.detach(target).catch(() => {});
++  }
++}
++
++// 创作平台的提交按钮是 closed-shadow 自定义元素，页面上搜不到它的文字。
++// 用 CDP 的 pierced DOM 树找到真正的「定时发布/发布」按钮，再按它的盒子中心真实点击。
++async function cmdPublishButton(params) {
++  const tab = await xhsTarget(params);
++  const target = {tabId: tab.id};
++  await chrome.debugger.attach(target, '1.3');
++  try {
++    const {root} = await chrome.debugger.sendCommand(target, 'DOM.getDocument', {depth: -1, pierce: true});
++    const textOf = (node) => {
++      if (!node) return '';
++      if (node.nodeType === 3) return node.nodeValue || '';
++      let s = '';
++      for (const c of node.children || []) s += textOf(c);
++      for (const sr of node.shadowRoots || []) s += textOf(sr);
++      return s;
++    };
++    const hits = [];
++    const walk = (node) => {
++      if (!node) return;
++      if (node.nodeType === 1 && /^BUTTON$/i.test(node.nodeName)) {
++        const t = textOf(node).replace(/\s+/g, '');
++        const attrs = node.attributes || [];
++        if (['定时发布','发布'].includes(t) && t === params.expectedLabel && !attrs.includes('disabled')) hits.push(node);
++      }
++      for (const c of node.children || []) walk(c);
++      for (const sr of node.shadowRoots || []) walk(sr);
++    };
++    walk(root);
++    if (hits.length !== 1) return {clicked:false, reason:'缺少与排期一致的唯一发布按钮，请本人核对'};
++    let best = null; let bestArea = Infinity;
++    for (const node of hits) {
++      try {
++        await chrome.debugger.sendCommand(target, 'DOM.scrollIntoViewIfNeeded', {nodeId: node.nodeId});
++        const box = await chrome.debugger.sendCommand(target, 'DOM.getBoxModel', {nodeId: node.nodeId});
++        const q = box.model.border;
++        const w = Math.abs(q[2] - q[0]); const h = Math.abs(q[5] - q[1]);
++        const area = w * h;
++        if (area > 0 && area < bestArea) {
++          bestArea = area;
++          best = {nodeId: node.nodeId, x: Math.round((q[0] + q[2]) / 2), y: Math.round((q[1] + q[5]) / 2), w, h,
++                  label: textOf(node).replace(/\s+/g, '')};
++        }
++      } catch (_) {}
++    }
++    if (!best) return {clicked: false, reason: '没有找到可点击的发布按钮'};
++    if (best.w < 40 || best.h < 18) return {clicked: false, reason: '发布按钮尺寸异常'};
++    await xhsTarget(params);
++    const moved = await _humanClickCore(target, best.x, best.y, {steps: params.steps, hoverMs: params.hoverMs});
++    return {clicked: true, method: 'human-click', label: best.label, ...moved};
++  } finally {
++    await chrome.debugger.detach(target).catch(() => {});
++  }
++}
++
++const _WRONG_POOL = '的了是在有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动';
++
++async function cmdHumanType(params) {
++  const tab = await xhsTarget(params);
++  const target = {tabId: tab.id};
++  const text = String(params.text ?? '');
++  const delay = Math.max(20, Math.round(Number(params.delayMs) || 95));
++  const typoRate = Math.max(0, Math.min(0.3, Number(params.typoRate ?? 0.04)));
++  const label = String(params.label || '');
++  await chrome.debugger.attach(target, '1.3');
++  let typed = 0;
++  let typos = 0;
++  try {
++    if (params.selector) {
++      const focused = await chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
++        expression: `(() => {const e=document.querySelector(${JSON.stringify(params.selector)});
++          if(!e) return false; e.focus();
++          if (e.isContentEditable) {
++            const r=document.createRange(); r.selectNodeContents(e); r.collapse(false);
++            const s=getSelection(); s.removeAllRanges(); s.addRange(r);
++          }
++          return true;})()`, returnByValue: true});
++      if (!focused?.result?.value) throw new Error('输入目标不存在: ' + params.selector);
++    }
++    let pauseEvery = Math.round(_rand(6, 12));
++    for (const ch of text) {
++      if (ch.trim() && Math.random() < typoRate) {
++        // 真手会按错一下，停顿、退格，再重新输入。
++        const wrong = _WRONG_POOL[Math.floor(Math.random() * _WRONG_POOL.length)];
++        await chrome.debugger.sendCommand(target, 'Input.insertText', {text: wrong});
++        await _sleep(_rand(160, 340));
++        await chrome.debugger.sendCommand(target, 'Input.dispatchKeyEvent',
++          {type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});
++        await chrome.debugger.sendCommand(target, 'Input.dispatchKeyEvent',
++          {type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});
++        await _sleep(_rand(120, 320));
++        typos += 1;
++      }
++      await chrome.debugger.sendCommand(target, 'Input.insertText', {text: ch});
++      typed += 1;
++      await _sleep(_jitter(delay));
++      if (ch === '，' || ch === '。' || ch === '\n' || ch === ' ') await _sleep(_rand(80, 260));
++      if (--pauseEvery <= 0) {
++        // 打字中途偶尔停下来想一想。
++        await _sleep(_rand(320, 1100));
++        pauseEvery = Math.round(_rand(6, 14));
++      }
++    }
++  } finally {
++    await chrome.debugger.detach(target).catch(() => {});
++  }
++  return {typed, typos, delayMs: delay, label};
++}
++
 +// ───────────────────────── 真实鼠标点击（chrome.debugger + CDP） ─────────
 +
 +async function cmdTrustedClick(params) {
++  // 统一走拟人化路径：先带轨迹移动、悬停，再按下抬起。
++  try {
++    return await cmdHumanClick(params);
++  } catch (error) {
++    if (String(error?.message || error).includes('点击坐标无效')) throw error;
++  }
 +  const {x, y} = params;
 +  const tab = await xhsTarget(params);
 +  const target = { tabId: tab.id };
@@ -268,7 +478,7 @@ index 773fd89..e536236 100644
    const results = await chrome.scripting.executeScript({
      target: { tabId: tab.id },
      world: "MAIN",
-@@ -334,10 +465,43 @@ function domExecutor(method, params) {
+@@ -334,10 +649,43 @@ function domExecutor(method, params) {
        const el = requireEl(params.selector);
        if (el.__xhs_error) return el;
        el.focus();
@@ -316,7 +526,7 @@ index 773fd89..e536236 100644
      }
  
      case "input_content_editable": {
-@@ -348,13 +512,32 @@ function domExecutor(method, params) {
+@@ -348,13 +696,32 @@ function domExecutor(method, params) {
          document.execCommand("selectAll", false, null);
          document.execCommand("delete", false, null);
          await sleep(80);
@@ -351,7 +561,7 @@ index 773fd89..e536236 100644
            }
          }
          resolve(null);
-@@ -516,21 +699,175 @@ function domExecutor(method, params) {
+@@ -516,21 +883,306 @@ function domExecutor(method, params) {
  
  // ───────────────────────── Tab 管理 ─────────────────────────
  
@@ -383,18 +593,106 @@ index 773fd89..e536236 100644
 +};
 +const creatingXhsTab = new Map();
 +
-+async function ownedXhsTab(scope, create) {
++function xhsScopeOf(url) {
++  try {
++    const u = new URL(url || "");
++    if (u.hostname === "creator.xiaohongshu.com" && u.pathname.startsWith("/publish/")) return "publish";
++    if (u.hostname === "creator.xiaohongshu.com" && u.pathname.startsWith("/new/note-manager")) return "management";
++    if (u.hostname === "www.xiaohongshu.com" && u.pathname.startsWith("/explore")) return "browse";
++  } catch (_) {}
++  return "";
++}
++
++// 仅按官方来源列出候选。网址不能证明标签归属。
++const WORK_PAGE_ORIGINS = {
++  xhs: {host: 'creator.xiaohongshu.com'},
++  douyin: {origin: 'https://creator.douyin.com'},
++  channels: {origin: 'https://channels.weixin.qq.com'},
++};
++
++function platformOfTab(url) {
++  try {
++    const u = new URL(url || '');
++    if (u.hostname === 'creator.xiaohongshu.com') return 'xhs';
++    if (u.origin === 'https://creator.douyin.com') return 'douyin';
++    if (u.origin === 'https://channels.weixin.qq.com') return 'channels';
++  } catch (_) {}
++  return '';
++}
++
++async function cmdListTabs() {
++  // 只读：给“保留哪些、关掉哪些”留一份可核对的清单。
++  const tabs = await chrome.tabs.query({});
++  return tabs.filter(tab => {
++    const url = tab.pendingUrl || tab.url;
++    return !tab.pendingUrl && (isXhsUrl(url) || platformOfTab(url));
++  }).map((tab) => ({
++    id: tab.id,
++    url: (tab.pendingUrl || tab.url || '').split('?')[0],
++    title: tab.title || '',
++    active: tab.active === true,
++    window_id: tab.windowId,
++    platform: platformOfTab(tab.pendingUrl || tab.url),
++  }));
++}
++
++async function cmdXhsCleanup() {
++  const saved = await chrome.storage.local.get(['xhsTab:publish', 'xhsTab:management']);
++  const keep = new Set([saved['xhsTab:publish']].filter(Boolean));
++  const closed = [], left = [];
++  const id = saved['xhsTab:management'];
++  if (id && !keep.has(id)) {
++    const tab = await chrome.tabs.get(id).catch(() => null);
++    if (tab && !tab.active && !tab.pendingUrl && /^https:\/\/creator\.xiaohongshu\.com\/new\/(?:note-manager|home)\/?(?:[?#]|$)/.test(tab.url)) {
++      await chrome.tabs.remove(id).catch(() => {});
++      closed.push(id);
++    } else if (tab) {
++      left.push({tab_id:id, reason:'原管理页已切换或正在查看，未关闭'});
++    }
++  }
++  // 只把“回读确实已经不在”的标签写成已关闭，并同步丢掉失效的记录。
++  const alive = new Set((await chrome.tabs.query({})).map((t) => t.id));
++  const gone = closed.filter((id) => !alive.has(id));
++  if (saved['xhsTab:management'] && !alive.has(saved['xhsTab:management'])) {
++    await chrome.storage.local.remove('xhsTab:management').catch(() => {});
++  }
++  if (saved['xhsTab:publish'] && !alive.has(saved['xhsTab:publish'])) {
++    await chrome.storage.local.remove('xhsTab:publish').catch(() => {});
++  }
++  return {closed: gone, left, kept: [...keep]};
++}
++
++async function ownedXhsTab(scope, create, explicitId) {
 +  if (!Object.hasOwn(XHS_START_PAGES, scope)) throw new Error("未知的小红书工作页");
 +  const key = "xhsTab:" + scope;
-+  const id = (await chrome.storage.session.get(key))[key];
++  // 用 local 而不是 session：扩展重载会清空 session，固定工作页就会被当成多余标签收掉。
++  const id = (await chrome.storage.local.get(key))[key];
 +  const tab = id && await chrome.tabs.get(id).catch(() => null);
-+  if (tab && isXhsUrl(tab.pendingUrl || tab.url)) return tab;
++  if (tab && isXhsUrl(tab.url)) {
++    if (tab.active || tab.pendingUrl) throw new Error("正在查看或切换小红书工作页，后台已暂停，请切到其他标签后重新核对");
++    const path = new URL(tab.url);
++    const complete = scope === "publish" && path.searchParams.get("published") === "true";
++    const matches = scope === "browse" || (xhsScopeOf(tab.url) === scope && !(complete && create)) ||
++      (scope === "management" && path.origin === "https://creator.xiaohongshu.com" && path.pathname === "/new/home");
++    if (matches && (!explicitId || tab.id === Number(explicitId))) return tab;
++    if (!create) throw new Error("原小红书后台工作页已变化，请重新核对");
++  }
++  if (explicitId) {
++    // 明确指定复用哪一条已开着的官方页（用户确认过的那一条）。
++    const given = await chrome.tabs.get(Number(explicitId)).catch(() => null);
++    if (given && !given.active && !given.pendingUrl && isXhsUrl(given.url) && xhsScopeOf(given.url) === scope) {
++      await chrome.storage.local.set({[key]: given.id});
++      return given;
++    }
++    throw new Error("指定的标签不是该小红书官方页，请重新确认");
++  }
 +  if (!create) throw new Error("原小红书后台工作页已关闭或已跳转，请重新填入并核对");
 +  if (!creatingXhsTab.has(scope)) {
 +    creatingXhsTab.set(scope, (async () => {
++      // 列表中的同路径页面可能是私人草稿。没有归属记录时只新建非活动工作页。
 +      const created = await chrome.tabs.create({url: XHS_START_PAGES[scope], active: false});
 +      await waitForTabComplete(created.id, null, 30000);
-+      await chrome.storage.session.set({[key]: created.id});
++      await chrome.storage.local.set({[key]: created.id});
 +      return await chrome.tabs.get(created.id);
 +    })().finally(() => creatingXhsTab.delete(scope)));
 +  }
@@ -409,7 +707,8 @@ index 773fd89..e536236 100644
 +  }
 +  if (params.tabId) {
 +    const tab = await chrome.tabs.get(params.tabId);
-+    if (!isXhsUrl(tab.pendingUrl || tab.url)) throw new Error("当前标签不是小红书官方页");
++    if (tab.pendingUrl || !isXhsUrl(tab.url)) throw new Error("当前标签不是稳定的小红书官方页");
++    if (tab.active && params.readOnly !== true) throw new Error("正在查看小红书页面，后台已暂停");
 +    return tab;
 +  }
 +  return await ownedXhsTab("browse", true);
@@ -420,8 +719,10 @@ index 773fd89..e536236 100644
  connect();
 +
 +// Explicit tab routing prevents one platform or Chrome profile from taking over another.
-+const PLATFORM_ORIGINS = {workbench:'http://127.0.0.1:5818',douyin:'https://creator.douyin.com',channels:'https://channels.weixin.qq.com'};
++// 只接受两个发布平台的官方页面；本地工作台页面不再作为可脚本化目标（打开工作台走 app_open）。
++const PLATFORM_ORIGINS = {douyin:'https://creator.douyin.com',channels:'https://channels.weixin.qq.com'};
 +const platformSessions = new Map();
++const creatingPlatformTab = new Map();
 +
 +async function releasePlatformSession(tabId, session) {
 +  const entry = platformSessions.get(tabId);
@@ -444,19 +745,45 @@ index 773fd89..e536236 100644
 +  platformSessions.delete(tabId);
 +});
 +
++// Only pages opened in the current extension session may be closed automatically.
++const backgroundPages = new Map();
 +async function platformCommand(p) {
 +  const origin = PLATFORM_ORIGINS[p.platform];
 +  if (!origin) throw new Error('不支持的平台');
-+  const owns = t => {try{return new URL(t.url).origin === origin;}catch{return false;}};
++  const owns = t => {try{return !t.pendingUrl && new URL(t.url).origin === origin;}catch{return false;}};
 +  if (p.action === 'tabs') {
 +    return (await chrome.tabs.query({})).filter(owns).map(t=>({id:t.id,url:t.url.split('?')[0],title:t.title,active:t.active}));
 +  }
 +  if (p.action === 'open' || p.action === 'open_background') {
 +    const url = p.url || origin;
 +    if (new URL(url).origin !== origin) throw new Error('发布地址不属于所选平台');
-+    const tab = await chrome.tabs.create({url,active:p.action === 'open'});
-+    await waitForTabComplete(tab.id,null,30000);
-+    return {id:tab.id};
++    const want = new URL(url);
++    // 同一个平台只用一条固定工作页：按“同源 + 同 path”找现成的，找到就复用。
++    const samePath = async () => p.action === 'open_background' ? [] : (await chrome.tabs.query({}))
++      .filter((t) => {try {const u = new URL(t.pendingUrl || t.url); return u.origin === origin && u.pathname === want.pathname;} catch (_) {return false;}});
++    const reuse = (await samePath())[0];
++    if (reuse) {
++      const current = await chrome.tabs.get(reuse.id);
++      if (current.url !== url) {
++        await chrome.tabs.update(reuse.id, {url});
++        await waitForTabComplete(reuse.id, null, 30000);
++      }
++      if (p.action === 'open') await chrome.tabs.update(reuse.id, {active: true});
++      return {id: reuse.id, reused: true};
++    }
++    // 同一平台并发打开时只允许创建一个标签，避免点两下就多开一条。
++    const lockKey = p.platform + ':' + want.pathname;
++    if (!creatingPlatformTab.has(lockKey)) {
++      creatingPlatformTab.set(lockKey, (async () => {
++        const again = (await samePath())[0];
++        if (again) return {id: again.id, reused: true};
++        const tab = await chrome.tabs.create({url, active: p.action === 'open'});
++        if (p.action === 'open_background') backgroundPages.set(tab.id,p.platform);
++        await waitForTabComplete(tab.id, null, 30000);
++        return {id: tab.id};
++      })().finally(() => creatingPlatformTab.delete(lockKey)));
++    }
++    return await creatingPlatformTab.get(lockKey);
 +  }
 +  const tab = await chrome.tabs.get(Number(p.tab_id));
 +  if (p.action === 'background_end') {
@@ -464,6 +791,21 @@ index 773fd89..e536236 100644
 +    return true;
 +  }
 +  if (!owns(tab)) throw new Error('官方标签页已经关闭或切换了平台，请重新连接');
++  if (tab.active && p.action !== 'focus' && !(p.action === 'evaluate' && p.readOnly === true && !p.session)) {
++    throw new Error('正在查看官方工作页，后台已暂停，请切到其他标签后重新核对');
++  }
++  if (p.action === 'close') {
++    // 只允许关闭本平台的官方页面；正在后台操作的标签先不收，避免打断提交。
++    if (platformSessions.has(tab.id)) throw new Error('官方发布页正在后台操作，暂不关闭');
++    const manager = new URL(tab.url).pathname;
++    if (backgroundPages.get(tab.id)!==p.platform || tab.pendingUrl ||
++        !['/creator-micro/content/manage','/platform/post/finderNewLifePostList','/platform/post/list'].includes(manager)) {
++      throw new Error('没有确认归属的后台管理页，已保留原标签和草稿');
++    }
++    await chrome.tabs.remove(tab.id);
++    backgroundPages.delete(tab.id);
++    return true;
++  }
 +  const target = {tabId:tab.id};
 +  const entry = platformSessions.get(tab.id);
 +  if (p.action === 'background_begin') {
@@ -473,7 +815,6 @@ index 773fd89..e536236 100644
 +    platformSessions.set(tab.id, session);
 +    keepPlatformSession(tab.id, session);
 +    try {
-+      await chrome.debugger.sendCommand(target, 'Emulation.setFocusEmulationEnabled', {enabled:true});
 +      const measure = () => chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
 +        expression:'innerWidth >= 1100 && innerHeight >= 650', returnByValue:true
 +      });
@@ -495,6 +836,7 @@ index 773fd89..e536236 100644
 +    keepPlatformSession(tab.id, entry);
 +  }
 +  if (p.action === 'focus') {
++    if (entry || p.session || p.userInitiated !== true) throw new Error('仅允许本人主动打开官方页面');
 +    await chrome.tabs.update(tab.id,{active:true});
 +    await chrome.windows.update(tab.windowId,{focused:true});
 +    return true;
@@ -510,9 +852,8 @@ index 773fd89..e536236 100644
 +  if (!entry) await chrome.debugger.attach(target,'1.3');
 +  try {
 +    if (p.action === 'click') {
-+      const point={x:Number(p.x),y:Number(p.y),button:'left',clickCount:1};
-+      await chrome.debugger.sendCommand(target,'Input.dispatchMouseEvent',{type:'mousePressed',...point});
-+      await chrome.debugger.sendCommand(target,'Input.dispatchMouseEvent',{type:'mouseReleased',...point});
++      // 先用多段移动靠近目标并短暂悬停，再按下抬起，避免“坐标瞬移落在按钮上”。
++      await _humanClickCore(target, p.x, p.y, {steps: p.steps, hoverMs: p.hoverMs});
 +      return true;
 +    }
 +    if (p.action === 'screenshot') {
@@ -541,123 +882,269 @@ index 773fd89..e536236 100644
 +  } finally {if (!entry) await chrome.debugger.detach(target).catch(()=>{});}
 +}
 diff --git a/extension/content.js b/extension/content.js
-index e0f2904..9fa5110 100644
+deleted file mode 100644
+index e0f2904b9563fc4f0dfa31ca90f99bc2c92bf3a1..0000000000000000000000000000000000000000
 --- a/extension/content.js
-+++ b/extension/content.js
-@@ -157,34 +157,60 @@ function cmdClickElement({ selector }) {
- function cmdInputText({ selector, text }) {
-   const el = document.querySelector(selector);
-   if (!el) throw new Error(`元素不存在: ${selector}`);
-+  return typeIntoInput(el, text);
-+}
-+
-+// 模拟真人逐字输入 input 元素：随机键入间隔 + 偶尔思考停顿
-+async function typeIntoInput(el, text) {
-   el.focus();
++++ /dev/null
+@@ -1,212 +0,0 @@
+-/**
+- * XHS Bridge - Content Script（隔离 world）
+- *
+- * 接收来自 background.js 的 DOM 操作命令并执行。
+- * evaluate / has_element 等需要访问页面 JS 变量的命令由 background.js
+- * 通过 chrome.scripting.executeScript(world:"MAIN") 直接处理，不经过这里。
+- */
+-
+-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+-  handleDomCommand(msg.method, msg.params || {})
+-    .then((result) => sendResponse({ result: result ?? null }))
+-    .catch((err) => sendResponse({ error: String(err.message || err) }));
+-  return true; // 异步响应
+-});
+-
+-async function handleDomCommand(method, params) {
+-  switch (method) {
+-    case "click_element":
+-      return cmdClickElement(params);
+-
+-    case "input_text":
+-      return cmdInputText(params);
+-
+-    case "input_content_editable":
+-      return cmdInputContentEditable(params);
+-
+-    case "scroll_by":
+-      window.scrollBy(params.x || 0, params.y || 0);
+-      return null;
+-
+-    case "scroll_to":
+-      window.scrollTo(params.x || 0, params.y || 0);
+-      return null;
+-
+-    case "scroll_to_bottom":
+-      window.scrollTo(0, document.body.scrollHeight);
+-      return null;
+-
+-    case "scroll_element_into_view": {
+-      const el = document.querySelector(params.selector);
+-      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+-      return null;
+-    }
+-
+-    case "scroll_nth_element_into_view": {
+-      const els = document.querySelectorAll(params.selector);
+-      if (els[params.index]) els[params.index].scrollIntoView({ behavior: "smooth", block: "center" });
+-      return null;
+-    }
+-
+-    case "dispatch_wheel_event": {
+-      const target =
+-        document.querySelector(".note-scroller") ||
+-        document.querySelector(".interaction-container") ||
+-        document.documentElement;
+-      target.dispatchEvent(
+-        new WheelEvent("wheel", {
+-          deltaY: params.deltaY || 0,
+-          deltaMode: 0,
+-          bubbles: true,
+-          cancelable: true,
+-          view: window,
+-        }),
+-      );
+-      return null;
+-    }
+-
+-    case "mouse_move": {
+-      document.dispatchEvent(
+-        new MouseEvent("mousemove", { clientX: params.x, clientY: params.y, bubbles: true }),
+-      );
+-      return null;
+-    }
+-
+-    case "mouse_click": {
+-      const el = document.elementFromPoint(params.x, params.y);
+-      if (el) {
+-        el.dispatchEvent(new MouseEvent("mousedown", { clientX: params.x, clientY: params.y, bubbles: true }));
+-        el.dispatchEvent(new MouseEvent("mouseup", { clientX: params.x, clientY: params.y, bubbles: true }));
+-        el.dispatchEvent(new MouseEvent("click", { clientX: params.x, clientY: params.y, bubbles: true }));
+-      }
+-      return null;
+-    }
+-
+-    case "press_key": {
+-      const keyMap = {
+-        Enter: { key: "Enter", code: "Enter", keyCode: 13 },
+-        ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+-        Tab: { key: "Tab", code: "Tab", keyCode: 9 },
+-        Backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+-      };
+-      const info = keyMap[params.key] || { key: params.key, code: params.key, keyCode: 0 };
+-      const active = document.activeElement || document.body;
+-      active.dispatchEvent(new KeyboardEvent("keydown", { ...info, bubbles: true }));
+-      active.dispatchEvent(new KeyboardEvent("keyup", { ...info, bubbles: true }));
+-      return null;
+-    }
+-
+-    case "type_text": {
+-      const active = document.activeElement || document.body;
+-      const delay = params.delayMs || 50;
+-      for (const char of params.text) {
+-        active.dispatchEvent(new KeyboardEvent("keydown", { key: char, bubbles: true }));
+-        active.dispatchEvent(new KeyboardEvent("keypress", { key: char, bubbles: true }));
+-        active.dispatchEvent(new KeyboardEvent("keyup", { key: char, bubbles: true }));
+-        await sleep(delay);
+-      }
+-      return null;
+-    }
+-
+-    case "remove_element": {
+-      const el = document.querySelector(params.selector);
+-      if (el) el.remove();
+-      return null;
+-    }
+-
+-    case "hover_element": {
+-      const el = document.querySelector(params.selector);
+-      if (el) {
+-        const rect = el.getBoundingClientRect();
+-        const x = rect.left + rect.width / 2;
+-        const y = rect.top + rect.height / 2;
+-        el.dispatchEvent(new MouseEvent("mouseover", { clientX: x, clientY: y, bubbles: true }));
+-        el.dispatchEvent(new MouseEvent("mousemove", { clientX: x, clientY: y, bubbles: true }));
+-      }
+-      return null;
+-    }
+-
+-    case "select_all_text": {
+-      const el = document.querySelector(params.selector);
+-      if (el) {
+-        el.focus();
+-        if (el.select) el.select();
+-        else document.execCommand("selectAll");
+-      }
+-      return null;
+-    }
+-
+-    case "set_file_input":
+-      return cmdSetFileInput(params);
+-
+-    default:
+-      throw new Error(`content.js: 未知命令 ${method}`);
+-  }
+-}
+-
+-// ───────────────────────── 具体实现 ─────────────────────────
+-
+-function cmdClickElement({ selector }) {
+-  const el = document.querySelector(selector);
+-  if (!el) throw new Error(`元素不存在: ${selector}`);
+-  el.scrollIntoView({ block: "center" });
+-  el.click();
+-  return null;
+-}
+-
+-function cmdInputText({ selector, text }) {
+-  const el = document.querySelector(selector);
+-  if (!el) throw new Error(`元素不存在: ${selector}`);
+-  el.focus();
 -  el.value = text;
 -  el.dispatchEvent(new Event("input", { bubbles: true }));
-+  const proto = Object.getPrototypeOf(el);
-+  const desc = Object.getOwnPropertyDescriptor(proto, "value");
-+  let current = "";
-+  for (const ch of text) {
-+    current += ch;
-+    if (desc && desc.set) desc.set.call(el, current);
-+    else el.value = current;
-+    el.dispatchEvent(new Event("input", { bubbles: true }));
-+    await sleep(randInt(30, 120));
-+    if (Math.random() < 0.12) await sleep(randInt(180, 550));
-+  }
-   el.dispatchEvent(new Event("change", { bubbles: true }));
-   return null;
- }
- 
+-  el.dispatchEvent(new Event("change", { bubbles: true }));
+-  return null;
+-}
+-
 -async function cmdInputContentEditable({ selector, text }) {
 -  const el = document.querySelector(selector);
 -  if (!el) throw new Error(`元素不存在: ${selector}`);
-+// 模拟真人逐字输入 contentEditable：随机键入间隔 + 偶尔停顿 + 换行按 Enter
-+async function typeIntoEditable(el, text) {
-   el.focus();
+-  el.focus();
 -  // 全选清空
-   document.execCommand("selectAll", false, null);
-   document.execCommand("delete", false, null);
+-  document.execCommand("selectAll", false, null);
+-  document.execCommand("delete", false, null);
 -  await sleep(80);
 -  // 逐行插入（换行转为 Enter 键事件）
-+  await sleep(randInt(150, 400));
-   const lines = text.split("\n");
-   for (let i = 0; i < lines.length; i++) {
+-  const lines = text.split("\n");
+-  for (let i = 0; i < lines.length; i++) {
 -    if (lines[i]) document.execCommand("insertText", false, lines[i]);
-+    for (const ch of lines[i]) {
-+      document.execCommand("insertText", false, ch);
-+      await sleep(randInt(25, 100));
-+      if (Math.random() < 0.1) await sleep(randInt(150, 500));
-+    }
-     if (i < lines.length - 1) {
-       el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
-       el.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+-    if (i < lines.length - 1) {
+-      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+-      el.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
 -      await sleep(40);
-+      document.execCommand("insertText", false, "\n");
-+      await sleep(randInt(120, 400));
-     }
-   }
-   return null;
- }
- 
-+async function cmdInputContentEditable({ selector, text }) {
-+  const el = document.querySelector(selector);
-+  if (!el) throw new Error(`元素不存在: ${selector}`);
-+  return typeIntoEditable(el, text);
-+}
-+
-+function randInt(min, max) {
-+  return Math.floor(Math.random() * (max - min + 1)) + min;
-+}
-+
- async function cmdSetFileInput({ selector, files }) {
-   const el = document.querySelector(selector);
-   if (!el) throw new Error(`文件输入框不存在: ${selector}`);
+-    }
+-  }
+-  return null;
+-}
+-
+-async function cmdSetFileInput({ selector, files }) {
+-  const el = document.querySelector(selector);
+-  if (!el) throw new Error(`文件输入框不存在: ${selector}`);
+-
+-  const dt = new DataTransfer();
+-  for (const f of files) {
+-    const bytes = Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0));
+-    const blob = new Blob([bytes], { type: f.type });
+-    dt.items.add(new File([blob], f.name, { type: f.type }));
+-  }
+-
+-  Object.defineProperty(el, "files", {
+-    value: dt.files,
+-    configurable: true,
+-    writable: true,
+-  });
+-
+-  el.dispatchEvent(new Event("change", { bubbles: true }));
+-  el.dispatchEvent(new Event("input", { bubbles: true }));
+-  return null;
+-}
+-
+-function sleep(ms) {
+-  return new Promise((r) => setTimeout(r, ms));
+-}
 diff --git a/extension/manifest.json b/extension/manifest.json
-index fb18808..92d5db9 100644
+index fb18808b5c54b72f825de6c8d7f3160e565f69f1..e61f8ded352d91c0e062e34cb88ee2c8513c41a7 100644
 --- a/extension/manifest.json
 +++ b/extension/manifest.json
-@@ -1,10 +1,11 @@
+@@ -1,11 +1,11 @@
  {
    "manifest_version": 3,
    "name": "XHS Bridge",
 -  "version": "1.0.0",
 -  "description": "小红书自动化 Bridge - 连接本地 Python CLI",
-+  "version": "1.2.0",
++  "version": "1.4.0",
 +  "description": "本地创作工作台：连接小红书、抖音和视频号官方发布页面",
    "permissions": [
      "tabs",
+-    "cookies",
 +    "storage",
-     "cookies",
      "scripting",
      "alarms",
-@@ -14,7 +15,10 @@
+     "debugger"
+@@ -14,20 +14,11 @@
      "https://www.xiaohongshu.com/*",
      "https://xiaohongshu.com/*",
      "https://creator.xiaohongshu.com/*",
 -    "ws://localhost/*"
 +    "ws://localhost/*",
 +    "https://creator.douyin.com/*",
-+    "https://channels.weixin.qq.com/*",
-+    "http://127.0.0.1:5818/*"
++    "https://channels.weixin.qq.com/*"
    ],
    "background": {
      "service_worker": "background.js"
-@@ -26,7 +30,9 @@
-         "https://xiaohongshu.com/*",
-         "https://creator.xiaohongshu.com/*"
-       ],
+-  },
+-  "content_scripts": [
+-    {
+-      "matches": [
+-        "https://www.xiaohongshu.com/*",
+-        "https://xiaohongshu.com/*",
+-        "https://creator.xiaohongshu.com/*"
+-      ],
 -      "js": ["content.js"],
-+      "js": [
-+        "content.js"
-+      ],
-       "run_at": "document_idle"
-     }
-   ]
+-      "run_at": "document_idle"
+-    }
+-  ]
++  }
+ }
 diff --git a/scripts/bridge_server.py b/scripts/bridge_server.py
-index e22fe33..2095bd4 100644
+index e22fe330c3002d867a2cf74006eb0f1c230d1228..0904b3e7241931610ab34d19d0549606aad995d5 100644
 --- a/scripts/bridge_server.py
 +++ b/scripts/bridge_server.py
 @@ -12,6 +12,7 @@ Bridge 将命令路由给 Extension 并把结果返回给 CLI。
@@ -668,7 +1155,7 @@ index e22fe33..2095bd4 100644
  import asyncio
  import json
  import logging
-@@ -27,95 +28,117 @@ logger = logging.getLogger("xhs-bridge")
+@@ -27,95 +28,121 @@ logger = logging.getLogger("xhs-bridge")
  
  class BridgeServer:
      def __init__(self) -> None:
@@ -756,6 +1243,7 @@ index e22fe33..2095bd4 100644
 -            await ws.send(json.dumps({
 -                "result": {"extension_connected": self._extension_ws is not None}
 -            }))
+-            return
 +            # A stale connection must not clear its replacement or another profile.
 +            if self._clients.get(client_id) is ws:
 +                self._clients.pop(client_id, None)
@@ -765,13 +1253,19 @@ index e22fe33..2095bd4 100644
 +                    self._pending.pop(key, None)
 +                    if not future.done():
 +                        future.set_exception(ConnectionError("目标 Chrome 用户资料的扩展已断开"))
-+
+ 
+-        if not self._extension_ws:
+-            await ws.send(json.dumps({"error": "Extension 未连接，请确认浏览器已安装并启用 XHS Bridge 扩展"}))
 +    async def _handle_cli(self, ws, msg):
 +        method, params = msg.get("method"), msg.get("params") or {}
++        if method == "get_cookies":
++            # 会话信息只留在浏览器。无论连接的扩展是新版本还是旧版本，桥接服务都不转发读取 Cookie 的命令。
++            await ws.send(json.dumps({"error": "XHS Bridge 已移除 Cookie 读取能力，桥接服务不再转发该命令"}))
++            return
 +        result = None
 +        if method == "ping_server":
 +            result = {"extension_connected": bool(self._clients), "clients": list(self._clients),
-+                      "selected_client": self._selected, "protocol": 2, "version": 4,
++                      "selected_client": self._selected, "protocol": 2, "version": 5,
 +                      "capabilities": {cid: sorted(caps) for cid, caps in self._caps.items()}}
 +        elif method == "begin_pair":
 +            now = asyncio.get_running_loop().time()
@@ -791,10 +1285,7 @@ index e22fe33..2095bd4 100644
 +            result = {"client_id": client}
 +        if result is not None:
 +            await ws.send(json.dumps({"result": result}))
-             return
--
--        if not self._extension_ws:
--            await ws.send(json.dumps({"error": "Extension 未连接，请确认浏览器已安装并启用 XHS Bridge 扩展"}))
++            return
 +        client = msg.get("client_id") or self._selected
 +        # Legacy single-profile CLI remains usable, but never guesses among profiles.
 +        if not client and len(self._clients) == 1:
@@ -850,7 +1341,7 @@ index e22fe33..2095bd4 100644
      logging.basicConfig(
          level=logging.INFO,
 diff --git a/scripts/cli.py b/scripts/cli.py
-index 20c459f..d1f5b35 100644
+index 20c459f23a7418e2ffec751b5145db43338dd3ee..d1f5b35ccbb383ddde8dc6b5bc563e9e9d551ce4 100644
 --- a/scripts/cli.py
 +++ b/scripts/cli.py
 @@ -14,6 +14,7 @@ import json
@@ -994,10 +1485,10 @@ index 20c459f..d1f5b35 100644
  
      # fill-publish-video
 diff --git a/scripts/xhs/bridge.py b/scripts/xhs/bridge.py
-index ec0751c..ecadbb5 100644
+index ec0751c359f55bf28fa11ecd8c3ef3e01ce18085..2cf16ab57f680d719da454db592b91b7bfe88ebd 100644
 --- a/scripts/xhs/bridge.py
 +++ b/scripts/xhs/bridge.py
-@@ -24,14 +24,37 @@ BRIDGE_URL = "ws://localhost:9333"
+@@ -24,14 +24,39 @@ BRIDGE_URL = "ws://localhost:9333"
  class BridgePage:
      """与 CDP Page 接口兼容的 Extension Bridge 实现。"""
  
@@ -1013,13 +1504,15 @@ index ec0751c..ecadbb5 100644
      # ─── 内部通信 ───────────────────────────────────────────────
  
      def _call(self, method: str, params: dict | None = None) -> Any:
-+        if method == "get_cookies":
-+            return self._request(method, params)
 +        if self.tab_id is None:
 +            status = self._request("ping_server") or {}
 +            clients = status.get("clients") or []
-+            self.client_id = self.client_id or status.get("selected_client") or (clients[0] if len(clients) == 1 else None)
-+            if "xhs_background_tabs" not in (status.get("capabilities") or {}).get(self.client_id, []):
++            if self.scope in ("publish", "management"):
++                if not self.client_id or self.client_id not in clients:
++                    raise CDPError("工作室未连接原扩展，请在该 Chrome 资料重新加载并核对账号")
++            else:
++                self.client_id = self.client_id or status.get("selected_client") or (clients[0] if len(clients) == 1 else None)
++            if not {"xhs_background_tabs","quiet_tabs_v2"} <= set((status.get("capabilities") or {}).get(self.client_id, [])):
 +                raise CDPError("请在对应 Chrome 用户资料的 chrome://extensions 重新加载 XHS Bridge，连接新版后台工作页")
 +            binding = self._request("xhs_owned_tab", {"scope": self.scope, "create": self.create})
 +            self.tab_id = binding["id"]
@@ -1036,7 +1529,7 @@ index ec0751c..ecadbb5 100644
          if params:
              msg["params"] = params
          try:
-@@ -141,11 +164,11 @@ class BridgePage:
+@@ -141,11 +166,11 @@ class BridgePage:
              """
          )
  
@@ -1052,7 +1545,7 @@ index ec0751c..ecadbb5 100644
  
      def get_element_text(self, selector: str) -> str | None:
          return self._call("get_element_text", {"selector": selector})
-@@ -218,6 +241,11 @@ class BridgePage:
+@@ -218,6 +243,38 @@ class BridgePage:
          abs_paths = [os.path.abspath(path) for path in files]
          self._call("set_file_input", {"selector": selector, "files": abs_paths})
  
@@ -1061,11 +1554,38 @@ index ec0751c..ecadbb5 100644
 +        部分 Vue 组件（如地点下拉）只认真实用户事件。"""
 +        self._call("trusted_click", {"x": x, "y": y})
 +
++    def human_click(self, x: int, y: int, *, steps: int = 14, hover_ms: int = 260) -> dict:
++        """带轨迹、悬停和按下停顿的点击；扩展不支持时退回一次性点击。"""
++        try:
++            return self._call("human_click", {"x": x, "y": y, "steps": steps, "hoverMs": hover_ms}) or {}
++        except Exception:
++            self.trusted_click_at(x, y)
++            return {"fallback": "trusted_click"}
++
++    def human_type(self, text: str, *, selector: str = "", delay_ms: int = 95,
++                   typo_rate: float = 0.04, label: str = "") -> dict:
++        """逐字输入（自然间隔、偶发按错再退格）；扩展不支持时退回一次性写入。"""
++        try:
++            return self._call("human_type", {"text": text, "selector": selector,
++                                             "delayMs": delay_ms, "typoRate": typo_rate,
++                                             "label": label}) or {}
++        except Exception:
++            if selector:
++                self.input_text(selector, text)
++            else:
++                self.type_text(text, delay_ms=0)
++            return {"fallback": "insert_text"}
++
++    def click_publish_button(self) -> dict:
++        """用真实鼠标轨迹点官方提交按钮（closed-shadow 里的「发布/定时发布」）。"""
++        expected = "定时发布" if os.environ.get("XHS_EXPECTED_SCHEDULE") else "发布"
++        return self._call("publish_button", {"expectedLabel": expected}) or {}
++
      # ─── 截图 ────────────────────────────────────────────────────
  
      def screenshot_element(self, selector: str, padding: int = 0) -> bytes:
 diff --git a/scripts/xhs/cdp.py b/scripts/xhs/cdp.py
-index a8e4a42..072da09 100644
+index a8e4a426accc9d6d8a8250dd4a316a4d0d761a52..072da0957a27d9e73e73e53f5b3064dac8d01162 100644
 --- a/scripts/xhs/cdp.py
 +++ b/scripts/xhs/cdp.py
 @@ -474,8 +474,14 @@ class Page:
@@ -1084,9 +1604,74 @@ index a8e4a42..072da09 100644
          self.evaluate(
              f"""
              (() => {{
+diff --git a/scripts/xhs/cookies.py b/scripts/xhs/cookies.py
+deleted file mode 100644
+index c9dfab23ee714b1288d4cdfa04c226515f38c2c3..0000000000000000000000000000000000000000
+--- a/scripts/xhs/cookies.py
++++ /dev/null
+@@ -1,59 +0,0 @@
+-"""Cookie 文件持久化，对应 Go cookies/cookies.go。"""
+-
+-from __future__ import annotations
+-
+-import os
+-from pathlib import Path
+-
+-
+-def get_cookies_file_path(account: str = "") -> str:
+-    """获取 cookies 文件路径。
+-
+-    优先级：
+-    1. /tmp/cookies.json（向后兼容）
+-    2. COOKIES_PATH 环境变量
+-    3. 多账号模式：~/.xhs/accounts/{account}/cookies.json
+-    4. ./cookies.json（本地调试）
+-    """
+-    if account:
+-        account_dir = Path.home() / ".xhs" / "accounts" / account
+-        account_dir.mkdir(parents=True, exist_ok=True)
+-        return str(account_dir / "cookies.json")
+-
+-    # 旧路径
+-    import tempfile
+-
+-    old_path = os.path.join(tempfile.gettempdir(), "cookies.json")
+-    if os.path.exists(old_path):
+-        return old_path
+-
+-    # 环境变量
+-    env_path = os.getenv("COOKIES_PATH")
+-    if env_path:
+-        return env_path
+-
+-    return "cookies.json"
+-
+-
+-def load_cookies(path: str) -> bytes | None:
+-    """从文件加载 cookies。"""
+-    try:
+-        with open(path, "rb") as f:
+-            return f.read()
+-    except FileNotFoundError:
+-        return None
+-
+-
+-def save_cookies(path: str, data: bytes) -> None:
+-    """保存 cookies 到文件。"""
+-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+-    with open(path, "wb") as f:
+-        f.write(data)
+-
+-
+-def delete_cookies(path: str) -> None:
+-    """删除 cookies 文件。"""
+-    import contextlib
+-
+-    with contextlib.suppress(FileNotFoundError):
+-        os.remove(path)
 diff --git a/scripts/xhs/creator.py b/scripts/xhs/creator.py
 new file mode 100644
-index 0000000..edf1330
+index 0000000000000000000000000000000000000000..edf1330438fca1a412bce6c58ab100f9c867e933
 --- /dev/null
 +++ b/scripts/xhs/creator.py
 @@ -0,0 +1,234 @@
@@ -1325,7 +1910,7 @@ index 0000000..edf1330
 +    """Compatibility alias: the current platform exposes its overview on home."""
 +    return get_home_snapshot(page)
 diff --git a/scripts/xhs/human.py b/scripts/xhs/human.py
-index c3f0422..3a6b52d 100644
+index c3f04224088046d80835d850169340b66c1e2823..3a6b52d62f0d35c989b49d2a7654439cd0ba19cd 100644
 --- a/scripts/xhs/human.py
 +++ b/scripts/xhs/human.py
 @@ -1,5 +1,6 @@
@@ -1431,7 +2016,7 @@ index c3f0422..3a6b52d 100644
      if speed == "slow":
 diff --git a/scripts/xhs/image_previews.js b/scripts/xhs/image_previews.js
 new file mode 100644
-index 0000000..497f4b2
+index 0000000000000000000000000000000000000000..497f4b2086505f8ba5e99f290cdc86a428284a87
 --- /dev/null
 +++ b/scripts/xhs/image_previews.js
 @@ -0,0 +1,20 @@
@@ -1456,10 +2041,16 @@ index 0000000..497f4b2
 +  });
 +})()
 diff --git a/scripts/xhs/publish.py b/scripts/xhs/publish.py
-index 3863d67..d1a299b 100644
+index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa8162f1b1 100644
 --- a/scripts/xhs/publish.py
 +++ b/scripts/xhs/publish.py
-@@ -9,12 +9,13 @@ import re
+@@ -4,17 +4,19 @@ from __future__ import annotations
+ 
+ import json
+ import logging
++import os
+ import random
+ import re
  import time
  
  from .cdp import Page
@@ -1474,7 +2065,44 @@ index 3863d67..d1a299b 100644
      FILE_INPUT,
      IMAGE_PREVIEW,
      ORIGINAL_SWITCH,
-@@ -54,7 +55,7 @@ def publish_image_content(page: Page, content: PublishImageContent) -> None:
+@@ -37,6 +39,36 @@ from .urls import PUBLISH_URL
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _pace() -> dict:
++    """节奏参数由软件侧配置通过 XHS_PACE 传进来，缺省时用保守默认值。"""
++    try:
++        value = json.loads(os.environ.get("XHS_PACE") or "{}")
++        return value if isinstance(value, dict) else {}
++    except ValueError:
++        return {}
++
++
++def _human_type(page: Page, text: str, selector: str = "", label: str = "") -> None:
++    """逐字输入（自然间隔、偶发按错再退格）；扩展没有该能力时退回一次性写入。"""
++    if not text:
++        return
++    pace = _pace()
++    delay = pace.get("typing_delay_ms")
++    delay = int(delay) if isinstance(delay, (int, float)) and delay > 0 else random.randint(70, 140)
++    typo = pace.get("typo_rate")
++    typo = float(typo) if isinstance(typo, (int, float)) else 0.03
++    if hasattr(page, "human_type"):
++        try:
++            page.human_type(text, selector=selector, delay_ms=delay, typo_rate=typo, label=label)
++            return
++        except Exception as exc:
++            logger.warning("逐字输入不可用，退回一次性写入: %s", exc)
++    if selector:
++        page.input_text(selector, text)
++    else:
++        page.type_text(text, delay_ms=40)
++
++
+ def publish_image_content(page: Page, content: PublishImageContent) -> None:
+     """发布图文内容（填写表单 + 点击发布）。
+ 
+@@ -54,7 +86,7 @@ def publish_image_content(page: Page, content: PublishImageContent) -> None:
      click_publish_button(page)
  
  
@@ -1483,7 +2111,7 @@ index 3863d67..d1a299b 100644
      """填写图文发布表单，不点击发布按钮。
  
      Args:
-@@ -70,15 +71,23 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
+@@ -70,15 +102,23 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
      if not content.image_paths:
          raise PublishError("图片不能为空")
  
@@ -1509,7 +2137,7 @@ index 3863d67..d1a299b 100644
  
      # 标签截取
      tags = content.tags[:10] if len(content.tags) > 10 else content.tags
-@@ -86,13 +95,18 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
+@@ -86,13 +126,18 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
          logger.warning("标签数量超过10，截取前10个")
  
      logger.info(
@@ -1529,7 +2157,7 @@ index 3863d67..d1a299b 100644
      )
  
      # 填写表单（不点击发布）
-@@ -104,39 +118,123 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
+@@ -104,39 +149,129 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
          content.schedule_time,
          content.is_original,
          content.visibility,
@@ -1539,11 +2167,11 @@ index 3863d67..d1a299b 100644
 +        content.shooting_date,
 +        content.shooting_location,
 +        pacer,
-+    )
+     )
 +    pacer.finish()
 +    return image_refs
 +
-+
+ 
 +def _publish_page_state(page: Page, initial_url: str) -> dict:
 +    """读取发布后的页面状态，避免把事件发出误判为平台已接收。"""
 +    state = page.evaluate(
@@ -1558,54 +2186,72 @@ index 3863d67..d1a299b 100644
 +                catch (_) {{ return false; }}
 +            }})();
 +            const successText = /(发布成功|提交成功|笔记已发布|审核中)/.test(alerts.join('\\n'));
-+            const changedToManager = url !== {json.dumps(initial_url)} && /note-manager/.test(url);
 +            return {{
 +                url,
-+                confirmed: publishedUrl || successText || changedToManager,
++                confirmed: (url !== {json.dumps(initial_url)} && publishedUrl) || successText,
 +                alerts,
 +                title: document.querySelector('div.d-input input')?.value || '',
 +                publishHost: Boolean(document.querySelector('xhs-publish-btn')),
 +            }};
 +        }})()
 +        """
-     )
++    )
 +    return state if isinstance(state, dict) else {"url": "", "confirmed": False, "alerts": []}
- 
++
++
++_CAPTCHA_JS = r"""(() => {
++    const visible = (el) => {
++        if (!el) return false;
++        const rect = el.getBoundingClientRect();
++        const style = window.getComputedStyle(el);
++        return rect.width > 0 && rect.height > 0 &&
++            style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
++    };
++    const roots = ['.r-captcha-modal', '.captcha-modal', '.verify-modal',
++        '.fe-captcha-app', '.captcha-modal-content'];
++    const selectors = roots.concat(['[class*="captcha"]']);
++    for (const selector of selectors) {
++        for (const el of document.querySelectorAll(selector)) {
++            if (!visible(el)) continue;
++            const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
++            if (roots.includes(selector) || /扫码|验证|安全/.test(text)) {
++                return {visible: true, text: text.slice(0, 80), selector: selector};
++            }
++        }
++    }
++    return {visible: false, text: '', selector: ''};
++})()"""
  
 -def click_publish_button(page: Page) -> None:
 -    """点击发布按钮。
-+def click_publish_button(page: Page) -> dict:
-+    """触发平台真实发布事件，并等待平台确认。
  
 -    用文本内容精确匹配，避免点到旁边的"发布笔记"下拉按钮。
-+    新版创作平台的提交按钮是 closed-shadow custom element，普通 DOM 文本
-+    搜索只能找到“定时发布”开关，不能代表真正提交。因此优先派发组件公开
-+    的 ``publish`` 事件，再兼容旧版普通按钮。
++def _captcha_state(page: Page) -> dict:
++    """检测当前是否停留在平台的安全验证层（扫码验证弹窗）。"""
++    state = page.evaluate(_CAPTCHA_JS)
++    return state if isinstance(state, dict) else {"visible": False, "text": ""}
++
++
++def _captcha_error(state: dict) -> PublishError:
++    text = (state.get("text") or "扫码验证").replace("\n", " ").strip()
++    return PublishError(
++        "小红书要求安全验证（" + text + "），请用小红书 App 扫码通过验证；"
++        "本次没有提交成功，请勿重复点击"
++    )
++
++
++def click_publish_button(page: Page) -> dict:
++    """触发平台真实发布事件，并等待平台确认。
++
++    使用已核实的官方发布控件，平台要求人工处理时停止。
  
      Raises:
 -        PublishError: 点击失败。
 +        PublishError: 找不到提交控件、提交被拒绝或平台未返回确认。
      """
 -    clicked = page.evaluate(
-+    guard = page.evaluate(
-+        r"""(() => {
-+            const modal = document.querySelector('.r-captcha-modal, .captcha-modal, .verify-modal');
-+            const visible = !!modal && modal.getBoundingClientRect().width > 0;
-+            return {visible: visible, text: visible ? (modal.innerText || '').slice(0, 80) : ''};
-+        })()"""
-+    )
-+    if isinstance(guard, dict) and guard.get("visible"):
-+        # 实机确认：平台会先弹“扫码验证”，此时派发 publish 事件没有任何反应。
-+        # 必须先让用户本人扫码；这里直接停发，避免把验证拦截误判成“已提交、状态不明”。
-+        raise PublishError(
-+            "小红书要求安全验证（" + (guard.get("text") or "扫码验证").replace("\n", " ")
-+            + "），请先用小红书 App 扫码通过验证；本次没有提交，不会产生重复笔记"
-+        )
-+
-+    initial_url = str(page.evaluate("location.href") or "")
-+    dispatched = page.evaluate(
-         """
-         (() => {
+-        """
+-        (() => {
 -            // 找文本内容精确为"发布"的 bg-red 按钮（排除"发布笔记"等）
 -            const btns = document.querySelectorAll('button.bg-red');
 -            for (const btn of btns) {
@@ -1615,39 +2261,20 @@ index 3863d67..d1a299b 100644
 -                    btn.scrollIntoView({block: 'center'});
 -                    btn.click();
 -                    return true;
-+            const host = document.querySelector('xhs-publish-btn');
-+            if (host) {
-+                if (host.getAttribute('submit-disabled') === 'true') {
-+                    return {clicked: false, reason: '发布按钮当前不可用'};
-                 }
-+                host.scrollIntoView({block: 'center'});
-+                host.dispatchEvent(new CustomEvent('publish', {bubbles: true, composed: true}));
-+                return {clicked: true, method: 'custom-event'};
-             }
--            return false;
+-                }
++    guard = _captcha_state(page)
++    if guard.get("visible"):
++        # 实机确认：平台会先弹“扫码验证”，此时派发 publish 事件没有任何反应。
++        # 必须先让用户本人扫码；这里直接停发，避免把验证拦截误判成“已提交、状态不明”。
++        raise _captcha_error(guard)
 +
-+            const visible = (el) => {
-+                const rect = el.getBoundingClientRect();
-+                const style = window.getComputedStyle(el);
-+                return rect.width > 0 && rect.height > 0 &&
-+                    style.display !== 'none' && style.visibility !== 'hidden';
-+            };
-+            const buttons = Array.from(document.querySelectorAll('button.bg-red, button'));
-+            for (const button of buttons) {
-+                const text = (button.innerText || button.textContent || '').trim();
-+                if (!visible(button) || button.disabled || !['发布', '定时发布'].includes(text)) continue;
-+                button.scrollIntoView({block: 'center'});
-+                button.click();
-+                return {clicked: true, method: 'button'};
-+            }
-+            return {clicked: false, reason: '未找到发布按钮'};
-         })()
-         """
-     )
--    if not clicked:
--        raise PublishError("未找到发布按钮")
--    time.sleep(3)
--    logger.info("发布完成")
++    initial_url = str(page.evaluate("location.href") or "")
++    if "XHS_EXPECTED_PUBLISH_TAB" in os.environ:
++        if "XHS_EXPECTED_SCHEDULE" not in os.environ:
++            raise PublishError("缺少原定时核对记录，请重新填写")
++        _require_schedule(page, os.environ["XHS_EXPECTED_SCHEDULE"])
++    # 只操作可用的官方发布控件，无法确定时交给本人处理。
++    dispatched = page.click_publish_button() if hasattr(page, "click_publish_button") else {}
 +    if not isinstance(dispatched, dict) or not dispatched.get("clicked"):
 +        raise PublishError((dispatched or {}).get("reason") or "未找到发布按钮")
 +
@@ -1663,16 +2290,28 @@ index 3863d67..d1a299b 100644
 +                "method": dispatched.get("method"),
 +                "url": last_state.get("url", ""),
 +                "alerts": last_state.get("alerts", []),
-+            }
+             }
+-            return false;
+-        })()
+-        """
++        # 点击后才弹出的扫码验证层：官方并未收到这次提交，必须立即停发并交给本人扫码。
++        captcha = _captcha_state(page)
++        if captcha.get("visible"):
++            logger.warning("点击发布后出现安全验证层，已停止重试")
++            raise _captcha_error(captcha)
 +
 +    detail = "; ".join(last_state.get("alerts") or [])
 +    raise PublishError(
 +        f"已触发发布但未收到平台确认，状态不明{(': ' + detail) if detail else ''}"
-+    )
+     )
+-    if not clicked:
+-        raise PublishError("未找到发布按钮")
+-    time.sleep(3)
+-    logger.info("发布完成")
  
  
  def save_as_draft(page: Page) -> None:
-@@ -156,7 +254,7 @@ def save_as_draft(page: Page) -> None:
+@@ -156,7 +291,7 @@ def save_as_draft(page: Page) -> None:
          """
      )
      if clicked:
@@ -1681,7 +2320,7 @@ index 3863d67..d1a299b 100644
          logger.info("已点击「暂存离开」，内容已保存到草稿箱")
      else:
          logger.warning("未找到「暂存离开」按钮")
-@@ -168,11 +266,30 @@ def save_as_draft(page: Page) -> None:
+@@ -168,71 +303,115 @@ def save_as_draft(page: Page) -> None:
  
  def _navigate_to_publish_page(page: Page) -> None:
      """导航到发布页面。"""
@@ -1711,14 +2350,43 @@ index 3863d67..d1a299b 100644
 +    })()""")
 +    if occupied is not False:
 +        raise PublishError("小红书工作页已有草稿或素材，请手动核对并打开空白发布页")
++
++
++def _publish_tab_ready(page: Page, tab_name: str) -> bool:
++    """点完 TAB 必须回读到对应表单，只回“点到了”不算切换成功。
++
++    图文页真正要用的是能收图片的文件输入；视频页也有 contenteditable，
++    拿编辑器当证据会把没切换的页面判成已切换。
++    """
++    if tab_name == "上传图文":
++        expression = r"""Boolean([...document.querySelectorAll('input[type=file]')]
++            .some(i => /image\/|\.(?:jpe?g|png|webp)/i.test(i.accept || '')))"""
++    else:
++        expression = r"""Boolean([...document.querySelectorAll('input[type=file]')]
++            .some(i => /mp4|mov|video/i.test(i.accept || '')))"""
++    deadline = time.monotonic() + 8
++    while time.monotonic() < deadline:
++        if page.evaluate(expression):
++            return True
++        time.sleep(0.4)
++    return False
  
  
  def _click_publish_tab(page: Page, tab_name: str) -> None:
-@@ -183,26 +300,35 @@ def _click_publish_tab(page: Page, tab_name: str) -> None:
+     """点击发布页 TAB（上传图文/上传视频）。"""
+-    deadline = time.monotonic() + 15
++    deadline = time.monotonic() + 20
++    index = 0
+     while time.monotonic() < deadline:
+         # 查找匹配的 TAB（支持多种结构）
          found = page.evaluate(
              f"""
              (() => {{
 -                // 策略1: 查找 div.creator-tab（过滤隐藏元素）
+-                let tabs = document.querySelectorAll({json.dumps(CREATOR_TAB)});
+-                for (const tab of tabs) {{
++                const want = {json.dumps(tab_name)};
++                const index = {index};
 +                function isVisible(el) {{
 +                    const rect = el.getBoundingClientRect();
 +                    const style = window.getComputedStyle(el);
@@ -1738,12 +2406,20 @@ index 3863d67..d1a299b 100644
 +                    el.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));
 +                }}
 +
-+                // 策略1: 查找真实 div.creator-tab（过滤隐藏/埋点诱饵元素）
-                 let tabs = document.querySelectorAll({json.dumps(CREATOR_TAB)});
-                 for (const tab of tabs) {{
++                // 同一个文案在页面里有多份（真实 TAB、埋点诱饵、隐藏副本）。
++                // 统一上溯到 TAB 容器再点，并按序号逐个尝试、每次回读是否真的切换。
++                const seen = new Set();
++                const candidates = [];
++                const push = (el) => {{
++                    const target = el.closest('[role=tab],[class*=tab],li') || el;
++                    if (seen.has(target)) return;
++                    seen.add(target);
++                    candidates.push(target);
++                }};
++                for (const tab of document.querySelectorAll({json.dumps(CREATOR_TAB)})) {{
                      const titleSpan = tab.querySelector('span.title');
                      const tabText = titleSpan ? titleSpan.textContent.trim() : tab.textContent.trim();
-                     if (tabText === {json.dumps(tab_name)}) {{
+-                    if (tabText === {json.dumps(tab_name)}) {{
 -                        const rect = tab.getBoundingClientRect();
 -                        const style = window.getComputedStyle(tab);
 -                        // 跳过隐藏或被移出视口的元素
@@ -1758,38 +2434,52 @@ index 3863d67..d1a299b 100644
 -                            return 'clicked';
 -                        }}
 -                        return 'blocked';
-+                        if (tab.hasAttribute('button-hp-installed')) continue;
-+                        if (!isVisible(tab)) continue;
-+                        realClick(tab);
-+                        return 'clicked';
-                     }}
+-                    }}
++                    if (tabText === want && !tab.hasAttribute('button-hp-installed') && isVisible(tab)) push(tab);
                  }}
-                 
-@@ -210,12 +336,8 @@ def _click_publish_tab(page: Page, tab_name: str) -> None:
-                 const allElements = document.querySelectorAll('*');
-                 for (const el of allElements) {{
-                     if (el.children.length === 0 && el.textContent.trim() === {json.dumps(tab_name)}) {{
+-                
+-                // 策略2: 查找任意包含目标文本的元素
+-                const allElements = document.querySelectorAll('*');
+-                for (const el of allElements) {{
+-                    if (el.children.length === 0 && el.textContent.trim() === {json.dumps(tab_name)}) {{
 -                        const rect = el.getBoundingClientRect();
 -                        const style = window.getComputedStyle(el);
 -                        if (rect.width === 0 || rect.height === 0) continue;
 -                        if (rect.left < 0 || rect.top < 0) continue;
 -                        if (style.display === 'none' || style.visibility === 'hidden') continue;
 -                        el.click();
-+                        if (!isVisible(el)) continue;
-+                        realClick(el);
-                         return 'clicked';
-                     }}
+-                        return 'clicked';
+-                    }}
++                for (const el of document.querySelectorAll('*')) {{
++                    if (el.children.length === 0 && el.textContent.trim() === want && isVisible(el)) push(el);
                  }}
-@@ -232,7 +354,7 @@ def _click_publish_tab(page: Page, tab_name: str) -> None:
-             # 尝试移除弹窗
-             _remove_pop_cover(page)
+-                
+-                return 'not_found';
++                if (index >= candidates.length) return 'exhausted';
++                realClick(candidates[index]);
++                return 'clicked';
+             }})()
+             """
+         )
+ 
+-        if found == "clicked":
+-            return
++        if found == "exhausted":
++            break
+ 
+-        if found == "blocked":
+-            # 尝试移除弹窗
+-            _remove_pop_cover(page)
++        if found == "clicked" and _publish_tab_ready(page, tab_name):
++            return
  
 -        time.sleep(0.2)
 +        sleep_random(120, 260)
++        index += 1
  
      # 调试：输出页面信息
      debug_info = page.evaluate("""
-@@ -263,36 +385,95 @@ def _remove_pop_cover(page: Page) -> None:
+@@ -263,36 +442,95 @@ def _remove_pop_cover(page: Page) -> None:
  # ========== 图片上传 ==========
  
  
@@ -1895,7 +2585,7 @@ index 3863d67..d1a299b 100644
  
  
  # ========== 表单提交 ==========
-@@ -334,8 +515,16 @@ def _fill_publish_form(
+@@ -334,8 +572,16 @@ def _fill_publish_form(
      schedule_time: str | None,
      is_original: bool,
      visibility: str,
@@ -1912,14 +2602,15 @@ index 3863d67..d1a299b 100644
      # 从正文末尾提取 hashtag 并合并到 tags
      content, tags = _extract_hashtags_from_content(content, tags)
  
-@@ -346,44 +535,350 @@ def _fill_publish_form(
+@@ -346,44 +592,350 @@ def _fill_publish_form(
      if title_len > 20:
          raise TitleTooLongError(str(title_len), "20")
  
-+    started = time.monotonic()
-+    # Chrome throttles per-character timers in a background publisher tab.
-     page.input_text(TITLE_INPUT, title)
+-    page.input_text(TITLE_INPUT, title)
 -    time.sleep(0.5)
++    started = time.monotonic()
++    # 标题逐字输入：一次性赋值/一次性 insertText 在事件序列上和真人差别很大。
++    _human_type(page, title, TITLE_INPUT, label="title")
      _check_title_max_length(page)
 -    logger.info("标题长度检查通过")
 -    time.sleep(1)
@@ -1928,7 +2619,8 @@ index 3863d67..d1a299b 100644
  
      # 正文
      content_selector = _find_content_element(page)
-     page.input_content_editable(content_selector, content)
+-    page.input_content_editable(content_selector, content)
++    _human_type(page, content, content_selector, label="content")
 +    pacer.checkpoint("content")
  
      # 回点标题（增强稳定性）
@@ -2274,7 +2966,7 @@ index 3863d67..d1a299b 100644
  
  
  def _find_content_element(page: Page) -> str:
-@@ -444,7 +939,7 @@ def _check_content_max_length(page: Page) -> None:
+@@ -444,7 +996,7 @@ def _check_content_max_length(page: Page) -> None:
  
  def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
      """输入标签。"""
@@ -2283,7 +2975,7 @@ index 3863d67..d1a299b 100644
  
      # 先记录当前段落数（insertParagraph 之前），之后用于精确定位正文最后一段
      # 注意：必须在 insertParagraph 之前记录，否则 para_count_before 会包含新增的 tags 行
-@@ -470,7 +965,7 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
+@@ -470,7 +1022,7 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
          }})()
          """
      )
@@ -2292,7 +2984,7 @@ index 3863d67..d1a299b 100644
  
      for tag in tags:
          tag = tag.lstrip("#")
-@@ -498,65 +993,432 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
+@@ -498,65 +1050,463 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
          }})()
          """
      )
@@ -2306,10 +2998,11 @@ index 3863d67..d1a299b 100644
 -    page.type_text("#", delay_ms=0)
 +    """One bridge input per topic; choose an exact suggestion, never a random first row."""
 +    started = time.monotonic()
-+    page.type_text("#" + tag, delay_ms=100)
-+    deadline = time.monotonic() + 2.5
++    # 逐字输入话题（扩展侧计时，不依赖页面定时器），再真鼠标点精确联想行。
++    _human_type(page, "#" + tag, content_selector, label="tag:" + tag)
++    deadline = time.monotonic() + 5.0
 +    while time.monotonic() < deadline:
-+        clicked = page.evaluate(
++        point = page.evaluate(
 +            r"""(() => {
 +                const wanted = WANTED;
 +                const visible = e => e.getBoundingClientRect().width > 0 && getComputedStyle(e).visibility !== 'hidden';
@@ -2318,15 +3011,26 @@ index 3863d67..d1a299b 100644
 +                    const lines = (e.innerText || '').split(/\n/).map(t => t.trim().replace(/^#/, ''));
 +                    return lines.includes(wanted);
 +                });
-+                if (!row) return false;
-+                row.click(); return true;
++                if (!row) return null;
++                const r = row.getBoundingClientRect();
++                return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
 +            })()""".replace("WANTED", json.dumps(tag))
 +        )
-+        if clicked:
++        if isinstance(point, dict) and point.get('x') is not None:
++            page.human_click(point['x'], point['y'])
 +            logger.info("话题 %s 已精确选择，耗时 %.1fs", tag, time.monotonic() - started)
 +            return
 +        time.sleep(0.2)
-+    page.type_text(" ", delay_ms=0)
++    # 没有精确联想时保留原话题文本：空格同样用主世界 insertText 补，不能再用逐字输入。
++    page.evaluate(
++        f"""(() => {{
++            const editor = document.querySelector({json.dumps(content_selector)});
++            if (!editor) return false;
++            editor.focus();
++            document.execCommand("insertText", false, " ");
++            return true;
++        }})()"""
++    )
 +    logger.warning("话题 %s 没有精确联想，保留原话题文本，耗时 %.1fs", tag, time.monotonic() - started)
 +
 +
@@ -2544,15 +3248,22 @@ index 3863d67..d1a299b 100644
  # ========== 定时发布 ==========
  
  
+-def _set_schedule_publish(page: Page, schedule_time: str) -> None:
+-    """设置定时发布。"""
 +def _schedule_enabled(page: Page):
 +    """读取官方“定时发布”开关的当前状态；读不到返回 None。"""
 +    return page.evaluate(r"""(() => {
-+          const e = document.querySelector('.post-time-wrapper .d-switch');
-+          if (!e) return null;
++          const controls = Array.from(document.querySelectorAll('.post-time-wrapper .d-switch'))
++              .filter(e=>e.getClientRects().length && getComputedStyle(e).visibility!=='hidden');
++          if (controls.length!==1) return null;
++          const e=controls[0];
 +          const input = e.querySelector('input[type="checkbox"]');
-+          if (input) return input.checked;
 +          const aria = e.getAttribute('aria-checked');
-+          if (aria === 'true' || aria === 'false') return aria === 'true';
++          if (aria === 'true' || aria === 'false') {
++            if (input && input.checked !== (aria === 'true')) return null;
++            return aria === 'true';
++          }
++          if (input) return input.checked;
 +          if (/(?:^|\s)(?:checked|active|is-checked|d-switch-checked)(?:\s|$)/.test(e.className)) return true;
 +          return false;
 +        })()""")
@@ -2572,11 +3283,31 @@ index 3863d67..d1a299b 100644
 +def _schedule_read_value(page: Page) -> str:
 +    """读取官方排期输入框里平台真正生效的时间。"""
 +    value = page.evaluate(
-+        r"""(() => {const e = document.querySelector('.date-picker-container input');return e ? e.value : '';})()"""
++        r"""(() => {const es=Array.from(document.querySelectorAll('.date-picker-container input'))
++            .filter(e=>e.getClientRects().length && getComputedStyle(e).visibility!=='hidden');
++            return es.length===1 ? es[0].value : '';})()"""
 +    )
 +    return str(value or "")
 +
 +
++def _require_schedule(page: Page, expected: str) -> None:
++    if _schedule_enabled(page) is not bool(expected):
++        raise PublishError("小红书定时开关与任务不一致，已停止提交")
++    if not expected:
++        return
+     from datetime import datetime
++    def minute(value):
++        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(?::00)?", value.strip()):
++            raise PublishError("小红书定时读回缺少完整日期分钟或格式无效")
++        try:
++            return datetime.fromisoformat(value.strip())
++        except ValueError:
++            raise PublishError("小红书定时日期或分钟无效") from None
++    if minute(_schedule_read_value(page)) != minute(expected):
++        raise PublishError("小红书定时排期回读不一致，已停止提交")
++
+ 
+-    # 解析 ISO8601 时间
 +def _schedule_panel_visible(page: Page) -> bool:
 +    return bool(page.evaluate(r"""!!document.querySelector('.d-datepicker-body')"""))
 +
@@ -2619,7 +3350,10 @@ index 3863d67..d1a299b 100644
 +        r"""(() => Array.from(document.querySelectorAll('.d-datepicker-selector h6')).slice(0, 2)
 +            .map((e) => (e.innerText || '').replace(/[^0-9]/g, '')))()"""
 +    )
-+    try:
+     try:
+-        dt = datetime.fromisoformat(schedule_time)
+-    except ValueError as e:
+-        raise PublishError(f"定时发布时间格式错误: {e}") from e
 +        return int(values[0]), int(values[1])
 +    except (TypeError, ValueError, IndexError):
 +        return None
@@ -2694,8 +3428,15 @@ index 3863d67..d1a299b 100644
 +            """(() => document.querySelectorAll('.d-timepicker-timebar').length >= 2)()"""
 +        )
 +    )
-+
-+
+ 
+-    # 点击定时发布开关
+-    page.click_element(SCHEDULE_SWITCH)
+-    time.sleep(0.8)
+ 
+-    # 设置日期时间
+-    datetime_str = dt.strftime("%Y-%m-%d %H:%M")
+-    page.select_all_text(DATETIME_INPUT)
+-    page.input_text(DATETIME_INPUT, datetime_str)
 +def _close_schedule_panel(page: Page) -> None:
 +    if not _schedule_panel_visible(page):
 +        return
@@ -2705,33 +3446,22 @@ index 3863d67..d1a299b 100644
 +            if (title) title.click();
 +        })()"""
 +    )
-+    time.sleep(0.5)
+     time.sleep(0.5)
 +    if _schedule_panel_visible(page):
 +        page.press_key("Escape")
 +        time.sleep(0.4)
+ 
+-    logger.info("已设置定时发布: %s", datetime_str)
 +
-+
- def _set_schedule_publish(page: Page, schedule_time: str) -> None:
--    """设置定时发布。"""
++def _set_schedule_publish(page: Page, schedule_time: str) -> None:
 +    """通过官方日期面板点选日期/小时/分钟，并回读平台真正生效的排期。"""
-     from datetime import datetime
- 
--    # 解析 ISO8601 时间
-     try:
--        dt = datetime.fromisoformat(schedule_time)
++    from datetime import datetime
++
++    try:
 +        dt = datetime.fromisoformat(str(schedule_time).replace(" ", "T"))
-     except ValueError as e:
-         raise PublishError(f"定时发布时间格式错误: {e}") from e
- 
--    # 点击定时发布开关
--    page.click_element(SCHEDULE_SWITCH)
--    time.sleep(0.8)
--
--    # 设置日期时间
--    datetime_str = dt.strftime("%Y-%m-%d %H:%M")
--    page.select_all_text(DATETIME_INPUT)
--    page.input_text(DATETIME_INPUT, datetime_str)
--    time.sleep(0.5)
++    except ValueError as e:
++        raise PublishError(f"定时发布时间格式错误: {e}") from e
++
 +    _set_schedule_enabled(page, True)
 +    _open_schedule_panel(page)
 +    # 实机确认的顺序：先点小时、再点分钟，最后点日期。点分钟会让面板自动收起，
@@ -2751,18 +3481,12 @@ index 3863d67..d1a299b 100644
 +
 +    # 只有输入框里平台真正保留的时间才算数；不一致就停发，不能按错误时间发布。
 +    expected = dt.strftime("%Y-%m-%d %H:%M")
-+    actual = _schedule_read_value(page).replace("T", " ").strip()[:16]
-+    if actual != expected:
-+        raise PublishError(
-+            f"小红书定时排期回读不一致：期望 {expected}，官方页面为 {actual or '空'}，已停止，不会按错误时间发布"
-+        )
- 
--    logger.info("已设置定时发布: %s", datetime_str)
++    _require_schedule(page, schedule_time)
 +    logger.info("已通过官方日期面板设置定时发布: %s", expected)
  
  
  # ========== 可见范围 ==========
-@@ -564,11 +1426,10 @@ def _set_schedule_publish(page: Page, schedule_time: str) -> None:
+@@ -564,11 +1514,10 @@ def _set_schedule_publish(page: Page, schedule_time: str) -> None:
  
  def _set_visibility(page: Page, visibility: str) -> None:
      """设置可见范围。"""
@@ -2776,7 +3500,7 @@ index 3863d67..d1a299b 100644
      if visibility not in supported:
          raise PublishError(
              f"不支持的可见范围: {visibility}，支持: 公开可见、仅自己可见、仅互关好友可见"
-@@ -576,7 +1437,7 @@ def _set_visibility(page: Page, visibility: str) -> None:
+@@ -576,7 +1525,7 @@ def _set_visibility(page: Page, visibility: str) -> None:
  
      # 点击下拉框
      page.click_element(VISIBILITY_DROPDOWN)
@@ -2785,7 +3509,7 @@ index 3863d67..d1a299b 100644
  
      # 查找并点击目标选项
      clicked = page.evaluate(
-@@ -598,13 +1459,225 @@ def _set_visibility(page: Page, visibility: str) -> None:
+@@ -598,13 +1547,225 @@ def _set_visibility(page: Page, visibility: str) -> None:
          raise PublishError(f"未找到可见范围选项: {visibility}")
  
      logger.info("已设置可见范围: %s", visibility)
@@ -3013,7 +3737,7 @@ index 3863d67..d1a299b 100644
      """设置原创声明。"""
      # 查找原创声明卡片并点击开关
      result = page.evaluate(
-@@ -616,7 +1689,10 @@ def _set_original(page: Page) -> None:
+@@ -616,7 +1777,10 @@ def _set_original(page: Page) -> None:
                  const sw = card.querySelector({json.dumps(ORIGINAL_SWITCH)});
                  if (!sw) continue;
                  const input = sw.querySelector('input[type="checkbox"]');
@@ -3025,7 +3749,7 @@ index 3863d67..d1a299b 100644
                  sw.click();
                  return 'clicked';
              }}
-@@ -625,22 +1701,22 @@ def _set_original(page: Page) -> None:
+@@ -625,22 +1789,22 @@ def _set_original(page: Page) -> None:
          """
      )
  
@@ -3055,7 +3779,7 @@ index 3863d67..d1a299b 100644
  
      # 勾选 checkbox
      page.evaluate(
-@@ -656,7 +1732,7 @@ def _confirm_original_declaration(page: Page) -> None:
+@@ -656,7 +1820,7 @@ def _confirm_original_declaration(page: Page) -> None:
          })()
          """
      )
@@ -3064,14 +3788,14 @@ index 3863d67..d1a299b 100644
  
      # 点击声明原创按钮
      result = page.evaluate(
-@@ -687,4 +1763,4 @@ def _confirm_original_declaration(page: Page) -> None:
+@@ -687,4 +1851,4 @@ def _confirm_original_declaration(page: Page) -> None:
          raise PublishError("声明原创按钮仍处于禁用状态")
  
      logger.info("已成功点击声明原创按钮")
 -    time.sleep(0.3)
 +    sleep_random(200, 450)
 diff --git a/scripts/xhs/publish_video.py b/scripts/xhs/publish_video.py
-index 35277d0..323a1e8 100644
+index 35277d06dde041284802ad0d0c3b86a8b881382b..e640f2fb84cdc431fced6b20893f5e6d874a81b0 100644
 --- a/scripts/xhs/publish_video.py
 +++ b/scripts/xhs/publish_video.py
 @@ -3,8 +3,10 @@
@@ -3085,15 +3809,17 @@ index 35277d0..323a1e8 100644
  
  from .cdp import Page
  from .errors import PublishError, UploadTimeoutError
-@@ -13,6 +15,7 @@ from .publish import (
+@@ -13,7 +15,9 @@ from .publish import (
      _find_content_element,
      _input_tags,
      _navigate_to_publish_page,
 +    require_empty_publish_page,
      _set_schedule_publish,
++    _set_schedule_enabled,
      _set_visibility,
  )
-@@ -58,10 +61,12 @@ def fill_publish_video_form(page: Page, content: PublishVideoContent) -> None:
+ from .selectors import (
+@@ -58,10 +62,12 @@ def fill_publish_video_form(page: Page, content: PublishVideoContent) -> None:
  
      # 导航到发布页
      _navigate_to_publish_page(page)
@@ -3106,7 +3832,7 @@ index 35277d0..323a1e8 100644
  
      # 上传视频
      _upload_video(page, content.video_path)
-@@ -98,8 +103,25 @@ def _upload_video(page: Page, video_path: str) -> None:
+@@ -98,8 +104,25 @@ def _upload_video(page: Page, video_path: str) -> None:
      selector = UPLOAD_INPUT if page.has_element(UPLOAD_INPUT) else FILE_INPUT
      page.set_file_input(selector, [video_path])
  
@@ -3134,7 +3860,16 @@ index 35277d0..323a1e8 100644
      logger.info("视频上传/处理完成")
  
  
-@@ -171,3 +193,151 @@ def _js_str(s: str) -> str:
+@@ -159,6 +182,8 @@ def _fill_publish_video_form(
+     # 定时发布
+     if schedule_time:
+         _set_schedule_publish(page, schedule_time)
++    else:
++        _set_schedule_enabled(page, False)
+ 
+     # 可见范围
+     _set_visibility(page, visibility)
+@@ -171,3 +196,151 @@ def _js_str(s: str) -> str:
      import json
  
      return json.dumps(s)
@@ -3287,7 +4022,7 @@ index 35277d0..323a1e8 100644
 +        page.press_key("Escape")
 +    time.sleep(0.6)
 diff --git a/scripts/xhs/selectors.py b/scripts/xhs/selectors.py
-index 66cbc0c..b098544 100644
+index 66cbc0c8b321117189db6f09a3c8cf3b31ccd199..b098544a6a268b6294ec4ae71ce659aa13880b5f 100644
 --- a/scripts/xhs/selectors.py
 +++ b/scripts/xhs/selectors.py
 @@ -47,7 +47,7 @@ CREATOR_TAB = "div.creator-tab"
@@ -3300,7 +4035,7 @@ index 66cbc0c..b098544 100644
  PUBLISH_BUTTON = ".publish-page-publish-btn button.bg-red"
  
 diff --git a/scripts/xhs/types.py b/scripts/xhs/types.py
-index d14fbd5..67484a4 100644
+index d14fbd55173c528ccda3cbded666881a5b9ce903..67484a4c4b5790d4a72f8434209fcbfc3daec1f6 100644
 --- a/scripts/xhs/types.py
 +++ b/scripts/xhs/types.py
 @@ -421,6 +421,11 @@ class PublishImageContent:
@@ -3317,7 +4052,7 @@ index d14fbd5..67484a4 100644
  @dataclass
 diff --git a/scripts/xhs/video_preview.js b/scripts/xhs/video_preview.js
 new file mode 100644
-index 0000000..1725709
+index 0000000000000000000000000000000000000000..17257090c5e28829d96b391a8c0a841e65f97abc
 --- /dev/null
 +++ b/scripts/xhs/video_preview.js
 @@ -0,0 +1,11 @@
