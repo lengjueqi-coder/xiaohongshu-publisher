@@ -142,14 +142,23 @@ def pair(profile, skill_dir, seconds=25):
     chrome = CHROME
     if not chrome.exists():
         raise RuntimeError('未找到 Google Chrome')
-    subprocess.Popen([str(chrome), f'--profile-directory={profile}', '--new-tab',
-                      f'http://127.0.0.1:5818/bridge-pair?token={token}'],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        launcher = subprocess.Popen(
+            [str(chrome), f'--profile-directory={profile}', '--new-tab',
+             f'http://127.0.0.1:5818/bridge-pair?token={token}'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        raise RuntimeError(f'Chrome 启动失败，请检查安装位置和运行权限（errno={exc.errno}）') from exc
     deadline = time.monotonic()+seconds
     while time.monotonic()<deadline:
         status = control('pair_status', token=token)
         if status.get('client_id'):
             select(status['client_id'])
             return status['client_id']
+        # A successful launcher may hand the tab to an already running Chrome.
+        code = launcher.poll()
+        if code is not None and code != 0:
+            reason = f'信号 {-code}' if code < 0 else f'退出码 {code}'
+            raise RuntimeError(f'Chrome 启动异常（{reason}），请检查系统崩溃报告和运行权限，稍后再试。')
         time.sleep(.4)
     raise RuntimeError(f'Chrome「{profile}」未连接。请在该用户资料安装或重新加载新版 XHS Bridge 扩展，再重试。其它 Chrome 窗口已保留。')

@@ -175,7 +175,8 @@ class DistributionWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '素材文件夹'):
             self.plans.save('profile', self.fixed(root_path=''))
 
-    @unittest.skipUnless(__import__('os').environ.get('XHS_TEST_BROWSER') == '1' and Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file(), '本机无 Chrome')
+    @unittest.skipUnless(os.environ.get('RUN_BROWSER_TESTS') == '1', '独立浏览器测试，需设置 RUN_BROWSER_TESTS=1')
+    @unittest.skipUnless(Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file(), '本机无 Chrome')
     def test_browser_reviews_only_selected_drafts_without_touching_live_browser(self):
         fixture = self.root / 'workflow.html'
         code = Path(__file__).with_name('static').joinpath('distribution.js').read_text('utf-8')

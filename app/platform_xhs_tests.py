@@ -2,6 +2,7 @@ import contextlib
 import json
 import html
 import re
+import os
 import subprocess
 import sys
 import sqlite3
@@ -14,7 +15,8 @@ import platform_xhs
 
 
 class XHSDistributionTests(unittest.TestCase):
-    @unittest.skipUnless(__import__('os').environ.get('XHS_TEST_BROWSER') == '1' and Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file(), '本机无 Chrome')
+    @unittest.skipUnless(os.environ.get('RUN_BROWSER_TESTS') == '1', '独立浏览器测试，需设置 RUN_BROWSER_TESTS=1')
+    @unittest.skipUnless(Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file(), '本机无 Chrome')
     def test_gallery_input_replacement_and_rich_paragraphs_in_chrome(self):
         from publish_checks import FORM_STATE,validate_state
         scripts=Path(__file__).parent/'vendor/xiaohongshu-skills/scripts'

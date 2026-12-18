@@ -86,6 +86,30 @@ class BrowserProfileCompatibilityTests(unittest.TestCase):
                 browser_profiles.pair("Profile 1", Path("/tmp"))
         self.assertEqual(popen.call_count, 1)
 
+    def test_launcher_failure_is_not_an_extension_timeout(self):
+        self.addCleanup(browser_profiles._LAST_PAIR.clear)
+        with patch.object(browser_profiles, "ensure_server"), patch.object(
+            browser_profiles, "control", return_value={"token": "fake"}
+        ), patch.object(browser_profiles, "CHROME", Path("/bin/echo")), patch.object(
+            browser_profiles.subprocess, "Popen"
+        ) as launch:
+            launch.return_value.poll.return_value = -6
+            with self.assertRaisesRegex(RuntimeError, "信号 6"):
+                browser_profiles.pair("Crash", Path("/tmp"))
+            launch.side_effect = PermissionError(13, "denied")
+            with self.assertRaisesRegex(RuntimeError, "启动失败"):
+                browser_profiles.pair("Denied", Path("/tmp"))
+
+    def test_launcher_handoff_waits_for_extension(self):
+        self.addCleanup(browser_profiles._LAST_PAIR.clear)
+        with patch.object(browser_profiles, "ensure_server"), patch.object(
+            browser_profiles, "control", side_effect=[{"token":"fake"}, {}, {"client_id":"paired"}]
+        ), patch.object(browser_profiles, "CHROME", Path("/bin/echo")), patch.object(
+            browser_profiles.subprocess, "Popen"
+        ) as launch, patch.object(browser_profiles, "select"), patch.object(browser_profiles.time, "sleep"):
+            launch.return_value.poll.return_value = 0
+            self.assertEqual(browser_profiles.pair("Handoff", Path("/tmp")), "paired")
+
     def test_first_pairing_works_even_right_after_boot(self):
         browser_profiles._LAST_PAIR.clear()
         self.addCleanup(browser_profiles._LAST_PAIR.clear)

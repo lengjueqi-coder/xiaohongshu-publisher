@@ -4482,7 +4482,7 @@ async function init() {
     );
   }
   initCoverPanel();
-  log(`工作台已就绪，本机候选待验，当前版本 ${state.config.app_version || "未知"}。`);
+  log(`工作台已就绪，三平台实发待验，当前版本 ${state.config.app_version || "未知"}。`);
 }
 
 init().catch((err) => log(err.message));

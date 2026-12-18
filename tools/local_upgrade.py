@@ -66,6 +66,11 @@ def main():
             if any(hashlib.sha256(archive.read(n)).hexdigest() != approved[n] for n in actual):
                 raise updater.UpdateInstallError("包内文件与交付源码审核摘要不同")
         baseline = manifest("from-2026.12.15.1.sha256") if (root / "app/server.py").exists() else {}
+        # 2026.12.15.1 另有仅修正 Chrome 启动错误提示的版本。其余文件仍按原清单逐一核对。
+        profile = "app/browser_profiles.py"
+        hotfix = "fbac21d9a6ae85c091919822515fe1051142377d482ff82bf6044de2fff6b303"
+        if baseline and updater.digest_file(updater._safe_target(root, profile)) == hotfix:
+            baseline[profile] = hotfix
         if not baseline and (root / updater.DATABASE).exists():
             raise updater.UpdateInstallError("发现独立旧库，请使用完整应用副本")
         version = updater.package_version(package)
