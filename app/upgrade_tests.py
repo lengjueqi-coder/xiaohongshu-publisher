@@ -125,6 +125,7 @@ class UpgradeGuard(unittest.TestCase):
 
 
 class Copies(unittest.TestCase):
+    insert_batch = staticmethod(groups.PublishedMarkTests.insert_batch)
     setUp = groups.PublishedMarkTests.setUp
     group = groups.PublishedMarkTests.group
     hashes = groups.PublishedMarkTests.hashes
@@ -264,6 +265,7 @@ class Maintenance(unittest.TestCase):
 
 
 class SameBatchHistory(unittest.TestCase):
+    insert_batch = staticmethod(groups.PublishedMarkTests.insert_batch)
     group=groups.PublishedMarkTests.group
 
     def setUp(self):

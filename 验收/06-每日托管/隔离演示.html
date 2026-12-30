@@ -36,7 +36,7 @@ async function api(url,body){
 }
 window.fetch=async (url,options={})=>{
   const reply=data=>({ok:true,json:async()=>structuredClone(data)});
-  if(url.startsWith('/api/distribution?'))return reply({plans,batches:[],vision:{},personas:{},schedule_windows:windows,
+  if(url.startsWith('/api/distribution?'))return reply({profile_dir:state.activeProfile,plans,batches:[],vision:{},personas:{},schedule_windows:windows,
     albums:{official:null,manual:[]},templates:[],scheduler:{running:false},
     hosted_template:{title:'27届艺考生 × {客户名}',content:'一路顺风',tags:['艺考照','27届艺考照','北京艺考照','艺考妆造','艺考证件照']}});
   if(url==='/api/choose-folder')return reply({path:'/演示目录/合成素材'});
@@ -47,12 +47,15 @@ window.fetch=async (url,options={})=>{
   let plan=plans.find(p=>p.plan_id===body.plan_id);
   if(action==='plan-save'){
     if(!c.root_path)throw Error('请先选择模拟目录');
-    if(!plan){plan={plan_id:'demo-'+(1+plans.length),version:0};plans.push(plan);}
+    if(!plan){
+      if(plans.filter(p=>!p.archived).length>=5)throw Error('演示账号最多保留 5 个未归档任务');
+      plan={plan_id:'demo-'+(1+plans.length),version:0};plans.push(plan);
+    }
     plan.name=body.name;
     plan.config={...c,enabled:false,account_names:{xhs:'合成甲',douyin:'合成乙',channels:'合成丙'}};
   }else if(action==='plan-enable'){
     const n=plans.reduce((a,p)=>a+(p.config.enabled?p.config.daily_count:0),0);
-    if(body.enabled&&n+plan.config.daily_count>3)throw Error('演示账号每天最多 3 组');
+    if(body.enabled&&n+plan.config.daily_count>5)throw Error('演示账号每天最多 5 组');
     plan.config.enabled=body.enabled;
   }else plan.archived=true;
   plan.version++;

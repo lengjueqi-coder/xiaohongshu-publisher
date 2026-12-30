@@ -70,7 +70,7 @@ const previewSample=(extra={})=>({id:'a'.repeat(32),empty:false,ready:true,missi
     douyin:{account:'抖音测试号',account_id:'demo-douyin',title:'27届艺考生 × 客户甲',title_filled:true,content:'一路顺风',tags:CONFIRMED,album:'艺考照女生',schedule_time:'2026-12-18 21:00',short_title:'',note:'',files:['post-00-collage.jpg','post-01.jpg']}},
   template:{name:'',source:'manual',title:'27届艺考生 × {客户名}',content:'一路顺风'},effects:{},...extra});
 
-test('选择托管用途后切到固定文案、显示合集设置，剪辑成片不再按图片数量计算',async()=>{
+test('固定文案下选择托管用途会显示合集设置，剪辑成片不再按图片数量计算',async()=>{
   const w=workspace(response());
   await settle();
   const purpose=w.$('distPurpose'),box=w.$('distAlbumBox'),template=w.$('distTemplateBox');
@@ -309,7 +309,7 @@ function named(id,extra={}){
 function planWorkspace(plans=[],intercept=()=>null,windows=[]){
   const reply=data=>({ok:true,json:async()=>structuredClone(data)});
   const w=workspace(async(url,body)=>{
-    if(url.startsWith('/api/distribution?'))return response({plans:structuredClone(plans),schedule_windows:[...windows]})(url);
+    if(url.startsWith('/api/distribution?'))return response({profile_dir:new URL(url,'https://example.invalid').searchParams.get('profile_dir'),plans:structuredClone(plans),schedule_windows:[...windows]})(url);
     const operation=url.split('/').pop();
     const override=await intercept(operation,body);
     if(override)return reply(override);
@@ -434,7 +434,7 @@ test('06 空账号从每日精修一组开始，三端分别选中，另建花�
 });
 
 test('06 启动、暂停、归档只作用于选定版本，确认取消无请求，运行中禁改且允许预览',async()=>{
-  const plans=[named('a',{enabled:true}),named('b',{mode:'automatic',purpose:'behind'})];
+  const plans=[named('a',{enabled:true,times:['20:00']}),named('b',{mode:'automatic',purpose:'behind'})];
   const w=planWorkspace(plans);
   await settle();
   w.pick('b');
@@ -451,7 +451,7 @@ test('06 启动、暂停、归档只作用于选定版本，确认取消无请�
   assert.equal(w.$('distPlanFields').disabled,true);
   assert.equal(w.$('distPause').disabled,false);
   for(const id of ['distSave','distEnable','distArchive','distBuild','distRunOnce'])assert.equal(w.$(id).disabled,true,id);
-  assert.match(w.$('distPlanTotal').textContent,/每天共 2 组/);
+  assert.match(w.$('distPlanTotal').textContent,/每天 2 [/] 5 组/);
   await w.ui.runPreview();
   assert.match(w.$('distPreviewPanel').innerHTML,/data-preview-action="submit" disabled/);
   await assert.rejects(w.ui.previewAction('submit'),/暂停/);
@@ -745,7 +745,7 @@ test('06 静态演示仅在内存保存、启停和归档，没有实际提交�
   assert.equal(w.$('distRoot').value,'/演示目录/合成素材');
   await click('distSave');
   await click('distEnable');
-  assert.match(w.$('distPlanTotal').textContent,/每天共 1 组/);
+  assert.match(w.$('distPlanTotal').textContent,/每天 1 [/] 5 组/);
   await click('distPause');
   await click('distArchive');
   assert.match(w.$('distArchivedTitle').textContent,/1/);

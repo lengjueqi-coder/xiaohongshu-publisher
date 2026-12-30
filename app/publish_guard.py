@@ -140,6 +140,21 @@ def _unreviewed(db):
         "SELECT profile,platform,kind,event FROM publish_halt_reviews"))
 
 
+def reviewed_xhs_pair(db, profile, history_id, created_at, batch, receipt):
+    """只认本人解除停发时已逐项核对的原历史和原步骤。新风险仍须单独核实。"""
+    if db.execute("SELECT 1 FROM publish_halts WHERE profile=? AND platform='xhs'", (profile,)).fetchone():
+        return False
+    if any(item[:2] == (profile, 'xhs') for item in _unreviewed(db)):
+        return False
+    for kind, identity in [('history', (history_id, created_at)), ('step', (batch, receipt))]:
+        if not db.execute("""SELECT 1 FROM publish_halt_reviews r JOIN publish_halt_log l
+                             ON l.profile=r.profile AND l.platform=r.platform AND l.at=r.reviewed_at
+                             WHERE r.profile=? AND r.platform='xhs' AND r.kind=? AND r.event=?
+                             AND l.action='release'""", (profile, kind, _digest(identity))).fetchone():
+            return False
+    return True
+
+
 def protect_database(db):
     init(db)
     for profile, platform in {(p, t) for p, t, _, _ in _unreviewed(db)}:

@@ -111,7 +111,7 @@
     find('.runtime-info').textContent=data?.stale?'工作台账号已切换，请刷新页面。':
       !data?'本机服务未连接，请检查发布助手是否在运行。':
       data.busy?'浏览器正在执行任务，请稍后核对登录。':
-      data.bridge==='reload'?'请在当前 Chrome 资料的 chrome://extensions 更新并重载 XHS Bridge 1.4.0，再核对登录。':
+      data.bridge==='reload'?'请在当前 Chrome 资料的 chrome://extensions 更新并重载 XHS Bridge 1.4.1，再核对登录。':
       data.bridge==='unpaired'?'请先在右上角连接当前 Chrome 用户资料。':
       data.bridge==='offline'?'请打开对应 Chrome 用户资料，检查 XHS Bridge 连接。':
       data.extension_permissions==='legacy'?'当前 Chrome 里的 XHS Bridge 仍是旧版权限（可读取 Cookie）。请在 chrome://extensions 移除旧扩展后，重新加载新版 XHS Bridge。':

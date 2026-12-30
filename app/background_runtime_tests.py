@@ -90,7 +90,11 @@ class LoginAgent(unittest.TestCase):
             if not self.loaded:
                 return subprocess.CompletedProcess(args, 113, '', 'Could not find service')
             path = self.root if self.loaded is True else self.root / '其他副本'
-            output = f'path = {self.path}\narguments = {{\n {path}/.venv/bin/python\n {path}/app/background_service.py\n}}'
+            work = Path.home() / 'Library/Logs/XHSAssistant'
+            output = (f'path = {self.path}\nprogram = {path}/.venv/bin/python\n'
+                      f'arguments = {{\n {path}/.venv/bin/python\n {path}/app/background_service.py\n}}\n'
+                      f'working directory = {work}\nstdout path = {work}/background.log\n'
+                      f'stderr path = {work}/background.log\nstate = running\npid = 22441')
             return subprocess.CompletedProcess(args, 0, output, '')
         self.assertIn(args[1], ('bootstrap', 'bootout'))
         self.assertEqual(args[2:], [f'gui/{os.getuid()}', str(self.path)])
@@ -111,7 +115,11 @@ class LoginAgent(unittest.TestCase):
         self.assertEqual(saved['ProgramArguments'], [str(self.root / '.venv/bin/python'),
                                                      str(self.root / 'app/background_service.py')])
         self.assertTrue(saved['RunAtLoad'] and saved['KeepAlive'])
-        self.assertEqual(saved['WorkingDirectory'], str(self.root))
+        local = Path.home() / 'Library/Logs/XHSAssistant'
+        self.assertEqual(saved['WorkingDirectory'], str(local))
+        self.assertEqual(saved['StandardOutPath'], str(local / 'background.log'))
+        self.assertEqual(saved['StandardErrorPath'], str(local / 'background.log'))
+        self.assertTrue(result['running'] and result['supervisor_pid'] == 22441)
         self.assertEqual(self.awake.call_args.args[0], ['/usr/bin/caffeinate', '-i', '-w', str(os.getpid())])
         mac_runtime.configure(self.app, True, False)
         self.awake.return_value.terminate.assert_called_once()

@@ -11,7 +11,8 @@ function workspace() {
       value: "", textContent: "", innerHTML: "", className: "", style: {}, hidden: false,
       open: false, showModal() { this.open = true; }, close() { this.open = false; },
       listeners: {}, replaceChildren(...nodes) { this.children = nodes; },
-      classList: { toggle() {} }, querySelectorAll: () => [], setAttribute() {}, removeAttribute() {},
+      classList: { toggle() {}, add() {}, remove() {} }, querySelectorAll: () => [], querySelector: () => null,
+      setAttribute() {}, removeAttribute() {},
       addEventListener(name, listener) { (this.listeners[name] ||= []).push(listener); },
     });
     return elements.get(id);
@@ -24,7 +25,7 @@ function workspace() {
   });
   const source = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8")
     .replace('init().catch((err) => log(err.message));', "");
-  vm.runInContext(source + "\nglobalThis.workspace = {state, loadProfile, displayProfile, generateProfile, showView, renderCurrentAccount, currentPayload, generateCopy, invalidateCopies, polishCurrentCopy, selectStyle, firstUsableImage, applyExplicitSize, renderRecommendation, generateCover, saveCover, savePublishPreferences, saveConfig, loadConfig, loadQueueItem, changeGroup, updateQueuePreviewControls, leaveQueuePreview, checkForUpdates, maybeCheckForUpdates, startUpdateChecks, appendImportedPaths, validatePublishImageCount, updateImageCount, renderTopicTemplateTabs, applyLocalTopicTemplate, restorePublishMemory, renderPublishingResources, parseLocalTemplateTopics, saveTemplateFromDialog, deleteTemplateFromDialog, readPlatformTemplates, importPlatformTemplates, persistLocalTemplates, renderManualAlbumChips, addManualAlbum, removeManualAlbum, persistManualAlbums, testTextModel, formatCopyEngine, renderProfile, setManualPending, fillPublish, publishNow, publishScheduled, handleDirectSubmit, confirmPublished, previewSchedule, finishCurrentDraft, useProfileHotKeyword, loadDraft, saveActiveDraft, restoreDraft, ensureCurrentTemplateValid, loadQueue, runQueue, pauseQueue, bindEvents};", context);
+  vm.runInContext(source + "\nglobalThis.workspace = {state, loadProfile, displayProfile, generateProfile, saveProfile, saveSamples, showView, handleNav, loadAccountWorkspace, renderCurrentAccount, currentPayload, generateCopy, invalidateCopies, polishCurrentCopy, selectStyle, firstUsableImage, applyExplicitSize, renderRecommendation, generateCover, saveCover, savePublishPreferences, saveConfig, loadConfig, loadQueueItem, changeGroup, updateQueuePreviewControls, leaveQueuePreview, checkForUpdates, maybeCheckForUpdates, startUpdateChecks, appendImportedPaths, validatePublishImageCount, updateImageCount, renderTopicTemplateTabs, applyLocalTopicTemplate, restorePublishMemory, renderPublishingResources, parseLocalTemplateTopics, saveTemplateFromDialog, deleteTemplateFromDialog, readPlatformTemplates, importPlatformTemplates, persistLocalTemplates, renderManualAlbumChips, addManualAlbum, removeManualAlbum, persistManualAlbums, testTextModel, formatCopyEngine, renderProfile, setManualPending, fillPublish, publishNow, publishScheduled, handleDirectSubmit, confirmPublished, previewSchedule, finishCurrentDraft, useProfileHotKeyword, loadDraft, saveActiveDraft, restoreDraft, ensureCurrentTemplateValid, loadQueue, runQueue, pauseQueue, bindEvents};", context);
   return { context, get, ...context.workspace };
 }
 
@@ -642,6 +643,563 @@ test("explicit style selection ignores the random checkbox", async () => {
   await app.selectStyle("process");assert.equal(app.state.style,"process");
 });
 
+function copyResponse(title, content = "正文") {
+  return {ok: true, json: async () => ({copy: {title, content, tags: [], engine: "测试模型"}})};
+}
+
+for (const [action, waitingFor, accounts] of [
+  ["recommend", "/api/recommend", ["B"]],
+  ["recommend", "/api/recommend", ["B", "A"]],
+  ["recommend", "/api/config", ["B", "A"]],
+  ["scan", "/api/scan", ["B"]],
+  ["changeGroup", "/api/scan", ["B", "A"]],
+  ["chooseMaterialFolder", "/api/choose-folder", ["B"]],
+  ["chooseMaterialFolder", "/api/scan", ["B", "A"]],
+  ["chooseBatchFolder", "/api/choose-folder", ["B"]],
+  ["fixedTemplateChk", "/api/copy/fixed", ["B", "A"]],
+  ["importDroppedImages", "/api/material/import", ["B"]],
+]) {
+  test(action + " 在 " + waitingFor + " 等待时切换 A→" + accounts.join("→") + " 不得改动新工作区", async t => {
+    const app = workspace(), calls = [];
+    t.after(() => clearTimeout(app.state.draftSaveTimer));
+    app.state.activeProfile = "A";
+    app.get("rootPath").value = "/旧目录";
+    app.get("coverPreviewImg").getAttribute = () => null;
+    const item = {path: "/旧目录/旧组", name: "旧组", images: ["/旧目录/旧组/1.jpg"]};
+    const response = data => ({ok: true, json: async () => data});
+    let release;
+    app.context.fetch = async (url, options) => {
+      if (options?.method === "POST") {
+        calls.push(url);
+        if (url === waitingFor && !release) await new Promise(resolve => { release = resolve; });
+        if (url === "/api/generate") return copyResponse("过期文案");
+        if (url === "/api/copy/fixed") return response({fixed_template: {enabled: true}});
+        return response({item, items: [item], path: item.path, folder_path: "/旧目录"});
+      }
+      const profile = app.state.activeProfile;
+      return response({
+        profile_dir: profile, config: {active_profile: profile, root_path: "/新目录", publish_mode: "immediate"},
+        draft: {title: profile + "手改", content: "新稿", style: "story",
+          folder: {path: "/新目录/新组", all_images: ["/新目录/新组/1.jpg"]}},
+      });
+    };
+    let pending;
+    if (action === "fixedTemplateChk") {
+      app.bindEvents();
+      app.get(action).checked = true;
+      pending = app.get(action).listeners.change[0]();
+    } else if (action === "importDroppedImages") {
+      pending = app.context.importDroppedImages([{name: "1.jpg", size: 1}, {name: "2.jpg", size: 1}]);
+    } else {
+      pending = app.context[action]();
+    }
+    await new Promise(setImmediate);
+    assert.equal(typeof release, "function");
+    for (const profile of accounts) await app.loadAccountWorkspace(profile);
+    const profile = accounts.at(-1);
+    assert.equal(app.get("titleInput").value, profile + "手改");
+    const before = app.context.draftSnapshot();
+    calls.length = 0;
+    release();
+    await pending;
+    assert.deepEqual(calls, [], "过期操作不应继续提交请求");
+    assert.equal(app.state.fixedTemplate.enabled, false);
+    assert.deepEqual(app.context.draftSnapshot(), before);
+    assert.equal(app.get("rootPath").value, "/新目录");
+    assert.equal(app.state.config.root_path, "/新目录");
+    assert.equal(app.state.candidates.length, 0);
+    assert.equal(app.state.viewedGroups.size, 0);
+    assert.equal(app.state.draftDirty, false);
+  });
+}
+
+for (const mode of ["手动", "AI", "固定模板"]) {
+  test(mode + "模式拖入首张图片保留无图手写稿和其他类型草稿", async t => {
+    const app = workspace(), requests = [];
+    t.after(() => clearTimeout(app.state.draftSaveTimer));
+    app.get("coverPreviewImg").getAttribute = () => null;
+    app.get("aiCopyChk").checked = mode === "AI";
+    app.get("randomStyleChk").checked = true;
+    app.state.fixedTemplate = {enabled: mode === "固定模板"};
+    app.restoreDraft({style: "story", style_drafts: {
+      praise: {title: "另一类型", content: "另一份手改稿", edited: true},
+    }});
+    app.get("titleInput").value = "  手写标题";
+    app.get("contentInput").value = "手写正文  ";
+    app.get("tagsInput").value = "#手写  #话题";
+    app.get("modelName").value = "手写姓名";
+    app.get("shootingDate").value = "2026-12-01";
+    app.context.fetch = async url => {
+      requests.push(url);
+      if (url === "/api/material/import") return {ok: true, json: async () => ({path: "/图/1.jpg", folder_path: "/图"})};
+      return copyResponse("不应生成");
+    };
+    await app.context.importDroppedImages([{name: "1.jpg", size: 1}]);
+    await new Promise(setImmediate);
+    assert.deepEqual(requests, ["/api/material/import"]);
+    assert.equal(app.state.style, "story");
+    assert.equal(app.get("titleInput").value, "  手写标题");
+    assert.equal(app.get("contentInput").value, "手写正文  ");
+    assert.equal(app.get("tagsInput").value, "#手写  #话题");
+    assert.equal(app.state.styleCopies.story._edited, true);
+    assert.equal(app.state.styleCopies.praise.content, "另一份手改稿");
+    const draft = app.context.draftSnapshot();
+    assert.equal(draft.folder.all_images[0], "/图/1.jpg");
+    assert.equal(draft.model_name, "手写姓名");
+    assert.equal(draft.shooting_date, "2026-12-01");
+    assert.equal(draft.style_drafts.story.title, draft.title);
+    assert.equal(draft.style_drafts.story.content, draft.content);
+    if (mode === "AI") {
+      await app.selectStyle("praise");
+      assert.equal(app.get("titleInput").value, "另一类型");
+      await app.selectStyle("story");
+      assert.equal(app.get("contentInput").value, "手写正文  ");
+      assert.equal(requests.length, 1);
+    }
+  });
+}
+
+test("空白草稿首图正常生成，推荐和换组仍替换旧稿", async t => {
+  const app = workspace(), generated = [];
+  t.after(() => clearTimeout(app.state.draftSaveTimer));
+  app.get("coverPreviewImg").getAttribute = () => null;
+  app.get("aiCopyChk").checked = true;
+  app.context.fetch = async (url, options) => {
+    if (url === "/api/generate") {
+      generated.push(JSON.parse(options.body).folder_name);
+      return copyResponse(generated.at(-1));
+    }
+    return {ok: true, json: async () => ({item: {path: "/推荐", name: "推荐", selected_images: []}})};
+  };
+  app.context.appendImportedImages([{folder_path: "/图", path: "/图/1.jpg"}]);
+  await new Promise(setImmediate);
+  assert.equal(app.get("titleInput").value, "手动导入图片");
+  app.get("titleInput").value = "导入手改";
+  await app.context.recommend();
+  await new Promise(setImmediate);
+  assert.equal(app.get("titleInput").value, "推荐");
+  app.get("aiCopyChk").checked = false;
+  app.get("contentInput").value = "推荐手改";
+  app.state.candidates = [{path: "/换组", name: "换组", images: []}];
+  assert.equal(await app.changeGroup(), true);
+  assert.equal(app.get("titleInput").value, "");
+  assert.equal(app.get("contentInput").value, "");
+  assert.deepEqual(Object.keys(app.state.styleCopies), []);
+  assert.deepEqual(generated, ["手动导入图片", "推荐"]);
+});
+
+test("无图时分别手写两个类型，拖入首图后切回各自的稿件", async t => {
+  const app = workspace();
+  t.after(() => clearTimeout(app.state.draftSaveTimer));
+  app.get("coverPreviewImg").getAttribute = () => null;
+  app.get("aiCopyChk").checked = true;
+  app.context.fetch = async () => { throw Error("不应生成"); };
+  app.get("titleInput").value = "专业手写";
+  await app.selectStyle("story");
+  app.get("contentInput").value = "故事正文";
+  await app.selectStyle("professional");
+  assert.equal(app.get("titleInput").value, "专业手写");
+  assert.equal(app.get("contentInput").value, "");
+  app.context.appendImportedImages([{path: "/图/1.jpg", folder_path: "/图"}]);
+  assert.equal(app.get("titleInput").value, "专业手写");
+  await app.selectStyle("story");
+  assert.equal(app.get("titleInput").value, "");
+  assert.equal(app.get("contentInput").value, "故事正文");
+  await app.selectStyle("professional");
+  assert.equal(app.get("titleInput").value, "专业手写");
+});
+
+test("a recommendation requests only the selected style, with no call while AI is off", async () => {
+  const app = workspace(), requests = [];
+  app.state.activeProfile = "Profile 2";
+  app.context.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    requests.push([url, body.style, body.profile_dir]);
+    return copyResponse(body.style);
+  };
+  await app.selectStyle("praise");
+  app.renderRecommendation({path: "/a", name: "素材一", selected_images: []});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(requests, [["/api/generate", "praise", "Profile 2"]]);
+  assert.equal(app.get("titleInput").value, "praise");
+  app.get("aiCopyChk").checked = false;
+  app.renderRecommendation({path: "/b", name: "素材二", selected_images: []});
+  assert.equal(requests.length, 1);
+  assert.equal(app.get("titleInput").value, "");
+});
+
+test("random recommendations make one choice and explicit regeneration stays on that style", async () => {
+  const app = workspace(), requests = [];
+  let choices = 0;
+  app.context.Math = Object.create(Math);
+  app.context.Math.random = () => { choices++; return 0.99; };
+  app.get("randomStyleChk").checked = true;
+  app.context.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    requests.push(body);
+    return copyResponse("第" + requests.length + "稿");
+  };
+  app.renderRecommendation({path: "/素材", name: "素材", selected_images: []});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  app.bindEvents();
+  app.get("generateBtn").listeners.click[0]();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(choices, 1);
+  assert.deepEqual(requests.map(r => r.style), ["advantage", "advantage"]);
+  assert.equal(requests[0].previous_title, undefined);
+  assert.equal(requests[1].previous_title, "第1稿");
+});
+
+test("style changes and settings invalidation keep hand edits but retire untouched AI results", async () => {
+  const app = workspace(), requests = [];
+  app.state.current = {path: "/a"};
+  app.context.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    requests.push(body);
+    return copyResponse(body.style);
+  };
+  await app.selectStyle("praise");
+  app.get("contentInput").value = "夸赞型手改稿";
+  await app.selectStyle("story");
+  await app.selectStyle("praise");
+  assert.equal(app.get("contentInput").value, "夸赞型手改稿");
+  app.invalidateCopies();
+  assert.equal(app.get("contentInput").value, "夸赞型手改稿");
+  await app.selectStyle("story");
+  await app.selectStyle("praise");
+  assert.deepEqual(requests.map(r => r.style), ["praise", "story", "story"]);
+  assert.ok(requests.every(r => !r.previous_title));
+  assert.equal(app.get("contentInput").value, "夸赞型手改稿");
+  app.get("notes").value = "仅属于上一组";
+  app.renderRecommendation({path: "/b", name: "素材二", selected_images: []}, {prefetch: false});
+  await app.selectStyle("praise");
+  assert.equal(requests.length, 4);
+  assert.equal(requests.at(-1).notes, "");
+  assert.equal(app.get("contentInput").value, "正文");
+});
+
+test("fast A-B-A shares the A request and B finishing first cannot release A's button", async () => {
+  const app = workspace(), responses = [];
+  app.state.current = {path: "/a"};
+  app.context.fetch = () => new Promise(resolve => responses.push(resolve));
+  const a = app.selectStyle("praise"), b = app.selectStyle("story"), aAgain = app.selectStyle("praise");
+  assert.equal(responses.length, 2);
+  responses[1](copyResponse("故事"));
+  assert.equal(await b, null);
+  assert.equal(app.get("generateBtn").disabled, true);
+  assert.equal(app.get("titleInput").value, "");
+  responses[0](copyResponse("夸赞"));
+  await Promise.all([a, aAgain]);
+  assert.equal(app.get("titleInput").value, "夸赞");
+  assert.equal(app.get("generateBtn").disabled, false);
+  await app.selectStyle("story");
+  assert.equal(app.get("titleInput").value, "故事");
+  assert.equal(responses.length, 2);
+});
+
+test("editing during a switch keeps the visible style and never transfers edits to the new one", async () => {
+  const app = workspace();
+  app.state.current = {path: "/a"};
+  app.context.fetch = async () => copyResponse("夸赞");
+  await app.selectStyle("praise");
+  let finish;
+  app.context.fetch = () => new Promise(resolve => { finish = resolve; });
+  const switching = app.selectStyle("story");
+  app.get("contentInput").value = "还在手改夸赞";
+  finish(copyResponse("故事", "故事正文"));
+  assert.equal(await switching, null);
+  assert.equal(app.currentPayload().style, "praise");
+  assert.equal(app.get("contentInput").value, "还在手改夸赞");
+  await app.selectStyle("story");
+  assert.equal(app.get("contentInput").value, "故事正文");
+  await app.selectStyle("praise");
+  assert.equal(app.get("contentInput").value, "还在手改夸赞");
+});
+
+test("failed style switch and a late same-style regeneration preserve manual text", async () => {
+  const app = workspace();
+  app.state.current = {path: "/a"};
+  app.get("titleInput").value = "手写";
+  app.context.fetch = async () => ({ok: false, json: async () => ({error: "请求失败"})});
+  await assert.rejects(app.selectStyle("story"), /请求失败/);
+  assert.equal(app.state.style, "professional");
+  assert.equal(app.get("titleInput").value, "手写");
+  let finish;
+  app.context.fetch = () => new Promise(resolve => { finish = resolve; });
+  const request = app.generateCopy("professional", {regenerate: true});
+  app.get("titleInput").value = "新的手改";
+  finish(copyResponse("旧结果"));
+  assert.equal(await request, null);
+  assert.equal(app.state.styleCopies.professional.title, "新的手改");
+});
+
+test("手改后重新生成时只改话题，编辑框、类型缓存和重载草稿一致", async t => {
+  const app = workspace();
+  t.after(() => clearTimeout(app.state.draftSaveTimer));
+  app.state.current = {path: "/组图", selected_images: ["/组图/1.jpg"]};
+  app.context.fetch = async () => copyResponse("初稿");
+  await app.selectStyle("praise");
+  await app.selectStyle("story");
+  app.get("titleInput").value = "我的标题";
+  app.get("contentInput").value = "手改正文";
+  let release;
+  app.context.fetch = () => new Promise(resolve => { release = resolve; });
+  const pending = app.generateCopy("story", {regenerate: true});
+  app.get("tagsInput").value = "#新话题  #保留原样";
+  release(copyResponse("过期标题", "过期正文"));
+  assert.equal(await pending, null);
+  assert.equal(app.get("titleInput").value, "我的标题");
+  assert.equal(app.get("contentInput").value, "手改正文");
+  assert.equal(app.state.styleCopies.story, app.state.generated);
+  assert.equal(app.state.styleCopies.story._edited, true);
+  const draft = app.context.draftSnapshot();
+  assert.equal(draft.style_drafts.story.title, draft.title);
+  assert.equal(draft.style_drafts.story.content, draft.content);
+  app.context.fetch = async () => { throw Error("切回时不应再次生成"); };
+  await app.selectStyle("praise");
+  await app.selectStyle("story");
+  assert.equal(app.get("contentInput").value, "手改正文");
+  assert.equal(app.get("tagsInput").value, "#新话题  #保留原样");
+  app.get("coverPreviewImg").getAttribute = () => null;
+  assert.equal(app.restoreDraft(draft), true);
+  await app.selectStyle("praise");
+  await app.selectStyle("story");
+  assert.equal(app.get("titleInput").value, "我的标题");
+  assert.equal(app.get("contentInput").value, "手改正文");
+});
+
+test("late regeneration cannot replace the hand-edited draft after switching away and back", async () => {
+  const app = workspace();
+  app.state.current = {path: "/a"};
+  app.context.fetch = async () => copyResponse("专业");
+  await app.generateCopy();
+  app.get("contentInput").value = "保留手改";
+  await app.selectStyle("story");
+  await app.selectStyle("professional");
+  let finish;
+  app.context.fetch = () => new Promise(resolve => { finish = resolve; });
+  const refresh = app.generateCopy("professional", {regenerate: true});
+  await app.selectStyle("story");
+  await app.selectStyle("professional");
+  finish(copyResponse("过期"));
+  assert.equal(await refresh, null);
+  assert.equal(app.state.styleCopies.professional.content, "保留手改");
+  assert.equal(app.get("contentInput").value, "保留手改");
+  const polish = app.polishCurrentCopy();
+  await app.selectStyle("story");
+  await app.selectStyle("professional");
+  finish(copyResponse("过期润色"));
+  await polish;
+  assert.equal(app.get("contentInput").value, "保留手改");
+  assert.equal(app.get("polishBtn").disabled, false);
+});
+
+test("vision changes invalidate pending text and vision results without replacing the current draft", async () => {
+  const app = workspace(), changes = [], requests = [];
+  app.state.current = {path: "/a", selected_images: ["/a/1.jpg"]};
+  app.context.document.addEventListener = (event, handler) => { if (event === "change") changes.push(handler); };
+  app.bindEvents();
+  const toggle = {checked: false, matches: selector => selector === "#xhsVision [data-vision-use]"};
+  app.context.document.querySelector = selector => toggle.matches(selector) ? toggle : app.get("main");
+  app.context.fetch = (url, options) => new Promise(resolve => requests.push({url, body: JSON.parse(options.body), resolve}));
+  const textRequest = app.selectStyle("knowledge");
+  toggle.checked = true;
+  changes.forEach(handler => handler({target: toggle}));
+  const visionRequest = app.selectStyle("knowledge");
+  requests[0].resolve(copyResponse("未识图"));
+  assert.equal(await textRequest, null);
+  assert.equal(app.get("generateBtn").disabled, true);
+  assert.equal(requests[1].url, "/api/vision/generate");
+  assert.equal(requests[1].body.style, "knowledge");
+  assert.deepEqual(requests[1].body.files, ["/a/1.jpg"]);
+  requests[1].resolve(copyResponse("已识图"));
+  await visionRequest;
+  await app.selectStyle("knowledge");
+  assert.equal(requests.length, 2);
+  const refresh = app.generateCopy("knowledge", {regenerate: true, useVision: true});
+  app.invalidateCopies();
+  requests[2].resolve(copyResponse("已过期"));
+  assert.equal(await refresh, null);
+  assert.equal(app.get("titleInput").value, "已识图");
+  assert.equal(app.state.styleCopies.knowledge, undefined);
+});
+
+test("saving one style only retires its own unedited draft and unfinished request", async () => {
+  const app = workspace(), requests = [];
+  app.state.current = {path: "/素材"};
+  app.context.fetch = async (_url, options) => {
+    const {style} = JSON.parse(options.body);
+    requests.push(style);
+    return copyResponse(style);
+  };
+  await app.selectStyle("story");
+  await app.selectStyle("praise");
+  app.get("contentInput").value = "夸赞手改稿";
+  await app.selectStyle("process");
+  app.invalidateCopies({styles: ["process"]});
+  assert.equal(app.get("titleInput").value, "process");
+  await app.selectStyle("story");
+  await app.selectStyle("praise");
+  assert.equal(app.get("contentInput").value, "夸赞手改稿");
+  await app.selectStyle("process");
+  assert.deepEqual(requests, ["story", "praise", "process", "process"]);
+
+  const pending = [];
+  app.context.fetch = () => new Promise(resolve => pending.push(resolve));
+  const stale = app.selectStyle("knowledge");
+  const keep = app.selectStyle("advantage");
+  app.invalidateCopies({styles: ["knowledge"]});
+  pending[0](copyResponse("已失效"));
+  assert.equal(await stale, null);
+  assert.equal(app.state.styleCopies.knowledge, undefined);
+  assert.equal(app.get("generateBtn").disabled, true);
+  pending[1](copyResponse("不受影响的文案"));
+  await keep;
+  assert.equal(app.get("titleInput").value, "不受影响的文案");
+  assert.equal(app.get("generateBtn").disabled, false);
+});
+
+test("style drafts survive a reload without regenerating, while old and retired copies stay distinct", async () => {
+  const app = workspace();
+  app.state.config = {active_profile: "Default"};
+  app.state.current = {path: "/组图", selected_images: ["/组图/01.jpg"]};
+  app.context.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (url === "/api/draft") return {ok: true, json: async () => ({draft: body.draft})};
+    return copyResponse(body.style);
+  };
+  await app.selectStyle("praise");
+  app.get("contentInput").value = "手改稿  ";
+  await app.selectStyle("story");
+  Object.assign(app.state.styleCopies.story, {provider_label: "测试", model: "m1", ai_used: true, observations: ["只在本次显示"]});
+  await app.selectStyle("process");
+  app.get("titleInput").value = "拍摄过程";
+  const draft = await app.saveActiveDraft();
+  assert.deepEqual(Object.keys(draft.style_drafts).sort(), ["praise", "process", "story"]);
+  assert.equal(draft.style_drafts.praise.edited, true);
+  assert.equal(draft.style_drafts.story.edited, false);
+  assert.equal(draft.style_drafts.story.observations, undefined);
+  assert.equal(draft.style_drafts.process.title, "拍摄过程");
+  assert.equal(draft.style_drafts.process.edited, true);
+  assert.equal(app.currentPayload().style_drafts, undefined);
+
+  const restored = workspace();
+  restored.get("coverPreviewImg").getAttribute = () => null;
+  let calls = 0;
+  restored.context.fetch = async () => copyResponse("重新生成" + ++calls);
+  assert.ok(restored.restoreDraft(draft));
+  assert.equal(restored.state.style, "process");
+  assert.equal(restored.get("titleInput").value, "拍摄过程");
+  await restored.selectStyle("story");
+  assert.equal(restored.get("copyEngine").textContent, "测试 · m1");
+  await restored.selectStyle("praise");
+  assert.equal(restored.get("contentInput").value, "手改稿  ");
+  restored.invalidateCopies();
+  await restored.selectStyle("process");
+  assert.equal(restored.get("titleInput").value, "拍摄过程");
+  assert.equal(calls, 0);
+  await restored.generateCopy("process", {regenerate: true});
+  assert.equal(restored.get("titleInput").value, "重新生成1");
+  await restored.selectStyle("story");
+  assert.equal(restored.get("titleInput").value, "重新生成2");
+
+  app.invalidateCopies({styles: ["story"]});
+  await app.selectStyle("story");
+  app.invalidateCopies({styles: ["story"]});
+  const retired = await app.saveActiveDraft();
+  assert.equal(retired.style_drafts.story, undefined);
+  assert.ok(restored.restoreDraft(retired));
+  assert.equal(restored.get("titleInput").value, "story");
+  await restored.selectStyle("praise");
+  await restored.selectStyle("story");
+  assert.equal(restored.get("titleInput").value, "重新生成3");
+  const {style_drafts, ...legacy} = retired;
+  assert.ok(restored.restoreDraft(legacy));
+  restored.invalidateCopies();
+  await restored.selectStyle("story");
+  assert.equal(restored.get("titleInput").value, "story");
+  assert.equal(calls, 3);
+});
+
+test("turning AI off keeps manual edits and other styles while retiring late generations", async () => {
+  const app = workspace();
+  app.bindEvents();
+  app.state.current = {path: "/组图"};
+  app.context.fetch = async () => copyResponse("开始");
+  await app.selectStyle("story");
+  await app.selectStyle("process");
+  app.get("contentInput").value = "手改过程";
+  let resolve;
+  app.context.fetch = () => new Promise(done => {resolve = done;});
+  const pending = app.selectStyle("praise");
+  const checkbox = app.get("aiCopyChk");
+  checkbox.checked = false;
+  checkbox.listeners.change[0]();
+  resolve(copyResponse("无效"));
+  assert.equal(await pending, null);
+  assert.equal(app.get("contentInput").value, "手改过程");
+  app.get("contentInput").value = "手动修改后";
+  checkbox.checked = true;
+  checkbox.listeners.change[0]();
+  app.context.fetch = async () => {throw Error("不应重复生成");};
+  await app.selectStyle("story");
+  assert.equal(app.get("titleInput").value, "开始");
+  await app.selectStyle("process");
+  assert.equal(app.get("contentInput").value, "手动修改后");
+  assert.equal(app.state.styleCopies.praise, undefined);
+});
+
+test("draft writes reach the server in edit order with their own snapshots", async () => {
+  const app = workspace(), writes = [];
+  app.state.config = {active_profile: "Default"};
+  app.state.current = {path: "/组图", selected_images: ["01.jpg"]};
+  let release;
+  app.context.fetch = async (url, options) => {
+    const {draft} = JSON.parse(options.body);
+    writes.push(draft);
+    if (writes.length === 1) await new Promise(resolve => {release = resolve;});
+    return {ok: true, json: async () => ({draft})};
+  };
+  app.get("titleInput").value = "旧稿";
+  const first = app.saveActiveDraft();
+  app.get("titleInput").value = "新稿";
+  app.state.current.selected_images.push("02.jpg");
+  const second = app.saveActiveDraft();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].style_drafts.professional.title, "旧稿");
+  assert.deepEqual(writes[0].folder.all_images, ["01.jpg"]);
+  release();
+  await Promise.all([first, second]);
+  assert.equal(writes[1].style_drafts.professional.title, "新稿");
+  assert.deepEqual(writes[1].folder.all_images, ["01.jpg", "02.jpg"]);
+  assert.equal(await app.saveActiveDraft({profile: "Profile 2"}), null);
+  assert.equal(writes.length, 2);
+});
+
+test("leaving the page flushes a recent hand edit and rejects a different profile's draft", async () => {
+  const app = workspace();
+  app.context.Blob = Blob;
+  const events = {}, writes = [];
+  app.context.window.addEventListener = (name, callback) => { events[name] = callback; };
+  app.state.config = {active_profile: "Default"};
+  app.context.fetch = async (url, options) => {
+    if (!options.body) return {ok: true, json: async () => ({profile_dir: "Profile 2", draft: {title: "其他账号"}})};
+    writes.push(options);
+    return {ok: true, json: async () => ({ok: true})};
+  };
+  app.bindEvents();
+  app.get("contentInput").value = "最后的手改稿";
+  app.get("contentInput").listeners.input.forEach(handler => handler());
+  events.pagehide();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].keepalive, true);
+  assert.equal(JSON.parse(writes[0].body).draft.style_drafts.professional.content, "最后的手改稿");
+  assert.equal(app.state.draftSaveTimer, null);
+  await assert.rejects(app.loadDraft("Default"), /草稿账号不一致/);
+});
+
 test("polish sends current edits and will not replace edits made while waiting", async () => {
   const app=workspace();app.get("titleInput").value="用户标题";app.get("contentInput").value="用户正文";
   let finish;app.context.fetch=(_url,o)=>{assert.equal(JSON.parse(o.body).content,"用户正文");return new Promise(r=>finish=r);};
@@ -720,6 +1278,89 @@ test("failed generation preserves saved profile and unsaved inputs", async () =>
   assert.equal(app.get("profileKeywords").value, "新关键词");
   assert.match(app.get("profileBox").innerHTML, /已保存定位/);
   assert.equal(app.get("genProfileBtn").disabled, false);
+});
+
+test("copy settings clear on account switch and reopen only for the newly loaded workspace", async () => {
+  const app = workspace(), visible = [];
+  app.context.window.copySettings = {
+    open: () => visible.push("open " + app.state.activeProfile),
+    reset: () => visible.push("reset"),
+  };
+  app.state.current = {path: "/old"};
+  app.get("titleInput").value = "旧账号手改稿";
+  let finish;
+  app.context.fetch = () => new Promise(resolve => { finish = resolve; });
+  const late = app.selectStyle("praise");
+  app.handleNav("copySettings");
+  assert.equal(app.get("pageCopySettings").style.display, "");
+  assert.equal(app.get("pagePublish").style.display, "none");
+  app.context.fetch = async url => ({ok: true, json: async () => ({
+    profile_dir: "Profile 2", config: {active_profile: "Profile 2", publish_mode: "immediate"},
+    draft: url.startsWith("/api/draft?") ? {title: "新账号", content: "新稿", style: "process"} : null,
+  })});
+  const loading = app.loadAccountWorkspace("Profile 2");
+  assert.deepEqual(visible, ["open Default", "reset"]);
+  await loading;
+  assert.deepEqual(visible, ["open Default", "reset", "open Profile 2"]);
+  assert.equal(app.get("bottomBar").hidden, true);
+  finish(copyResponse("旧账号结果"));
+  assert.equal(await late, null);
+  assert.deepEqual(Object.keys(app.state.styleCopies), ["process"]);
+  app.handleNav("publish");
+  assert.equal(app.get("pageCopySettings").style.display, "none");
+  assert.equal(app.get("bottomBar").hidden, false);
+  assert.equal(app.get("titleInput").value, "新账号");
+  assert.equal(app.state.style, "process");
+});
+
+test("queue and draft restore the active tab and polish sends its account and style", async () => {
+  const app = workspace();
+  const tabs = ["praise", "story", "professional"].map(style => ({
+    dataset: {style}, classList: {toggle() {}}, setAttribute(name, value) { this[name] = value; },
+  }));
+  app.context.document.querySelectorAll = selector => selector === "[data-style]" ? tabs : [];
+  const selected = () => tabs.filter(t => t["aria-pressed"] === "true").map(t => t.dataset.style);
+  app.state.activeProfile = "Profile 3";
+  app.restoreDraft({title: "草稿", content: "草稿正文", style: "praise", notes: "旧备注"});
+  assert.deepEqual(selected(), ["praise"]);
+  app.state.queue = [{id: 1, status: "draft", payload: {style: "story", title: "故事", content: "正文"}},
+    {id: 2, status: "draft", payload: {style: "unknown", title: "旧版", content: "正文"}}];
+  app.loadQueueItem(0);
+  assert.deepEqual(selected(), ["story"]);
+  assert.equal(app.get("notes").value, "");
+  assert.equal(app.currentPayload().style, "story");
+  app.context.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    assert.equal(url, "/api/polish");
+    assert.equal(body.profile_dir, "Profile 3");
+    assert.equal(body.style, "story");
+    return copyResponse("润色");
+  };
+  await app.polishCurrentCopy();
+  app.loadQueueItem(1);
+  assert.deepEqual(selected(), ["professional"]);
+  assert.equal(app.get("generateBtn").disabled, true);
+  app.leaveQueuePreview();
+  assert.equal(app.get("generateBtn").disabled, false);
+});
+
+test("saving profile or general samples retires the old cache without clearing the editor", async () => {
+  const app = workspace();
+  app.state.current = {path: "/a"};
+  app.get("publishMode").value = "immediate";
+  let calls = 0;
+  app.context.fetch = async url => {
+    if (url === "/api/generate") return copyResponse("稿" + (++calls));
+    return {ok: true, json: async () => ({profile_dir: "Default", profile: {}, prompts: {}, samples: ["通用范本"]})};
+  };
+  await app.generateCopy();
+  await app.saveSamples();
+  assert.equal(app.get("titleInput").value, "稿1");
+  assert.equal(app.state.styleCopies.professional, undefined);
+  await app.generateCopy();
+  await app.saveProfile();
+  assert.equal(app.get("titleInput").value, "稿2");
+  assert.equal(app.state.styleCopies.professional, undefined);
 });
 
 test("profile navigation hides publish actions and returns without losing fields", () => {

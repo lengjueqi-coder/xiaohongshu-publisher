@@ -11,10 +11,13 @@ import shutil
 import threading
 import time
 import uuid
+from bisect import bisect_left
 from datetime import datetime, timedelta
+from itertools import permutations
 from pathlib import Path
 
 import copy_quality
+import imagefx
 import material_catalog
 import mark_recovery
 import media_ledger
@@ -26,8 +29,10 @@ DEFAULT = {
     'root_path': '', 'targets': ['douyin'], 'daily_count': 1, 'times': ['21:00'],
     'time_mode': 'fixed', 'windows': [],
     'enabled': False, 'use_vision': False, 'copy_mode': 'ai', 'mode': 'review',
+    'copy_style': 'professional', 'fx_mode': 'inherit',
     'tags': [], 'platform_settings': {}, 'xhs_settings': {}, 'max_images': 9,
-    'order': 'sequential', 'kind': 'all', 'keyword': '', 'fixed_title': '', 'fixed_content': '',
+    'order': 'sequential', 'kind': 'all', 'keyword': '', 'keyword_exact': True,
+    'fixed_title': '', 'fixed_content': '',
     # 04 固定模板与预览：用途、话题模板来源、平台合集与分类记忆。
     'purpose': '', 'template_name': '', 'album_mode': 'none', 'album_general': '', 'album_male': '',
     'album_female': '', 'album_fallback': 'general', 'album_platform': {}, 'category_map': {},
@@ -35,7 +40,7 @@ DEFAULT = {
 NAMES = {'xhs': '小红书', 'douyin': '抖音', 'channels': '视频号'}
 LEAD = timedelta(hours=2, minutes=15)
 HORIZON = timedelta(days=14)
-# 04 托管用途：明确选哪一类素材，就只扫描这一类，并改用下面的固定模板。
+# 托管用途决定选材。内置用途默认沿用固定模板，也可在任务中明确选择 AI 文案。
 PURPOSES = {'retouched': '精修图', 'behind': '花絮图', 'final': '剪辑成片'}
 PURPOSE_KIND = {'retouched': 'image', 'behind': 'image', 'final': 'video'}
 # 已确认并冻结的三端共同模板：标题、正文和话题顺序都只有这一份，不按平台截断或改写。
@@ -52,7 +57,8 @@ FIELD_NOTES = {('channels', 'video'): '视频号没有标题输入框：只填�
 PREVIEW_TTL = 12 * 3600
 
 
-ACCOUNT_LIMIT = 3
+PLAN_LIMIT = 5
+ACCOUNT_LIMIT = 5
 SLOT_GAP = 15
 PLAN_COLUMNS = 'plan_id,name,version,archived,config,error,migration_note'
 
@@ -130,6 +136,8 @@ def _draw_key(c):
         return c['plan_id']
     # 未保存的预览按同一份选材和时段规则暂存，首次保存时把抽中的时刻转交新计划。
     raw = [c[k] for k in ('root_path', 'purpose', 'kind', 'keyword', 'targets')]
+    if c['keyword'] and c.get('keyword_exact'):
+        raw.append('exact')
     return 'draft:' + hashlib.sha256(json.dumps(raw).encode()).hexdigest()
 
 
@@ -149,31 +157,47 @@ def _space(a, b):
     return min(distance, 1440 - distance) >= SLOT_GAP
 
 
+def _can_fit_after(start, remaining):
+    """以 start 为一天的起点。给定先后顺序时，每组尽早安排就给后面留下了最大空间。"""
+    # 只枚举剩余最多四组的顺序，不枚举所有分钟组合。最后一组也要和起点错开。
+    for order in permutations(remaining):
+        last = start
+        for minutes in order:
+            index = bisect_left(minutes, last + SLOT_GAP)
+            if index == len(minutes) or minutes[index] > start + 1440 - SLOT_GAP:
+                break
+            last = minutes[index]
+        else:
+            return True
+    return False
+
+
 def _select_minutes(choices, blocked, *, earliest=0, draw=False):
-    """共用窄时段时先分配选择最少的计划；最多三个位置，无法错开就回溯，不改固定时刻。"""
+    """先安排候选分钟最少的计划，优先选未过期、同计划未用过的时段。"""
     ordered = sorted(choices, key=lambda item: len(item[1]))
     rng = random.SystemRandom()
     chosen = {}
-    def pick(index):
-        if index == len(ordered):
-            return True
-        key, candidates = ordered[index]
-        options = list(candidates)
+    excluded = {(t + d) % 1440 for t in blocked for d in range(1 - SLOT_GAP, SLOT_GAP)}
+    for index, (key, candidates) in enumerate(ordered):
+        options = [m for m in candidates if m not in excluded]
+        remaining = []
+        for _, other in ordered[index + 1:]:
+            minutes = sorted(m for m in other if m not in excluded)
+            # 复制到第二天，方便从任一候选分钟开始跨零点查找。
+            remaining.append(minutes + [m + 1440 for m in minutes])
         if draw:
             rng.shuffle(options)
         previous = chosen.setdefault(key, [])
         used = {candidates[t] for t in previous}
         options.sort(key=lambda minute: (minute < earliest, candidates[minute] in used))
         for minute in options:
-            if all(_space(minute, t) for t in blocked):
-                blocked.append(minute)
+            if _can_fit_after(minute, remaining):
                 previous.append(minute)
-                if pick(index + 1):
-                    return True
-                previous.pop()
-                blocked.pop()
-        return False
-    return chosen if pick(0) else None
+                excluded.update((minute + d) % 1440 for d in range(1 - SLOT_GAP, SLOT_GAP))
+                break
+        else:
+            return None
+    return chosen
 
 
 def automatic_allowed(db, profile, c):
@@ -204,18 +228,18 @@ def expired_schedule(item, wait_seconds=0):
 
 def _daily_available(db, profile, plan_id, limit, day, slot):
     """制作日和计划发表日分别限量。跨零点的两个窗口也只能使用同一份额度。"""
-    rows = db.execute("""SELECT b.plan_id,b.plan_day,s.slot FROM distribution_slots s
+    rows = db.execute("""SELECT b.plan_id,b.plan_day,s.slot,b.id FROM distribution_slots s
                          JOIN distribution_batches b ON b.id=s.batch_id
                          WHERE s.profile=? AND b.plan_day<>'' AND b.state!='cancelled'
                          AND (b.plan_day=? OR substr(s.slot,1,10)=? OR
                               abs(strftime('%s',s.slot)-strftime('%s',?))<?)""",
                       (profile, day, slot[:10], slot, SLOT_GAP * 60)).fetchall()
-    made = [pid for pid, made_day, _ in rows if made_day == day]
-    scheduled = [pid for pid, _, t in rows if t[:10] == slot[:10]]
+    made = list({bid:pid for pid,made_day,_,bid in rows if made_day == day}.values())
+    scheduled = list({bid:pid for pid,_,t,bid in rows if t[:10] == slot[:10]}.values())
     if any(len(ids) >= ACCOUNT_LIMIT or ids.count(plan_id) >= limit for ids in (made, scheduled)):
         return False
     when = datetime.fromisoformat(slot)
-    return all(abs(when - datetime.fromisoformat(t)) >= timedelta(minutes=SLOT_GAP) for _, _, t in rows)
+    return all(abs(when - datetime.fromisoformat(t)) >= timedelta(minutes=SLOT_GAP) for _, _, t, _ in rows)
 
 
 def _end_preview(db, profile, c, state):
@@ -279,6 +303,19 @@ def check_plan_reservation(db, profile, plan_id, version, run_id, day, slot, *, 
             raise WaitForUser('该时段已占用或当天已达到计划上限')
 
 
+def _plan_defaults(raw):
+    defaults = copy.deepcopy(DEFAULT)
+    if raw.get('purpose'):
+        defaults['copy_mode'] = 'fixed'
+    return defaults
+
+
+def _stored_config(raw):
+    # 旧版只支持包含匹配，只有新建任务才默认精确匹配。
+    saved = json.loads(raw)
+    return {**_plan_defaults(saved), 'keyword_exact': False, **saved}
+
+
 class DailyPlans:
     def __init__(self, app, distribution):
         self.app = app
@@ -294,9 +331,7 @@ class DailyPlans:
 
     @staticmethod
     def _decode(row):
-        config = copy.deepcopy(DEFAULT)
-        if row:
-            config.update(json.loads(row[4]))
+        config = _stored_config(row[4]) if row else copy.deepcopy(DEFAULT)
         return {'plan_id': row[0] if row else '', 'name': row[1] if row else '',
                 'version': row[2] if row else 0, 'archived': bool(row and row[3]),
                 'config': config, 'error': row[5] if row else '', 'migration_note': row[6] if row else ''}
@@ -341,6 +376,12 @@ class DailyPlans:
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
             raise ValueError('计划名称须为 1～40 字')
         name = name.strip()
+        if not plan['plan_id']:
+            # 在同一个写事务里计数和新增，多个窗口不能同时拿到最后一个名额。
+            count = db.execute('SELECT COUNT(*) FROM distribution_plans WHERE profile=? AND archived=0',
+                               (profile,)).fetchone()[0]
+            if count >= PLAN_LIMIT:
+                raise ValueError(f'每个账号最多保留 {PLAN_LIMIT} 个未归档的托管任务，请先归档不再使用的任务')
         plan_id = plan['plan_id'] or uuid.uuid4().hex
         if db.execute('SELECT 1 FROM distribution_plans WHERE profile=? AND name=? AND archived=0 AND plan_id<>?',
                       (profile, name, plan_id)).fetchone():
@@ -381,7 +422,7 @@ class DailyPlans:
     def _checked_config(self, raw, profile=None):
         if not isinstance(raw, dict):
             raise ValueError('分发规则格式无效')
-        c = copy.deepcopy(DEFAULT)
+        c = _plan_defaults(raw)
         c.update({k: copy.deepcopy(v) for k, v in raw.items() if k in DEFAULT})
         c['enabled'] = False
         if not isinstance(c['root_path'], str) or not c['root_path'].strip():
@@ -402,6 +443,10 @@ class DailyPlans:
             raise ValueError('素材顺序或类型无效')
         if c['mode'] not in ('review', 'automatic') or c['copy_mode'] not in ('ai', 'sidecar', 'fixed'):
             raise ValueError('运行或文案方式无效')
+        if c['copy_mode'] == 'ai' and (not isinstance(c['copy_style'], str) or c['copy_style'] not in self.app.COPY_STYLES):
+            raise ValueError('请选择有效的 AI 文案类型')
+        if not isinstance(c['keyword_exact'], bool):
+            raise ValueError('关键词精确匹配选项须为布尔值')
         for field in ('fixed_title', 'fixed_content', 'keyword'):
             if not isinstance(c[field], str):
                 raise ValueError('固定标题、正文和关键词应为文字')
@@ -426,28 +471,25 @@ class DailyPlans:
                              if str(k).strip() and v in CATEGORY_LABELS}
         if c['purpose']:
             c['kind'] = PURPOSE_KIND[c['purpose']]
-        if c['purpose'] and not c['tags'] and not c['template_name'] and not c['fixed_title'] and not c['fixed_content']:
-            # 新选了托管用途、还没有填过任何模板内容：直接给出已确认的那一份。
-            c['fixed_title'], c['fixed_content'] = HOSTED_TEMPLATE['title'], HOSTED_TEMPLATE['content']
-            c['tags'] = list(HOSTED_TEMPLATE['tags'])
         if c['copy_mode'] == 'fixed':
+            if c['purpose'] and not any(c[k] for k in ('tags', 'template_name', 'fixed_title', 'fixed_content')):
+                c['tags'] = list(HOSTED_TEMPLATE['tags'])
             if c['purpose'] and (not c['fixed_title'] or not c['fixed_content']):
                 # 托管固定模板：哪一项空着就用已确认的那一项。
                 c['fixed_title'] = c['fixed_title'] or HOSTED_TEMPLATE['title']
                 c['fixed_content'] = c['fixed_content'] or HOSTED_TEMPLATE['content']
             elif not c['fixed_title'] and not c['fixed_content']:
-                    saved = self.app.get_fixed_template()
-                    c['fixed_title'] = saved['title_prefix'] + ' × {客户名}'
-                    c['fixed_content'] = saved['content']
-                    if not c['tags']:
-                        c['tags'] = saved['tags']
+                saved = self.app.get_fixed_template()
+                c['fixed_title'] = saved['title_prefix'] + ' × {客户名}'
+                c['fixed_content'] = saved['content']
+                if not c['tags']:
+                    c['tags'] = saved['tags']
             if not c['fixed_title'] or not c['fixed_content']:
                 raise ValueError('请填写固定标题和正文，或两项均留空沿用已保存的固定模板')
-        if c['purpose']:
-            if c['copy_mode'] != 'fixed':
-                raise ValueError('精修图、花絮图和剪辑成片使用固定文案，请把「文案来源」改为固定文案')
-            if c['use_vision']:
-                raise ValueError('托管固定模板不使用 AI 识图，请关闭识图')
+        if c['purpose'] and c['copy_mode'] == 'sidecar':
+            raise ValueError('精修图、花絮照和剪辑成片请选择固定文案或 AI 文案')
+        if c['purpose'] and c['copy_mode'] == 'fixed' and c['use_vision']:
+            raise ValueError('托管固定模板不使用 AI 识图，请关闭识图')
         c['use_vision'] = c['use_vision'] is True
         if c['use_vision']:
             vision_service.validate_config(vision_service.config(self.app), True)
@@ -499,8 +541,45 @@ class DailyPlans:
                 'declaration', 'repost_origin', 'repost_source', 'activities', 'allow_copy', 'mentions', 'visibility'}
         c['xhs_settings'] = {k: v for k, v in c['xhs_settings'].items() if k in keep}
         c['xhs_settings'].pop('album', None)
-        if 'xhs' in c['targets'] and c['xhs_settings'].get('visibility', '公开可见') != '公开可见' and len(c['targets']) > 1:
-            raise ValueError('小红书非公开内容不能同步为其他平台的公开定时作品，请调整平台或可见范围')
+        if c['fx_mode'] not in ('inherit', 'custom', 'off'):
+            raise ValueError('请重新选择托管水印与 Logo 设置')
+        if c['fx_mode'] == 'off':
+            c['xhs_settings']['fx_params'] = {**imagefx.DEFAULT_PARAMS, 'fx_enabled': False}
+        if c['fx_mode'] == 'custom':
+            fx = c['xhs_settings'].get('fx_params')
+            if not isinstance(fx, dict):
+                raise ValueError('请先设置独立水印或 Logo')
+            logo, text = fx.get('logo_path', ''), fx.get('watermark_text', '')
+            if not isinstance(text, str) or len(text) > 48 or not isinstance(logo, str) or not (text.strip() or logo):
+                raise ValueError('请填写 1～48 字的水印文字，选择 Logo，或关闭两项')
+            if logo and logo not in {entry['path'] for entry in self.app.logo_library_items()}:
+                raise ValueError('任务选用的 Logo 已不在素材库中，请重新选择或上传')
+            params = {**imagefx.DEFAULT_PARAMS, **{k: v for k, v in fx.items() if k in imagefx.DEFAULT_PARAMS}}
+            for key, lo, hi in [('logo_scale', 2, 100), ('watermark_opacity', 1, 100),
+                                ('watermark_scale', 30, 300), ('logo_opacity', 5, 100)]:
+                if type(params[key]) is not int or not lo <= params[key] <= hi:
+                    raise ValueError('请检查任务的水印、Logo 大小和不透明度')
+            if params['logo_position'] not in imagefx.POSITIONS:
+                raise ValueError('请重新选择 Logo 位置')
+            params.update(fx_enabled=True, watermark_text=text.strip(), watermark_path='', watermark_enabled=bool(text.strip()),
+                          logo_enabled=bool(logo), output_mode='merge')
+            c['xhs_settings']['fx_params'] = params
+        # 可见范围属于计划，不能在改动文案、Logo 或重新打开后悄悄变成公开。
+        scopes = set()
+        for platform in c['targets']:
+            if platform == 'xhs':
+                scope = {'公开可见': 'public', '仅自己可见': 'private', '仅互关好友可见': 'friends'}.get(
+                    c['xhs_settings'].get('visibility', '公开可见'))
+            else:
+                settings = c['platform_settings'].get(platform, {})
+                if not isinstance(settings, dict):
+                    raise ValueError('平台设置格式无效')
+                scope = settings.get('visibility', 'public')
+            if scope not in ('public', 'private', 'friends'):
+                raise ValueError('请核对' + NAMES[platform] + '的可见范围')
+            scopes.add(scope)
+        if len(scopes) > 1 or ('channels' in c['targets'] and scopes != {'public'}):
+            raise ValueError('非公开内容不能同步为公开作品，视频号仅支持公开。请调整平台或可见范围')
         return c
 
     def _accounts(self, profile, config, *, check=False):
@@ -521,12 +600,12 @@ class DailyPlans:
         return ids, names
 
     def missing(self, profile, c):
-        """固定模板现在还缺什么。只读；每个缺口带 fix，告诉界面该提供哪个入口。"""
+        """只读核对托管设置。每个缺口带 fix，告诉界面该提供哪个入口。"""
         items = []
         if c.get('time_mode') == 'windows' and not set(c['windows']).issubset(schedule_windows(self.app, profile)):
             items.append({'key': 'windows', 'fix': 'times', 'message': '账号画像的常用发布时间段已变更，请重新选择时段'})
         if c['purpose']:
-            if not c['tags']:
+            if c['copy_mode'] == 'fixed' and not c['tags']:
                 items.append({'key': 'tags', 'fix': 'template',
                               'message': '还没有话题：请选择话题模板并重新读取，或手动填写后保存'})
             if c['template_name'] and not self.template(profile, c['template_name']):
@@ -565,7 +644,7 @@ class DailyPlans:
     def _require_ready(self, profile, c):
         items = self.missing(profile, c)
         if items:
-            raise ValueError('固定模板还不完整，没有制作：' + '；'.join(i['message'] for i in items))
+            raise ValueError('托管设置还不完整，没有制作：' + '；'.join(i['message'] for i in items))
 
     def remember_category(self, profile, client, category, *, plan_id=None, version=None):
         """本人在预览里指定了这一位客户的分类：记进计划，下次同一客户直接沿用。"""
@@ -797,7 +876,7 @@ class DailyPlans:
             previous = plan['config']
             if previous['enabled']:
                 raise ValueError('请先暂停每日分发计划再修改')
-            c = self._checked_config({**previous, **raw}, profile=profile)
+            c = self._checked_config({**previous, **raw} if plan['plan_id'] else raw, profile=profile)
             c['expected_accounts'], c['account_names'] = self._accounts(profile, c)
             with self.app.db_connection() as db:
                 db.execute('BEGIN IMMEDIATE')
@@ -847,6 +926,8 @@ class DailyPlans:
                 if stored['enabled']:
                     return self._status(profile, plan)
                 c = self._checked_config(stored, profile=profile)
+                if 'douyin' in c['targets'] and c['platform_settings'].get('douyin', {}).get('visibility', 'public') != 'public':
+                    raise ValueError('抖音定时会恢复为公开，已阻止启用。请使用「仅执行一组」并留空时间立即执行')
                 # 04：模板、合集或账号有缺口时不能启用托管，说明缺什么。
                 self._require_ready(profile, c)
                 # 全自动模式必须由本人明确确认授权；没有确认标记就不启用，只生成待确认的草稿。
@@ -855,17 +936,21 @@ class DailyPlans:
                 c['expected_accounts'], c['account_names'] = self._accounts(profile, stored, check=True)
                 if limited:
                     c['only_preview'] = self._single_scope(profile, plan, c, preview_id)
-                if c['copy_mode'] == 'ai' and not self.app.profile_prompt_block(profile) and not any(
-                    self.app.db_get_setting(f'distribution_persona:{profile}:{p}', {}).get('brief', '').strip()
-                    for p in c['targets']
-                ):
-                    raise ValueError('请先保存并确认账号画像')
+                if c['copy_mode'] == 'ai':
+                    settings = self.app.get_copy_settings(profile)
+                    mode = settings['styles'][c['copy_style']]['mode']
+                    if mode == 'brief' and not settings['brief'].strip():
+                        raise ValueError('请先为此文案类型确认精简画像')
+                    if mode == 'full' and not self.app.profile_prompt_block(profile) and not any(
+                        self.app.db_get_setting(f'distribution_persona:{profile}:{p}', {}).get('brief', '').strip()
+                        for p in c['targets']
+                    ):
+                        raise ValueError('请先保存并确认账号画像，或调整此文案类型的画像引用方式')
+                    if not c['use_vision'] and not self.app.copy_model_config(profile, settings).get('api_key'):
+                        raise ValueError('AI 文案模型尚未配置，请检查模型设置或改用固定文案')
                 for target in c.get('only_preview', c)['targets']:
                     if target != 'xhs':
                         self.distribution.publisher.page(target)
-                if c['copy_mode'] == 'ai' and not c['use_vision']:
-                    if not self.app.text_model_config(profile).get('api_key'):
-                        raise ValueError('AI 文案模型尚未配置，也可使用固定文案或发布文案.json')
                 c['run_id'] = uuid.uuid4().hex
             c['enabled'] = bool(enabled)
             with self.app.db_connection() as db:
@@ -925,8 +1010,9 @@ class DailyPlans:
         groups, now = [], time.time()
         used = self._used(profile, c['targets'])
         seen = {p: set(used.get(p, ())) for p in c['targets']}
-        units = material_catalog.scan(c['root_path'], c['targets'], order=c['order'], keyword=c['keyword'], kind=c['kind'],
-                                       purpose=c['purpose'] or None, hosted=True)
+        units = material_catalog.scan(c['root_path'], c['targets'], order=c['order'], keyword=c['keyword'],
+                                      keyword_exact=c.get('keyword_exact', False), kind=c['kind'],
+                                      purpose=c['purpose'] or None, hosted=True)
         for unit in units:
             # One selected group must have the same set of remaining platforms for *every* file.
             # Otherwise a single previously used image could suppress the rest of the shoot.
@@ -949,6 +1035,7 @@ class DailyPlans:
                     files, hashes = map(list, zip(*chunk))
                     fingerprint = hashlib.sha256(json.dumps([unit['kind'], hashes, sorted(remaining)]).encode()).hexdigest()
                     groups.append({**unit, 'all_files': unit['files'], 'files': files, 'hashes': hashes,
+                                   'keyword': c['keyword'], 'keyword_exact': c.get('keyword_exact', False),
                                    'targets': list(remaining), 'fingerprint': fingerprint})
                     if limit and len(groups) >= limit:
                         return groups
@@ -982,6 +1069,7 @@ class DailyPlans:
         copies = list(recent.values())
         generated = vision_service.generate(self.app, {
             'profile_dir': profile, 'platform': group['targets'][0], 'platforms': group['targets'],
+            'style': c.get('copy_style', 'professional'),
             'files': group['files'], 'use_vision': c['use_vision'],
             'notes': copy_quality.material_notes(source) or copy_quality.material_notes(folder),
             'tags': c['tags'], 'recent_copies': copies[:8],
@@ -1011,6 +1099,8 @@ class DailyPlans:
                      # 固定文案就是这一份：不套用编辑页的话题模板，避免三平台文案不一致。
                      'local_topic_template': '', 'topic_template': '',
                      'expected_user_id': c['expected_accounts'][platform]}
+                if c['copy_mode'] == 'ai':
+                    d['style'] = c.get('copy_style', 'professional')
                 if hosted:
                     d.pop('album', None)
                 if album['names'].get('xhs'):
@@ -1111,11 +1201,14 @@ class DailyPlans:
                 'album': ((d.get('album') or '') if platform == 'xhs'
                           else ('' if d.get('collection') in ('', None, '不选择合集') else d.get('collection'))),
                 'schedule_time': d.get('schedule_time', ''),
+                'visibility': d.get('visibility', ''),
             }
             for field, label in (('title', '标题'), ('short_title', '短标题'), ('content', '正文'), ('tags', '话题'),
                                  ('album', '合集'), ('schedule_time', '发布时间')):
                 if actual[field] != was.get(field):
                     diffs.append(NAMES.get(platform, platform) + label + '与预览不同')
+            if 'visibility' in was and actual['visibility'] != was['visibility']:
+                diffs.append(NAMES[platform] + '可见范围与预览不同')
         # 实际使用的文件：成品按暂存后的成品重新计算摘要，封面按原件现在的内容核对。
         if record.get('render_digest'):
             digest = (render or {}).get('digest') or ''
@@ -1196,6 +1289,7 @@ class DailyPlans:
             request['sync_from'] = 'xhs'
         # 计划里沿用或重选过的图片参数：小红书不在目标里时也按同一份参数加工。
         if isinstance(c['xhs_settings'].get('fx_params'), dict):request['fx_params'] = c['xhs_settings']['fx_params']
+        request['fx_mode'] = c.get('fx_mode', 'inherit')
         if c.get('plan_id'):
             request.update(plan_id=c['plan_id'], plan_version=c['plan_version'])
         if daily:
@@ -1505,7 +1599,7 @@ class DailyPlans:
                 'content': d.get('content', ''), 'tags': list(d.get('tags') or []),
                 'album': ((d.get('album') or '') if platform == 'xhs' else
                           ('' if d.get('collection') in ('', None, '不选择合集') else d.get('collection'))),
-                'schedule_time': d.get('schedule_time', ''),
+                'schedule_time': d.get('schedule_time', ''), 'visibility': d.get('visibility', ''),
                 'short_title': d.get('short_title', '') if not titled else '',
                 'note': FIELD_NOTES.get((platform, group['kind']), ''), 'files': files}
         # 同源核对：正文、话题、成品和顺序逐项相同；标题在填写标题的平台之间逐字相同，
@@ -1520,9 +1614,29 @@ class DailyPlans:
         if not errors and not same:
             missing.append({'key': 'source', 'fix': '', 'message': '所选平台的文案、话题或图片不一致，已阻止制作'})
         images, render_notes, render_digest = [], {}, ''
+        if video and c.get('fx_mode') == 'custom':
+            try:
+                source = Path(group['files'][0])
+                render = imagefx.render_video(source, c['xhs_settings']['fx_params'], self._preview_root() / preview_id,
+                                              media_ledger.hashes([source])[0])
+                render_digest = render['digest']
+                render_notes = {'mode': 'video', 'params': render['params']}
+                for item in platforms.values():
+                    item['files'] = [render['outputs'][0]['name']]
+            except (ValueError, OSError) as exc:
+                missing.append({'key': 'render', 'fix': 'logo', 'message': str(exc)})
+                result['same_source'] = False
+        if (not video and not targets and 'douyin' in errors and
+                c['platform_settings'].get('douyin', {}).get('visibility', 'public') != 'public'):
+            # 非公开抖音不能定时。仅为预览图像核对即时表单，保留上面的定时错误和 missing，
+            # 不能据此确认、上传、启用计划或改动排期。实际即时执行须由本人另行确认。
+            try:
+                targets = self._targets(profile, c, {**group, 'targets': ['douyin']}, content, '')
+            except ValueError:
+                pass
         if targets and not video:
             hashes = dict(zip(group['files'], media_ledger.hashes(group['files'])))
-            request = {'fx_params': c['xhs_settings']['fx_params']} if isinstance(c['xhs_settings'].get('fx_params'), dict) else {}
+            request = {'fx_mode': c.get('fx_mode', 'inherit'), 'fx_params': c['xhs_settings'].get('fx_params')}
             try:
                 render, _ = self.distribution._render_images(request, targets, profile, self._preview_root() / preview_id, {}, hashes)
                 render = self.distribution._finish_render(render, targets,
@@ -1572,11 +1686,11 @@ class DailyPlans:
                 'accounts': {p: v['account_id'] for p, v in result['platforms'].items()},
                 'names': {p: v['account'] for p, v in result['platforms'].items()},
                 'slot': result['slot'], 'cover': result['cover_sha256'], 'cover_path': result['cover'],
-                'video_path': result['video'],
+                'video_path': result['video'], 'rendered_video': bool(result['video'] and c.get('fx_mode') == 'custom'),
                 'render_digest': result['render_digest'],
                 'platforms': {p: {'title': v['title'] if v['title_filled'] else '', 'title_filled': v['title_filled'],
                                  'short_title': v['short_title'], 'content': v['content'], 'tags': list(v['tags']),
-                                 'album': v['album'], 'schedule_time': v['schedule_time']}
+                                 'album': v['album'], 'schedule_time': v['schedule_time'], 'visibility': v.get('visibility', '')}
                               for p, v in result['platforms'].items()},
                 'outputs': [{'name': i['name'], 'sha256': i['sha256']} for i in result['images']]}
 
@@ -1608,6 +1722,8 @@ class DailyPlans:
                            + '、'.join(dict.fromkeys(v for v in fresh['album']['names'].values() if v)) + '」')
         if record['outputs'] != [{'name': i['name'], 'sha256': i['sha256']} for i in fresh['images']]:
             changes.append('成品已变化（预览 ' + str(len(record['outputs'])) + ' 张，现在 ' + str(len(fresh['images'])) + ' 张）')
+        if record.get('rendered_video') and record['render_digest'] != fresh['render_digest']:
+            changes.append('成片水印、Logo 或成品内容已变化')
         if record['cover'] != fresh['cover_sha256'] or record.get('cover_path', '') != fresh['cover']:
             changes.append('封面已更换')
         if record['slot'] != fresh['slot']:
@@ -1622,7 +1738,8 @@ class DailyPlans:
         """
         with self.lock, profile_scope(self.distribution.publisher, profile):
             plan = self.get(profile, plan_id, version)
-            c = self._checked_config({**plan['config'], **(config or {})}, profile=profile)
+            raw = {**plan['config'], **(config or {})} if plan['plan_id'] else (config or {})
+            c = self._checked_config(raw, profile=profile)
             c.update(plan_id=plan['plan_id'], plan_version=plan['version'])
             self._expire_previews(profile)
             if c['copy_mode'] == 'ai' or c['use_vision']:
@@ -1656,7 +1773,11 @@ class DailyPlans:
                          (str(preview_id or ''), profile, state)).fetchone()
         if not row or time.time() - float(row[0]) > PREVIEW_TTL:
             raise ValueError('这次预览已失效，请重新预览')
-        return json.loads(row[1])
+        record = json.loads(row[1])
+        record['config'].setdefault('fx_mode', 'inherit')
+        record['config'].setdefault('keyword_exact', False)
+        record['config'].setdefault('copy_style', DEFAULT['copy_style'])
+        return record
 
     def _verify_preview(self, profile, c, preview_id, record):
         fresh = self._preview_group(profile, c, preview_id)
@@ -1763,7 +1884,7 @@ class DailyPlans:
                                  WHERE archived=0 AND json_extract(config,'$.enabled')=1 ORDER BY profile,rowid""").fetchall()
         due = []
         for profile, plan_id, version, raw in rows:
-            c = {**copy.deepcopy(DEFAULT), **json.loads(raw), 'plan_id': plan_id, 'plan_version': version}
+            c = {**_stored_config(raw), 'plan_id': plan_id, 'plan_version': version}
             scope = c.get('only_preview')
             if scope and scope.get('batch_id'):
                 continue

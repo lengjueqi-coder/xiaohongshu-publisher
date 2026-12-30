@@ -162,11 +162,22 @@ class PurposeChoice(HostedTemplate):
         self.assertEqual(self.payload(batch, 'douyin')['collection'], '不选择合集')
         self.assertEqual(self.plans.status('Default')['missing'], [])  # 原方式不要求托管模板
 
-    def test_purpose_rejects_unknown_values_and_ai_copy(self):
+    def test_purpose_defaults_to_fixed_copy_and_accepts_explicit_ai_copy(self):
         with self.assertRaisesRegex(ValueError, '托管用途无效'):
             self.plans._checked_config(self.hosted(purpose='wedding'))
-        with self.assertRaisesRegex(ValueError, '使用固定文案'):
-            self.plans._checked_config(self.hosted(copy_mode='ai'))
+        for purpose in ('retouched', 'behind', 'final'):
+            with self.subTest(purpose=purpose):
+                raw = self.hosted(purpose=purpose)
+                del raw['copy_mode']
+                fixed = self.plans._checked_config(raw)
+                self.assertEqual(fixed['copy_mode'], 'fixed')
+                self.assertEqual(fixed['tags'], CONFIRMED)
+                ai = self.plans._checked_config({**raw, 'copy_mode': 'ai', 'copy_style': 'story'})
+                self.assertEqual((ai['copy_mode'], ai['copy_style']), ('ai', 'story'))
+                self.assertEqual(ai['tags'], [])
+                self.assertEqual((ai['fixed_title'], ai['fixed_content']), ('', ''))
+                with self.assertRaisesRegex(ValueError, '固定文案或 AI 文案'):
+                    self.plans._checked_config({**raw, 'copy_mode': 'sidecar'})
         with self.assertRaisesRegex(ValueError, '不使用 AI 识图'):
             self.plans._checked_config(self.hosted(use_vision=True))
 
@@ -201,9 +212,9 @@ class TemplatePersistence(HostedTemplate):
         status = self.plans.status('Default')
         self.assertEqual([m['key'] for m in status['missing']], ['template'])
         self.assertIn('已删除或属于其它账号', status['missing'][0]['message'])
-        with self.assertRaisesRegex(ValueError, '固定模板还不完整'):
+        with self.assertRaisesRegex(ValueError, '托管设置还不完整'):
             self.plans.build('Default')
-        with self.assertRaisesRegex(ValueError, '固定模板还不完整'):
+        with self.assertRaisesRegex(ValueError, '托管设置还不完整'):
             self.plans.enabled('Default', True, True)
         self.assert_nothing_reserved()
         preview = self.plans.preview('Default')
@@ -299,7 +310,7 @@ class Albums(HostedTemplate):
 
     def test_album_is_written_to_each_platform_field_and_required_on_xhs(self):
         self.save(template_name='艺考照', album_mode='category', album_male='艺考照男生', album_female='艺考照女生',
-                  album_fallback='ask', keyword='客户丁')
+                  album_fallback='ask', keyword='客户丁', keyword_exact=False)
         batch = self.plans.build('Default')['batches'][0]
         xhs = self.payload(batch, 'xhs')
         self.assertEqual(xhs['album'], '艺考照女生')
@@ -406,7 +417,7 @@ class Preview(HostedTemplate):
 
     def test_preview_album_accounts_and_category_are_shown_per_platform(self):
         settings = dict(template_name='艺考照', album_mode='category', album_male='艺考照男生', album_female='艺考照女生',
-                        album_fallback='ask', keyword='客户丁')
+                        album_fallback='ask', keyword='客户丁', keyword_exact=False)
         preview = self.plans.preview('Default', self.hosted(**settings))
         self.assertTrue(preview['ready'], preview['missing'])
         self.assertEqual((preview['album']['category'], preview['album']['source']), ('female', 'folder'))
@@ -481,7 +492,7 @@ class Preview(HostedTemplate):
         self.assertEqual({m['platform'] for m in preview['missing'] if m['key'] == 'account'}, {'channels'})
         self.assertEqual(preview['platforms']['channels']['account'], '未连接')
         self.assertFalse(preview['ready'])
-        with self.assertRaisesRegex(ValueError, '固定模板还不完整'):
+        with self.assertRaisesRegex(ValueError, '托管设置还不完整'):
             self.plans.confirm_preview('Default', preview['id'], 'confirm')
 
     def test_missing_logo_or_over_limit_group_is_a_gap_not_originals(self):
@@ -556,9 +567,9 @@ class Rework04(ReworkBase):
             self.assert_refused(preview['id'], action, '账号已变化', 'dy-1', 'dy-2')
 
     def test_output_client_category_and_cover_changes_are_refused_before_any_reservation(self):
-        self.save(template_name='艺考照', keyword='客户丁', album_mode='category', album_male='艺考照男生',
+        self.save(template_name='艺考照', keyword='客户丁', keyword_exact=False, album_mode='category', album_male='艺考照男生',
                   album_female='艺考照女生', album_fallback='ask')
-        ready = dict(template_name='艺考照', keyword='客户丁', album_mode='category', album_male='艺考照男生',
+        ready = dict(template_name='艺考照', keyword='客户丁', keyword_exact=False, album_mode='category', album_male='艺考照男生',
                      album_female='艺考照女生', album_fallback='ask')
         # 成品：账号的拼图阈值变了，预览 5 张变 4 张。
         preview = self.plans.preview('Default', self.hosted(**ready))
@@ -567,9 +578,9 @@ class Rework04(ReworkBase):
         self.assert_refused(preview['id'], 'submit', '成品已变化', '预览 5 张，现在 4 张')
         server.db_set_setting('collage_threshold', 4)
         # 分类：素材元数据从男生改成女生，合集随之变化。
-        self.plans.save('Default', self.hosted(template_name='艺考照', keyword='客户己', album_mode='category', album_male='艺考照男生',
+        self.plans.save('Default', self.hosted(template_name='艺考照', keyword='客户己', keyword_exact=False, album_mode='category', album_male='艺考照男生',
                                                album_female='艺考照女生', album_fallback='ask'))
-        preview = self.plans.preview('Default', self.hosted(template_name='艺考照', keyword='客户己', album_mode='category',
+        preview = self.plans.preview('Default', self.hosted(template_name='艺考照', keyword='客户己', keyword_exact=False, album_mode='category',
                                                             album_male='艺考照男生', album_female='艺考照女生', album_fallback='ask'))
         self.assertEqual(preview['album']['names']['xhs'], '艺考照男生')
         (self.ji / '发布文案.json').write_text(json.dumps({'title': '备用', 'content': '备用', 'category': 'female'}, ensure_ascii=False), 'utf-8')
@@ -694,7 +705,7 @@ class Rework04(ReworkBase):
 
     def test_video_preview_reports_short_title_limit_and_shows_the_real_cover(self):
         final = self.add_final('11月6日 测试客户壹贰叁肆伍陆')
-        preview = self.preview(purpose='final', keyword='壹贰叁肆伍陆')
+        preview = self.preview(purpose='final', keyword='壹贰叁肆伍陆', keyword_exact=False)
         self.assertFalse(preview['ready'])
         self.assertIn('视频号短标题', ' '.join(m['message'] for m in preview['missing']))
         channels = preview['platforms']['channels']
@@ -703,7 +714,7 @@ class Rework04(ReworkBase):
         self.assertIn('短标题', channels['note'])
         self.assertEqual(Path(preview['cover']).name, '客户成片-封面.jpg')
         self.assertEqual(preview['cover_sha256'], sha(final / '客户成片-封面.jpg'))
-        self.save(purpose='final', keyword='壹贰叁肆伍陆')
+        self.save(purpose='final', keyword='壹贰叁肆伍陆', keyword_exact=False)
         tomorrow = (datetime.now(TZ) + timedelta(days=1)).strftime('%Y-%m-%d 21:00')
         for entry in (lambda: self.plans.build('Default'), lambda: self.plans.build_once('Default', tomorrow)):
             with self.assertRaisesRegex(ValueError, '视频号短标题'):
@@ -878,7 +889,7 @@ class Rework04c(ReworkBase):
     def test_cover_presence_and_path_are_checked_for_every_action(self):
         final, held = self.final_without_cover()
         cover = final / held.name
-        config = self.hosted(purpose='final', keyword='客户庚')
+        config = self.hosted(purpose='final', keyword='客户庚', keyword_exact=False)
         # 无变有：复核之后移入已稳定的配对封面，三个动作都不能用预览外的封面。
         for action in ('confirm', 'fill', 'submit'):
             preview = self.plans.preview('Default', config)

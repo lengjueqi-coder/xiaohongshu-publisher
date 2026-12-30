@@ -271,3 +271,26 @@ test('三端核对时小红书缺少有效期、已过期或身份变更都不�
     assert.deepEqual(created(p),[]);
   }
 });
+
+test('platform caption type follows its own draft and returning to another account resets it', () => {
+  const p=page();
+  p.ui.changeProfile(p.state.activeProfile);
+  assert.equal(p.ui.getMaterial().style,'professional');
+  p.ui.setCopyStyle('story');
+  const previous=p.ui.getMaterial();
+  assert.equal(previous.style,'story');
+  p.ui.applyCopy({title:'新标题',content:'新正文'});
+  assert.ok(p.ui.getMaterial().revision>previous.revision);
+  p.ui.changeProfile(p.state.activeProfile='Profile B');
+  assert.equal(p.ui.getMaterial().style,'professional');
+  p.ui.changeProfile(p.state.activeProfile='Profile A');
+  assert.equal(p.ui.getMaterial().style,'story');
+  assert.deepEqual(p.requested,[]);
+});
+
+
+test('missing login verification still blocks an attempted cross-platform sync', async () => {
+  const p=page({onRequest:url=>url==='/api/platforms/tabs'?response({bindings:{},tabs:[]}):null});
+  await assert.rejects(fromXhs(p),/核实|正在读取/);
+  assert.deepEqual(created(p),[]);
+});

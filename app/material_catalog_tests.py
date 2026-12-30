@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from material_catalog import clean_client_name, marked_name, parse_marker, remaining_targets, scan
+from material_catalog import clean_client_name, group_complete, marked_name, parse_marker, remaining_targets, scan
 
 
 ALL = ["xhs", "douyin", "channels"]
@@ -87,6 +87,102 @@ class CatalogTests(unittest.TestCase):
         first = self.media("11月/2日/张三精修/a.jpg")
         second = self.media("11月/2日/李四精修/a.jpg")
         self.assertCountEqual([row["files"] for row in scan(self.root)], [[first], [second]])
+
+    def test_exact_photo_keyword_separates_one_clients_folders_on_rescan(self):
+        photos = {name: self.media(f"客户甲/{name}/1.jpg")
+                  for name in ("精修", "花絮精修", "花絮", "成片照片")}
+        larger = [self.media(f"客户甲/精修大图/{n}.jpg") for n in (1, 2)]
+        self.media("客户乙/张三精修/1.jpg")
+        self.media("客户丙/精修.jpg")
+        self.media("客户甲/成片照片/成片.mp4")
+        self.media("客户甲/成片照片/成片.jpg")
+        options = dict(kind="image", hosted=True, keyword_exact=True)
+        for keyword, photo in photos.items():
+            with self.subTest(keyword=keyword):
+                row, = scan(self.root, keyword=keyword, **options)
+                self.assertEqual(row["files"], [photo])
+                self.assertTrue(group_complete(row))
+        self.assertEqual(scan(self.root, keyword="花絮精修", purpose="retouched", **options), [])
+        self.media("客户丁/花絮/精修/1.jpg")
+        row, = scan(self.root, keyword="精修", purpose="retouched", **options)
+        self.assertEqual(row["files"], [photos["精修"]])
+        # 旧的包含匹配仍可能选中同一客户照片更多的“精修大图”。
+        row, = scan(self.root / "客户甲", kind="image", keyword="精修", hosted=True)
+        self.assertEqual(row["files"], larger)
+        self.assertTrue(group_complete(row))
+
+    def test_exact_behind_cut_folder_requires_deliberate_selection_and_skips_unfinished_clips(self):
+        target = self.media("客户甲/花絮成片/花絮成片.mp4")
+        cover = self.media("客户甲/花絮成片/花絮成片-封面.jpg")
+        for name in ("花絮/素材.mp4", "花絮成片/粗剪.mov", "花絮成片/未剪.mp4",
+                     "花絮成片/花絮片段.mp4", "花絮成片/其他/原片.mp4", "花絮成片预览/1.mp4"):
+            self.media("客户甲/" + name)
+        options = dict(kind="video", purpose="final")
+        self.assertEqual(scan(self.root, **options), [])
+        self.assertEqual(scan(self.root, keyword="花絮成片", **options), [])
+        row, = scan(self.root, keyword="花絮成片", keyword_exact=True, **options)
+        self.assertEqual((row["files"], row["cover"]), ([target], cover))
+        self.assertTrue(group_complete(row))
+
+    def test_exact_keyword_includes_selected_root_and_intermediate_directories_only(self):
+        photo = self.media("花絮精修/11月/客户甲/Output/1.jpg")
+        for root in (self.root, self.root / "花絮精修"):
+            with self.subTest(root=root):
+                row, = scan(root, kind="image", keyword=" 花絮精修 ", keyword_exact=True, hosted=True)
+                self.assertEqual(row["files"], [photo])
+                self.assertTrue(group_complete(row))
+                self.assertFalse(group_complete(dict(row, keyword="花絮")))
+                legacy = dict(row)
+                legacy["hosted_root"] = legacy.pop("scan_root")
+                self.assertTrue(group_complete(legacy))
+                self.assertEqual(scan(root, kind="image", keyword="花絮精修"), [])
+        self.assertEqual(scan(self.root / "花絮精修/11月", keyword="花絮精修", keyword_exact=True), [])
+        row, = scan(self.root, purpose="behind", keyword="output", keyword_exact=True)
+        self.assertTrue(group_complete(row))
+        self.assertEqual(scan(self.root, keyword="  ", keyword_exact=True), scan(self.root))
+        row, = scan(self.root, purpose="behind")
+        self.assertTrue(group_complete(row))
+        month = self.root / "花絮精修/11月"
+        moved = month.rename(month.with_name("其他目录"))
+        month.symlink_to(moved, target_is_directory=True)
+        self.assertFalse(group_complete(row))
+
+    def test_exact_keyword_respects_exclusions_and_per_platform_markers(self):
+        photo = self.media("客户甲/精修-已发布26.12.11-XHS-DY-2/a.jpg")
+        for folder in ("原片", "待精修", ".隐藏", "封面", "备份", "11.9（已发）", "已发布"):
+            self.media(f"{folder}/精修/b.jpg")
+        self.media("客户乙/精修/预览.jpg")
+        options = dict(keyword="精修", keyword_exact=True, kind="image", hosted=True)
+        for root in (self.root, Path(photo).parent):
+            with self.subTest(root=root):
+                self.assertEqual(scan(root, **options), [])
+                row, = scan(root, ALL, **options)
+                self.assertEqual((row["files"], row["targets"]), ([photo], ["channels"]))
+                self.assertTrue(group_complete(row))
+
+    def test_filtered_rescan_rechecks_parent_marker_when_other_material_is_removed(self):
+        owner = "客户甲-已发布26.12.11-XHS"
+        self.media(f"{owner}/精修/1.jpg")
+        other = self.media(f"{owner}/花絮精修/2.jpg")
+        row, = scan(self.root, kind="image", hosted=True, keyword="精修", keyword_exact=True)
+        self.assertTrue(group_complete(row))
+        Path(other).unlink()
+        self.assertFalse(group_complete(row))
+
+    def test_filtered_rescan_checks_complete_manifest_and_legacy_groups(self):
+        photos = [self.media(f"客户甲/成片照片/{n}.jpg") for n in (1, 2)]
+        row, = scan(self.root, kind="image", hosted=True, keyword="成片照片", keyword_exact=True)
+        old = {k: row[k] for k in ("folder", "source_folder", "files", "kind")}
+        self.assertTrue(group_complete(old))
+        chunk = dict(row, all_files=photos, files=photos[:1])
+        self.media("客户甲/精修/3.jpg")
+        self.assertFalse(group_complete(old))
+        self.assertTrue(group_complete(chunk))
+        pending = self.media("客户甲/成片照片/3.jpg.part")
+        self.assertFalse(group_complete(chunk))
+        Path(pending).unlink()
+        self.media("客户甲/成片照片/3.jpg")
+        self.assertFalse(group_complete(chunk))
 
     def test_latest_uses_original_media_times_and_preserves_photo_order(self):
         self.media("组2/精修/01.jpg", 10)

@@ -1,0 +1,109 @@
+body:has([data-nav=copySettings][aria-current=page]) .main-area { padding-bottom: 14px; }
+#pageCopySettings {
+  max-width: 1136px;
+  margin: 0 auto;
+  padding: 6px 6px 0;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+#pageCopySettings .cs-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; }
+#pageCopySettings .cs-head { margin: 0 0 14px; }
+#pageCopySettings h1 { font-size: 23px; letter-spacing: -.4px; }
+#pageCopySettings h2 { font-size: 16px; }
+#pageCopySettings .card { padding: 18px 20px; margin-bottom: 16px; }
+#pageCopySettings p, #pageCopySettings .cs-hint { color: #646973; font-size: 12px; line-height: 1.65; }
+#pageCopySettings p { margin-top: 7px; }
+#pageCopySettings p:empty { display: none; }
+#pageCopySettings .cs-error { color: #b41835; }
+#pageCopySettings .cs-account, #pageCopySettings .cs-badge { border-radius: 24px; padding: 3px 10px; font-size: 12px; font-weight: 600; }
+#pageCopySettings .cs-account { background: #fff; border: 1px solid var(--line); color: #49505c; }
+#pageCopySettings .cs-badge { background: var(--accent-soft); color: #c01b36; font-variant-numeric: tabular-nums; }
+#pageCopySettings .cs-models { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 16px; margin: 12px 0 10px; }
+#pageCopySettings .cs-columns { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(320px, 1fr); gap: 16px; align-items: start; }
+#pageCopySettings .cs-tools { position: sticky; top: 0; max-height: calc(100vh - 176px); overflow-y: auto; }
+#pageCopySettings label { display: block; min-width: 0; font-weight: 550; }
+#pageCopySettings .cs-tools label:not(h2 label), #pageCopySettings #csSamples label { margin-top: 14px; }
+#pageCopySettings h2 label { font-weight: inherit; }
+#pageCopySettings :is(input:not([type=checkbox]), textarea, select) {
+  display: block; width: 100%; min-width: 0; margin-top: 6px; border: 1px solid #dadee4;
+  border-radius: 9px; padding: 9px 11px; background: #fff; font-weight: 400; scroll-margin-block: 22px 115px;
+}
+#pageCopySettings :is(input:not([type=checkbox]), select) { height: 39px; }
+#pageCopySettings input[readonly] { background: #f7f8fa; color: #535964; }
+#pageCopySettings textarea { line-height: 1.7; resize: vertical; min-height: 74px; }
+#pageCopySettings textarea::placeholder { color: #858994; }
+#csSamples label { scroll-margin-block: 18px min(210px, 36vh); }
+#pageCopySettings #csAddSample {
+  display: flex; justify-content: center; align-items: center; gap: 8px; width: 100%; min-height: 62px;
+  margin-top: 18px; border: 1.5px dashed #f5a0ae; border-radius: 10px; background: #fff7f8;
+  color: #bc1936; font-size: 15px; font-weight: 600; cursor: pointer; scroll-margin-bottom: 125px;
+}
+#pageCopySettings #csAddSample:hover { background: var(--accent-soft); border-color: var(--accent); }
+#csAddSample span { font-size: 30px; font-weight: 500; line-height: 1; }
+#pageCopySettings #csSampleLimit { text-align: center; margin-top: 16px; }
+#pageCopySettings :is(button, input, select, textarea, summary):focus-visible { outline: 2px solid #ff99a8; outline-offset: 2px; }
+#pageCopySettings .cs-check { display: flex; align-items: flex-start; gap: 7px; cursor: pointer; }
+#pageCopySettings .cs-check:has(input:disabled) { color: var(--sub); cursor: default; }
+#pageCopySettings input[type=checkbox] { flex: none; width: 15px; height: 15px; margin: 3px 0 0; accent-color: var(--accent); }
+#pageCopySettings button { min-height: 36px; font-size: 13px; }
+#pageCopySettings button:disabled { opacity: .55; cursor: default; }
+#pageCopySettings .cs-types { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 14px 0 20px; }
+#pageCopySettings .cs-types button {
+  position: relative; padding: 9px 5px; border: 1px solid #e3e6ea; border-radius: 8px;
+  color: #484d57; background: #fff; cursor: pointer;
+}
+#pageCopySettings .cs-types button:hover { border-color: #ffc0ca; background: #fff8f9; }
+#pageCopySettings .cs-types button[aria-pressed=true] { border-color: var(--accent); color: #bd1632; background: var(--accent-soft); font-weight: 650; }
+#pageCopySettings .cs-dirty::after { content: ''; position: absolute; top: 4px; right: 4px; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
+#pageCopySettings details { margin-top: 14px; }
+#pageCopySettings summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+#pageCopySettings pre, #csContent { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.8; }
+#pageCopySettings pre { margin: 10px 0 0; padding: 12px; background: #f6f7f9; border-radius: 8px; }
+#csProfileText, #csMaterialInfo { overflow-y: auto; max-height: 220px; }
+#csSuggest { margin-top: 8px; }
+#pageCopySettings .cs-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+#pageCopySettings .cs-actions button { flex: 1 1 auto; color: var(--ink); }
+#pageCopySettings #csTrial { background: var(--ink); color: #fff; border-color: var(--ink); }
+#pageCopySettings .cs-save {
+  position: sticky; bottom: 6px; z-index: 2; background: #fff; padding: 12px 18px;
+  border: 1px solid #e5e8ec; border-radius: 12px; box-shadow: 0 3px 20px #1f212411;
+}
+#pageCopySettings .cs-save p { margin-top: 2px; }
+#pageCopySettings .cs-save > div { flex: 1 1 230px; }
+#pageCopySettings .cs-save button { padding-inline: 20px; }
+#csDialog { width: min(720px, 92vw); max-height: 82vh; padding: 0 22px 22px; border: 0; border-radius: 15px; color: var(--ink); box-shadow: 0 20px 80px #0002; }
+#csDialog::backdrop { background: #141a2566; }
+#csDialog header { position: sticky; top: 0; padding: 17px 0 10px; background: #fff; border-bottom: 1px solid var(--line); }
+#csResult { margin-top: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+#csTitleText { font-size: 17px; margin-bottom: 8px; }
+#csContent { font-size: 14px; }
+body:has([data-nav=copySettings][aria-current=page]) #runLog { max-width: 184px; bottom: 12px; max-height: 74px; overflow-wrap: anywhere; }
+@container (width > 820px) {
+  #pageCopySettings .cs-save { width: min(calc((100% - 16px) * 1.85 / 2.85), calc(100% - 336px)); }
+}
+@container (max-width: 820px) {
+  #pageCopySettings .cs-columns { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  #pageCopySettings .cs-columns > div:first-child { display: contents; }
+  #pageCopySettings .cs-tools { position: static; max-height: none; overflow: visible; }
+  #pageCopySettings .cs-samples { order: 1; }
+}
+@container (max-width: 640px) {
+  #pageCopySettings .cs-models { grid-template-columns: minmax(0, 1fr); }
+  #pageCopySettings .card, #pageCopySettings .cs-save { padding: 13px; }
+}
+@container (max-width: 456px) {
+  #pageCopySettings .cs-types { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #pageCopySettings .cs-save button { width: 100%; }
+  #pageCopySettings .cs-save p { max-height: 4.95em; overflow-y: auto; }
+}
+@media (max-width: 700px) {
+  .automation-view #openHostingQueue { font-size: 0; padding: 12px; gap: 0; justify-content: center; }
+  .automation-view #openHostingQueue svg { width: 22px; height: 22px; }
+  body:has([data-nav=copySettings][aria-current=page]) #runLog { display: none; }
+}
+@media (max-height: 620px) {
+  #pageCopySettings .cs-tools { position: static; max-height: none; overflow: visible; }
+  .sidebar:has(#openHostingQueue) { overflow-y: auto; }
+}

@@ -297,6 +297,20 @@ class FinalReadback(unittest.TestCase):
                 pub.uploads[(platform,1)]=dict(files=files,stats=pp.file_stats(files),media=pp.media_stamp(state))
                 page=stack.enter_context(patch('platform_publishing.Page')).return_value
                 page.tab_id=1
+                page.platform=platform
+                page.client=binding['client_id']
+                if dy:
+                    state['url']='https://creator.douyin.com/creator-micro/content/post/'+kind
+                    def dom(action,**params):
+                        if action=='read_field':
+                            self.assertEqual(params,{'field':'schedule_time'})
+                            return fields['schedule_time']
+                        self.assertEqual((action,params),('exists',{'selector':'.semi-datepicker'}))
+                        return False
+                    page.dom.side_effect=dom
+                else:
+                    fields['schedule_native']=dict(outer=stamp,inner=stamp[11:],date=stamp[:10],
+                                                   hour=stamp[11:13],minute=stamp[14:],closed=True)
                 click=page.click
                 page.snapshot.side_effect=lambda **kw:deepcopy(state) if not click.called else {'url':'/content/manage' if dy else '/post/list'}
                 receipt=pub.verify(base)

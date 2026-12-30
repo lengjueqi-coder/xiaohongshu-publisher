@@ -129,7 +129,7 @@ class ExtensionPermissions(unittest.TestCase):
         self.assertEqual(listed, actual)
         self.assertNotIn('extension/content.js', listed)
         self.assertNotIn('scripts/xhs/cookies.py', listed)
-        self.assertEqual(json.loads((EXTENSION / 'manifest.json').read_text())['version'], '1.4.0')
+        self.assertEqual(json.loads((EXTENSION / 'manifest.json').read_text())['version'], '1.4.1')
         if not shutil.which('git'):
             self.skipTest('本机没有 git，无法离线核对正式补丁')
         result = subprocess.run(['git', 'apply', '--check', '--reverse', str(patch.resolve())],
@@ -530,7 +530,9 @@ class ReviewFixesTests(unittest.TestCase):
     def test_triggered_publish_without_confirmation_halts_as_unknown(self):
         case = self.legacy(); case.setUp()
         outcome, cli = case.click({'ok': False, 'json': {'error': '已触发发布但未收到平台确认，状态不明'}})
-        self.assertFalse(outcome['ok']); self.assertFalse(outcome.get('uncertain', False))
+        self.assertFalse(outcome['ok'])
+        self.assertIs(outcome['uncertain'], True)
+        cli.assert_called_once()
         record = publish_guard.status(server, 'P', 'xhs')
         self.assertEqual(record['category'], 'unknown'); self.assertIn('已触发发布但未收到平台确认', record['reason'])
         publish_guard.release(server, 'P', 'xhs', True)

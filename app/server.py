@@ -43,6 +43,7 @@ from account_identity import read_connected_identity, safe_avatar_url, IdentityU
 from update_service import UpdateError, check_for_update, launch_update
 from publishing_policy import schedule_minute, require_schedule_lead, natural_key, natural_path_key
 import vision_service
+import copywriting
 from distribution_service import DistributionService
 from distribution_plans import DailyPlans, HOSTED_TEMPLATE, PURPOSES, TAG_LIMIT, PREVIEW_TTL, schedule_windows
 import human_pace
@@ -65,7 +66,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_IMPORT_IMAGE_BYTES = 100 * 1024 * 1024
 MAX_NOTE_IMAGES = 18
-APP_VERSION = "2026.12.18.1"
+APP_VERSION = "2026.12.31.1"
 
 
 COPY_STYLES = {
@@ -408,6 +409,25 @@ def _clean_draft_list(value: Any, limit: int, item_limit: int) -> list[str]:
     return result
 
 
+def _clean_style_drafts(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError('分类型草稿格式不正确')
+    limits = {'title': 300, 'content': 20000, 'engine': 250, 'model': 160,
+              'provider': 80, 'provider_label': 80, 'warning': 500}
+    drafts = {}
+    for style in COPY_STYLES:
+        entry = value.get(style)
+        if not isinstance(entry, dict):
+            continue
+        fields = {key: _clean_draft_text(entry[key], limit) for key, limit in limits.items()
+                  if isinstance(entry.get(key), str)}
+        edited = entry.get('edited') is True
+        if edited or fields.get('title') or fields.get('content'):
+            drafts[style] = {'title': '', 'content': '', **fields,
+                             'edited': edited, 'ai_used': entry.get('ai_used') is True}
+    return drafts
+
+
 def normalize_publish_draft(draft: Any) -> dict[str, Any]:
     if not isinstance(draft, dict):
         raise ValueError("草稿格式不正确")
@@ -441,6 +461,8 @@ def normalize_publish_draft(draft: Any) -> dict[str, Any]:
         "schedule_preview": _clean_draft_text(draft.get("schedule_preview"), 40).strip(),
         "original": bool(draft.get("original", True)),
         "style": _clean_draft_text(draft.get("style"), 30).strip(),
+        # Older drafts only store visible text. An explicit empty map means the cache was cleared.
+        **({"style_drafts": _clean_style_drafts(draft["style_drafts"])} if "style_drafts" in draft else {}),
         "folder": clean_folder,
     }
 
@@ -1814,10 +1836,12 @@ def generate_copy(payload: dict[str, Any]) -> dict[str, Any]:
     fixed = get_fixed_template()
     if fixed["enabled"] and not payload.get("ignore_fixed_template"):
         return build_fixed_copy(payload.get("folder_name") or "", fixed)
-    engine = payload.get("copy_engine") or db_get_setting("copy_engine", "auto")
+    profile = payload.get('profile_dir') or active_profile_dir()
+    settings = get_copy_settings(profile)
+    engine = copywriting.engine(sys.modules[__name__], settings, payload.get('copy_engine'))
     if engine in ("auto", "deepseek", "anthropic"):
         try:
-            return generate_deepseek_copy({**payload, "strict_ai": True})
+            return generate_deepseek_copy({**payload, 'profile_dir': profile, 'strict_ai': True}, settings=settings)
         except PublishError as exc:
             # Auto may fall back, but the interface must explicitly say so.
             if engine == "deepseek":
@@ -2030,12 +2054,12 @@ DEFAULT_COPY_PROMPTS = {
 }
 
 # 人味约束单独放在代码里，不随用户提示词覆盖而失效。
-COPY_HUMAN_VOICE_RULES = """真人语感要求（必须遵守）：
-1. 句子长短必须拉开：至少有一句不超过 10 个字，至少有一句超过 30 个字；不要每段字数相近。
+COPY_HUMAN_VOICE_RULES = """通用语感参考（与当前类型冲突时以本类型为准）
+1. 长短句自然穿插，跟随本类型范本的说话节奏。
 2. 不用排比和对仗，不用"不是……而是……""既……又……"这类对称句式。
 3. 结尾不升华、不总结、不喊口号、不反问，停在一个具体动作、一句实话或一个画面上就行。
 4. 少用抽象大词：质感、氛围感、情绪价值、治愈、记录、定格、拿捏、高级感、满满的、值得被记住。
-5. 正文至少要有两个只有这次拍摄才会出现的具体细节（谁做了什么、说了什么、现场什么状况、改了几次）。没有真实依据时只写对画面的观察，不要编客户经历和效果。
+5. 有真实依据时优先写本次拍摄的具体细节，材料不足时宁可少写，不能编造经历、对话或效果。
 6. 标点可以口语化：允许逗号连成一长句、允许破折号、允许句末不打句号，不要每句都收得整整齐齐。
 7. 标题不用疑问句套路人，不堆 emoji，不用"｜"硬拼关键词。
 8. 禁止这些腔调：你会发现、说到底、稳稳接住、这才是……该有的样子、狠狠、绝了、谁懂啊、姐妹们冲、拿捏住了。"""
@@ -2316,7 +2340,7 @@ def profile_prompt_block(profile_dir: str | None = None) -> str:
         return ""
     topics = "、".join(str(t) for t in (profile.get("topics") or [])[:10])
     return f"""
-【账号画像（必须遵循）】
+【账号画像，遵循事实和禁忌，写法以当前文案类型为准】
 - 账号定位：{profile.get('positioning', '')}
 - 主赛道：{profile.get('track', '')}
 - 目标受众：{profile.get('audience', '')}
@@ -2355,66 +2379,71 @@ def _validated_copy(
             "model": model_config["model"]}
 
 
-def generate_deepseek_copy(payload: dict[str, Any]) -> dict[str, Any] | None:
-    profile_dir = payload.get("profile_dir")
-    model_config = text_model_config(
-        profile_dir,
-        deepseek_model_override=str(payload.get("deepseek_model") or "") or None,
-    )
-    style = payload.get("style") or "professional"
-    style_hint = COPY_STYLE_HINTS.get(style)
-    prompt = f"""
-写一条小红书图文笔记，就当是你自己今天本来会发的那条。每次换一种开头和切入角度。
-{get_copy_prompts(payload.get('profile_dir'))['generate']}
-{get_copy_prompts(payload.get('profile_dir'))['regenerate'] if payload.get('previous_title') else ''}
-{profile_prompt_block(payload.get('profile_dir'))}
-{copy_samples_block(payload.get('profile_dir'))}
-{COPY_HUMAN_VOICE_RULES}
-硬性约束：标题不超过20字；正文120-260字；只使用已提供的事实，不凭空补充客户经历、效果或行业数据；不要生成或返回话题，话题由用户单独填写；不要附加素材关键词、文件夹日期/编号、专辑或地点等管理信息；不虚构拍摄经历或画面细节。
-风格：{COPY_STYLES.get(style, COPY_STYLES['professional'])}
-{f'写作切入：{style_hint}' if style_hint else ''}
-出镜人：{payload.get('model_name') or '未提供'}
-用户拍摄备注：{payload.get('notes') or '未提供'}
-近期已用文案（仅用于避开重复角度，不作为本次拍摄事实）：{json.dumps(payload.get('recent_copies') or [], ensure_ascii=False)[:14000]}
-上次标题（本次请使用不同表达）：{str(payload.get('previous_title') or '')[:100]}
-严格输出JSON：{{"title":"...","content":"..."}}。
-""".strip()
+def get_copy_settings(profile_dir=None):
+    return copywriting.load(sys.modules[__name__], profile_dir or active_profile_dir())
+
+
+def copy_model_config(profile_dir, settings=None, override=None):
+    options = copywriting.model_options(settings or get_copy_settings(profile_dir))
+    return text_model_config(profile_dir, options, deepseek_model_override=None if options else override)
+
+
+def text_copy_request(payload, settings, *, execute=True, polish=False):
+    profile = payload['profile_dir']
+    config = copy_model_config(profile, settings, str(payload.get('deepseek_model') or '') or None)
+    preview = copywriting.compose(sys.modules[__name__], profile, payload, settings, config, polish=polish)
+    if not execute:
+        return preview, None
+    # Freeze the resolved provider, endpoint and model for this request only.
+    provider = config['provider']
+    resolved = {'text_provider': provider, provider + '_model': config['model'],
+                'text_base_url': config['base_url'], provider + '_api_key': config['api_key']}
+    parsed = call_deepseek_json(preview['system'], preview['prompt'], timeout=90,
+                                profile_dir=profile, settings=resolved, strict=True)
+    return preview, _validated_copy(parsed, payload, config)
+
+
+def generate_deepseek_copy(payload: dict[str, Any], *, settings=None) -> dict[str, Any] | None:
+    profile = payload.get('profile_dir') or active_profile_dir()
     try:
-        parsed = call_deepseek_json("你在替账号主理人本人写笔记。你就是长期拍这类照片的人，说话有自己的习惯，不是代运营，也不是文案编辑。只根据已知事实写作，输出JSON。", prompt,
-                                    timeout=90, profile_dir=profile_dir,
-                                    model=str(payload.get("deepseek_model") or "") or None, strict=True)
-        return _validated_copy(parsed, payload, model_config)
+        _, result = text_copy_request({**payload, 'profile_dir': profile}, settings or get_copy_settings(profile))
+        return result
     except PublishError:
-        if payload.get("strict_ai"):
+        if payload.get('strict_ai'):
             raise
         return None
 
 
 def polish_copy(payload: dict[str, Any]) -> dict[str, Any]:
-    title = str(payload.get("title") or "").strip()
-    content = str(payload.get("content") or "").strip()
-    if not title or not content:
-        raise PublishError("请先填写当前标题和正文，再点击更自然")
-    profile_dir = payload.get("profile_dir")
-    model_config = text_model_config(
-        profile_dir,
-        deepseek_model_override=str(payload.get("deepseek_model") or "") or None,
-    )
-    prompt = f"""
-润色下面当前正在编辑的标题和正文，改成本人平时说话的样子，删掉套话和夸张形容。
-{get_copy_prompts(payload.get('profile_dir'))['natural']}
-{COPY_HUMAN_VOICE_RULES}
-保持原意、人物、主题和所有真实信息；不增加拍摄细节、地点、日期或经历。
-删除“这组素材关键词”“专辑：…；地点：…”等自动附加的管理元数据段落。
-标题不超过20字，正文不超过1000字。只返回JSON：{{"title":"...","content":"..."}}。
-{profile_prompt_block(payload.get('profile_dir'))}
-{copy_samples_block(payload.get('profile_dir'))}
-当前文案（JSON数据）：{json.dumps({'title':title, 'content':content}, ensure_ascii=False)}
-""".strip()
-    parsed = call_deepseek_json("你在替账号主理人本人改稿，只调整语气和断句，不改事实。输出JSON。", prompt,
-                                timeout=90, profile_dir=profile_dir,
-                                model=str(payload.get("deepseek_model") or "") or None, strict=True)
-    return _validated_copy(parsed, {**payload, "polish":True}, model_config)
+    profile = payload.get('profile_dir') or active_profile_dir()
+    _, result = text_copy_request({**payload, 'profile_dir': profile}, get_copy_settings(profile), polish=True)
+    return result
+
+
+def copy_editor_action(path, payload):
+    app = sys.modules[__name__]
+    if not isinstance(payload.get('profile_dir'), str) or not payload['profile_dir'].strip():
+        raise ValueError('请选择当前账号')
+    profile = require_active_profile(payload)
+    save = path == '/api/copy/settings'
+    settings = copywriting.update(app, profile, payload, persist=save)
+    if save:
+        return copywriting.editor_data(app, profile, settings)
+    # Trial/preview never save settings, modify the draft, or enqueue a publication.
+    request = {key: payload[key] for key in ('style', 'model_name', 'notes', 'tags', 'files') if key in payload}
+    request['profile_dir'] = profile
+    execute = path == '/api/copy/trial'
+    if payload.get('use_vision') is True:
+        request['platform'] = 'xhs'
+        preview, result = vision_service.vision_request(app, request, settings, execute=execute)
+    elif copywriting.engine(app, settings) == 'local':
+        preview = dict(style=request['style'], engine='local', provider='本地模板', model='', system='',
+                       prompt='当前策略仅使用本地模板，不会发送提示词或调用模型。',
+                       mode='none', sample_source='none', sample_count=0)
+        result = generate_template_copy(request) if execute else None
+    else:
+        preview, result = text_copy_request(request, settings, execute=execute)
+    return {'ok': True, 'profile_dir': profile, 'preview': preview, **({'copy': result} if execute else {})}
 
 
 def run_xhs_cli(args: list[str], timeout: int = 180, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -3092,6 +3121,20 @@ def prepare_publish(payload: dict[str, Any], reservation_job_id: int | None = No
     }
 
 
+def _click_timing(started, stderr):
+    """只保存提交各阶段耗时。不记录命令输出、错误正文、网址、账号或作品信息。"""
+    marks = re.findall(r'\bXHS_TIMING (start|dispatch|clicked|readback|confirmed|timeout) (\d{1,9})\b', str(stderr))
+    timing = {key + '_ms': int(value) for key, value in marks}
+    timing['total_ms'] = round((time.monotonic() - started) * 1000)
+    try:
+        logfile = APP_ROOT / 'data' / 'publish-click.log'
+        logfile.parent.mkdir(parents=True, exist_ok=True)
+        with logfile.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'at': now_iso(), **timing}) + '\n')
+    except OSError:
+        pass  # 日志不可写不影响已提交的回执。
+
+
 def click_publish(history_id: int | None = None) -> dict[str, Any]:
     """Submit the reviewed page and mark history only after platform confirmation."""
     profile = active_profile_dir()
@@ -3100,15 +3143,28 @@ def click_publish(history_id: int | None = None) -> dict[str, Any]:
         _ensure_xhs_not_halted(profile)
         try:
             with db_connection() as db:
-                binding = db.execute("SELECT work_tab_id, schedule_time FROM publish_history WHERE id=? AND profile_dir=?", (history_id,profile)).fetchone()
+                binding = db.execute("SELECT work_tab_id, schedule_time, visibility FROM publish_history WHERE id=? AND profile_dir=?", (history_id,profile)).fetchone()
             # A legacy history entry has no reviewed background tab to submit.
             expected_tab = str(binding[0] if binding and binding[0] else -1)
             scheduled = schedule_minute(binding[1]) if binding and binding[1] else ""
             if binding:
                 with db_connection() as db:
                     db.execute("UPDATE publish_history SET receipt_attempted_at=? WHERE id=?", (time.time(), history_id))
-            result = run_xhs_cli(["click-publish"], timeout=90, extra_env={
-                "XHS_EXPECTED_PUBLISH_TAB":expected_tab,"XHS_EXPECTED_SCHEDULE":scheduled})
+            # Allow the existing 90 s bridge call and 35 s confirmation
+            # window to finish. A timeout is never permission to click again.
+            expected = {"XHS_EXPECTED_PUBLISH_TAB":expected_tab,"XHS_EXPECTED_SCHEDULE":scheduled}
+            if binding and binding[2]:
+                expected["XHS_EXPECTED_VISIBILITY"] = binding[2]
+            started = time.monotonic()
+            trace = ""
+            try:
+                result = run_xhs_cli(["click-publish"], timeout=150, extra_env=expected)
+                trace = result.get("stderr", "")
+            except subprocess.TimeoutExpired as exc:
+                trace = exc.stderr or ""
+                raise
+            finally:
+                _click_timing(started, trace)
         except subprocess.TimeoutExpired as exc:
             if history_id:
                 update_history_status(history_id, "unknown")
@@ -3130,6 +3186,8 @@ def click_publish(history_id: int | None = None) -> dict[str, Any]:
         return {"ok": False, "uncertain": True, "message": message, "result": result}
     failure = result.get("json") if isinstance(result.get("json"), dict) else {}
     reason = str(failure.get("error") or failure.get("message") or result.get("stderr") or "")
+    reason = re.sub(r"(?:blob:|data:|https?://|//)[^\s]+", "[链接已省略]", reason, flags=re.I)
+    reason = " ".join(reason.split())[:300] or "小红书提交命令失败，结果待核对，请勿重复发布"
     if "安全验证" in reason:
         # 平台要求本人验证：小红书停发，等本人完成验证并解除停发；软件不会再次点击发布。
         if history_id:
@@ -3142,7 +3200,7 @@ def click_publish(history_id: int | None = None) -> dict[str, Any]:
     category = publish_guard.classify(reason)
     if category:
         publish_guard.halt(sys.modules[__name__], profile, "xhs", category, reason.strip())
-    return {"ok": False, "result": result}
+    return {"ok": False, "message": reason, "uncertain": True, "result": result}
 
 
 def submit_manual_pending(history_id: int, payload: dict[str, Any]) -> dict[str, Any]:
@@ -3603,8 +3661,14 @@ def distribution_video(kind: str, key: str) -> Path | None:
             if not row:
                 return None
             data = json.loads(row[0])
-            path = Path(data.get('video_path') or '')
-            root = Path(data['group']['folder'])
+            if data.get('rendered_video') or data.get('config', {}).get('fx_mode') == 'custom':
+                if not data.get('render_digest'):
+                    return None
+                root = APP_ROOT / 'data' / 'distribution-preview' / key
+                path = root / 'post.mp4'
+            else:
+                path = Path(data.get('video_path') or '')
+                root = Path(data['group']['folder'])
         elif kind == 'batch':
             row = db.execute("""SELECT s.payload FROM distribution_steps s JOIN distribution_batches b
                 ON b.id=s.batch_id WHERE b.id=? AND b.profile=? LIMIT 1""", (key, profile)).fetchone()
@@ -3714,11 +3778,13 @@ class Handler(BaseHTTPRequestHandler):
                                       'last_scan_at':plans.last_scan_at,'scan_count':plans.scan_count},
                          'schedule_windows':schedule_windows(sys.modules[__name__],profile),
                          'templates':plans.templates(profile),'albums':plans.albums_available(profile),
+                         'logo_library':logo_library_items(), 'collage_threshold':account_setting('collage_threshold', 4, profile),
                          'hosted_template':{**HOSTED_TEMPLATE,'purposes':PURPOSES,'tag_limits':TAG_LIMIT}})
             return
         if path == "/api/automation":
             profile = urllib.parse.parse_qs(parsed.query).get("profile_dir", [active_profile_dir()])[0]
-            json_response(self, automation_engine().snapshot(profile))
+            result = automation_engine().snapshot(profile)
+            json_response(self, {**result, "runtime": mac_runtime.status(sys.modules[__name__])})
             return
         if path == "/api/notifications/options":
             json_response(self, {"ok": True, "sounds": list(mac_notifications.SOUNDS), "voices": mac_notifications.voices(), "runtime": mac_runtime.status(sys.modules[__name__])})
@@ -3895,6 +3961,14 @@ const timer = setInterval(poll, 1000);
                     "enabled": manual_queue_enabled(profile),
                 },
             )
+            return
+        if path == "/api/copy/settings":
+            try:
+                query = urllib.parse.parse_qs(parsed.query)
+                profile = require_active_profile({'profile_dir': query.get('profile_dir', [''])[0]})
+                json_response(self, copywriting.editor_data(sys.modules[__name__], profile))
+            except (PublishError, ValueError) as exc:
+                error_response(self, str(exc), 409)
             return
         if path == "/api/profile":
             with BROWSER_LOCK:
@@ -4100,9 +4174,13 @@ const timer = setInterval(poll, 1000);
             elif action=='approve-many':
                 require_active_profile(payload)
                 result=service.approve_many(profile,payload.get('ids'))
+            elif action=='rebook':result=service.rebook(payload)
             elif action=='resume':result=service.resume(payload['id'],payload.get('remaining_only') is True,payload.get('platforms'))
             elif action=='cancel':result=service.cancel(payload['id'])
-            elif action=='resolve':result=service.resolve(payload)
+            elif action=='resolve':
+                if payload.get('state')=='not_received' and payload.get('step_updated_at') is None:
+                    raise ValueError('请刷新页面后重新核对原回执')
+                result=service.resolve(payload)
             elif action=='marks':
                 # 已发布标记与目录改名清单：只读回数据库，不做推断。
                 import published_marks
@@ -4114,6 +4192,7 @@ const timer = setInterval(poll, 1000);
                 if not payload.get('batch'):raise ValueError('请指定要补做改名的任务')
                 result={'rename':published_marks.rename(app,str(payload['batch']))}
             elif action=='reconcile':result=service.reconcile(payload['id'],payload['platform'])
+            elif action=='confirm-channels-video':result=service.confirm_channels_video(payload)
             elif action=='plan-save':
                 result={'plan':plans.save(profile,payload.get('config') or {},name=payload.get('name'),**identity)}
             elif action=='plan-enable':
@@ -4160,6 +4239,9 @@ const timer = setInterval(poll, 1000);
             self.import_material_image()
             return
         payload = read_json(self)
+        if path in ("/api/copy/settings", "/api/copy/preview", "/api/copy/trial"):
+            json_response(self, copy_editor_action(path, payload))
+            return
         if path == "/api/copy/fixed":
             json_response(self, {"ok": True, "fixed_template": save_fixed_template(payload)})
             return
@@ -4592,6 +4674,8 @@ const timer = setInterval(poll, 1000);
             data["selected_images"] = choose_image_group(candidate.images, int(payload.get("max_images") or MAX_NOTE_IMAGES))
             json_response(self, {"ok": True, "item": data})
             return
+        if path in ("/api/polish", "/api/generate"):
+            payload['profile_dir'] = require_active_profile(payload)
         if path == "/api/polish":
             json_response(self, {"ok": True, "copy": polish_copy(payload)})
             return
@@ -4762,7 +4846,8 @@ const timer = setInterval(poll, 1000);
                 digest = hashlib.sha256(raw).hexdigest()
                 existing = next((entry for entry in items if entry.get("hash") and entry["hash"] == digest), None)
                 if existing:
-                    set_account_logo_path(active_profile_dir(), existing["path"])
+                    if payload.get("library_only") is not True:
+                        set_account_logo_path(active_profile_dir(), existing["path"])
                     json_response(self, {"ok": True, "path": existing["path"], "items": items, "selected_id": existing["id"], "reused": True})
                     return
                 if len(items) >= LOGO_LIBRARY_LIMIT:
@@ -4781,7 +4866,8 @@ const timer = setInterval(poll, 1000);
                     "created_at": datetime.now().isoformat(timespec="seconds"),
                 })
                 save_logo_library(items)
-                set_account_logo_path(active_profile_dir(), str(target))
+                if payload.get("library_only") is not True:
+                    set_account_logo_path(active_profile_dir(), str(target))
                 json_response(self, {"ok": True, "path": str(target), "items": logo_library_items(), "selected_id": entry_id})
                 return
             imagefx.ASSETS_DIR.mkdir(parents=True, exist_ok=True)

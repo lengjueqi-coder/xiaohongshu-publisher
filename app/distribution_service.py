@@ -13,6 +13,7 @@ from pathlib import Path
 from platform_publishing import validate, file_stats, digest, channels_short_title
 from publishing_policy import schedule_minute
 import media_ledger
+import imagefx
 import material_catalog
 import platform_xhs
 import publish_guard
@@ -79,6 +80,9 @@ def init_tables(db):
     # distribution_renders：图文托管的加工记录（原件摘要、输出摘要、所用参数），补发和上传前按它核对。
     db.execute('CREATE TABLE IF NOT EXISTS distribution_renders (batch_id TEXT PRIMARY KEY,render TEXT NOT NULL)')
     db.execute('CREATE TABLE IF NOT EXISTS distribution_pacing (id INTEGER PRIMARY KEY, next_at REAL NOT NULL)')
+    db.execute("""CREATE TABLE IF NOT EXISTS distribution_rebookings (
+        batch TEXT, platform TEXT, old_slot TEXT, new_slot TEXT, old_receipt TEXT,
+        at REAL, PRIMARY KEY(batch,platform,new_slot))""")
     published_marks.init(db)
     distribution_plans.init_tables(db)
 
@@ -120,11 +124,17 @@ class DistributionService:
             result=[]
             for row in rows:
                 item=dict(row);steps=db.execute('SELECT * FROM distribution_steps WHERE batch_id=? ORDER BY rowid',(row['id'],)).fetchall()
+                if item['state']=='queued':
+                    remaining=self.next_group_in()
+                    if remaining>0:
+                        item['not_before']=time.time()+remaining
                 item['steps']=[{**dict(step),'payload':json.loads(step['payload']),'binding':json.loads(step['binding'])} for step in steps]
                 for step in item['steps']:
                     evidence=db.execute('SELECT result FROM distribution_results WHERE batch_id=? AND platform=?',(row['id'],step['platform'])).fetchone()
                     if evidence:step['result']=json.loads(evidence[0])
                     self._describe_receipt(step)
+                item['can_rebook']=bool(item['state']=='attention' and item['plan_id'] and item['plan_day']
+                    and not item['prepare_only'] and self._rebook_targets(db,item['steps']))
                 if any(step.get('receipt_warning') for step in item['steps']):
                     item['receipt_warning'] = '历史发布标记待复核，原记录和素材占用已保留，不会自动重发'
                     if item['state']=='published':
@@ -331,6 +341,13 @@ class DistributionService:
             cover_hashes={}
             try:
                 render,image_targets=self._render_images(request,targets,profile,staging,frozen,original_hashes)
+                process_video=bool(reservation and reservation.get('kind')=='video' and request.get('fx_mode')=='custom')
+                if process_video:
+                    if image_targets or len(originals)!=1:
+                        raise ValueError('托管成片每批只能加工一个视频')
+                    source=next(iter(originals))
+                    render=imagefx.render_video(Path(source),request['fx_params'],staging,original_hashes[source])
+                    frozen[source]=str(staging/render['outputs'][0]['name'])
                 for platform,raw in targets.items():
                     d=raw['payload'] if platform=='xhs' else raw
                     if platform=='xhs':
@@ -366,11 +383,16 @@ class DistributionService:
                             frozen[str(cover)]=str(fit_image(target))
                         d['cover']=frozen[str(cover)]
                     if raw['media_type']=='video':
-                        if media_ledger.hashes(files)!=[video_sha]:
+                        expected=render['digest'] if process_video else video_sha
+                        if media_ledger.hashes(files)!=[expected]:
                             raise ValueError('复制过程中成片发生变化，请重新制作')
                         videos[platform]={'sha256':video_sha,'cover':media_ledger.hashes([d['cover']])[0] if d.get('cover') else ''}
+                        if process_video:
+                            videos[platform]['rendered_sha256']=expected
+                            if platform!='xhs':
+                                targets[platform]=validate(d)
                 if reservation and set(asset_hashes)!=set(reservation['hashes']):raise ValueError('生成文案期间素材发生变化，请等待保存完成后重新制作')
-                render=self._finish_render(render,targets,image_targets)
+                if not process_video:render=self._finish_render(render,targets,image_targets)
                 # 最终核对在事务写入和唤醒队列之前：入队数据和暂存文件必须逐项符合预览，
                 # 不符合就清理暂存并拒绝，不留任务、不留占用、不唤醒队列。
                 if final_check:final_check(targets,frozen,render,bindings)
@@ -418,7 +440,8 @@ class DistributionService:
                             raise sqlite3.IntegrityError('素材有未能关联平台的历史占用，请先核实发布记录')
                     # 成片按视频原件去重，补发时也核对独立封面，防止跨批次换版或漏封面。
                     for check in videos.values():
-                        self._check_video_version(db,profile,check)
+                        self._check_video_version(db,profile,check,
+                            independent=bool(reservation and request.get('fx_mode') in ('custom','off')))
                     for platform in targets:
                         for sha in set(original_hashes.values()):
                             if db.execute('INSERT OR IGNORE INTO media_claims VALUES(?,?,?,?)',(profile,platform,sha,'batch:'+batch)).rowcount!=1:
@@ -466,15 +489,17 @@ class DistributionService:
             return True
 
     @staticmethod
-    def _check_video_version(db,profile,check):
+    def _check_video_version(db,profile,check,*,independent=False):
         rows=db.execute("""SELECT c.platform,m.source FROM media_claims c
             JOIN media_sources m ON c.owner='batch:'||m.batch
             WHERE c.profile=? AND c.sha=?""",(profile,check['sha256']))
         for platform,encoded in rows:
             source=json.loads(encoded)
             earlier=source.get('video_checks',{}).get(platform)
-            if earlier and earlier!=check:
+            if earlier and earlier.get('cover') != check['cover']:
                 raise ValueError('同一成片的补发封面与原批次不一致，请恢复原版本')
+            if earlier and not independent and earlier.get('rendered_sha256') != check.get('rendered_sha256'):
+                raise ValueError('同一成片的水印或 Logo 与原批次不一致，请明确指定本任务效果或恢复原版本')
             if not earlier and (source.get('cover') or check['cover']):
                 raise ValueError('旧批次没有可核对的封面摘要，请先核实原版本')
 
@@ -504,9 +529,11 @@ class DistributionService:
             draft={**xhs['payload'],'material_mode':'mixed','hosted_images':True,'image_limit':limit,'fx_params':{**own,**top}}
         else:
             draft={'images':names,'profile_dir':profile,'material_mode':'mixed','hosted_images':True,'image_limit':limit,'fx_params':{**own,**top}}
-        # 05：这一组已经为别的平台制作过（例如小红书已发、现在只补抖音和视频号）时，沿用那一份成品，不重新加工。
+        # 先查旧成品完整性。旧任务补发继续复用，明确单独设置或关闭的计划从原件加工。
+        # 同一批次的重试不经过这里，只能使用其已冻结的同一份成品。
         earlier=self._earlier_render(profile,names,original_hashes,image_targets)
-        if earlier:rendered=self._reuse_render(earlier,xhs,shared,own,top,limit,staging,names)
+        if earlier and request.get('fx_mode') not in ('custom','off'):
+            rendered=self._reuse_render(earlier,xhs,shared,own,top,limit,staging,names)
         else:rendered=self.app.freeze_payload(draft,staging/'reviewed')
         render=rendered.get('render')
         if not render:return None,image_targets
@@ -651,7 +678,7 @@ class DistributionService:
             videos=[data.get('video_path')] if platform=='xhs' else data.get('files',[])
             source=item.get('source') or {}
             check=source.get('video_checks',{}).get(platform)
-            expected=[check['sha256']] if check else source.get('hashes')
+            expected=[check.get('rendered_sha256',check['sha256'])] if check else source.get('hashes')
             try:
                 if not expected or len(videos)!=1 or not videos[0] or media_ledger.hashes(videos)!=expected:
                     raise ValueError(NAMES[platform]+'待上传成片与原件摘要不一致，请核实')
@@ -691,7 +718,7 @@ class DistributionService:
     @staticmethod
     def _original_digests(item):
         """这一批任务登记占用时用的原件摘要：先取制作时记下的清单，再取加工记录里的原件摘要；
-        成片视频是原样复制的，按复制件重新计算（与原件字节相同）。没有可依据的摘要时返回空。"""
+        旧版原样复制的成片缺少加工清单时，按复制件重新计算。没有可依据的摘要时返回空。"""
         digests=list((item.get('source') or {}).get('hashes') or [])
         if not digests:digests=[entry['sha256'] for entry in (item.get('render') or {}).get('originals') or [] if entry.get('sha256')]
         if not digests:
@@ -733,8 +760,62 @@ class DistributionService:
                 db.execute("UPDATE distribution_batches SET updated_at=? WHERE id=?",(now,batch))
             return bool(claimed)
 
+    @staticmethod
+    def _album_ids_available(db,batch,original,final):
+        # Both identifiers must remain unique even if a different batch was
+        # reconciled while this manager page was loading.
+        return not db.execute("""SELECT 1 FROM distribution_results WHERE platform='channels' AND batch_id<>?
+            AND (json_extract(result,'$.work_id') IN (?,?) OR json_extract(result,'$.published_work_id') IN (?,?))
+            UNION ALL SELECT 1 FROM published_marks WHERE platform='channels' AND batch<>?
+            AND (json_extract(evidence,'$.work_id') IN (?,?) OR json_extract(evidence,'$.published_work_id') IN (?,?))
+            LIMIT 1""", (batch,original,final,original,final)*2).fetchone()
+
+    @staticmethod
+    def _video_ids_available(db,batch,original,final):
+        # Never offer a second claim on another pending video or an existing mark.
+        return (DistributionService._album_ids_available(db,batch,original,final)
+                and not db.execute('''SELECT 1 FROM distribution_results WHERE platform='channels'
+                  AND batch_id<>? AND json_extract(result,'$.video_candidate.published_work_id') IN (?,?)
+                  UNION ALL SELECT 1 FROM published_marks WHERE platform='channels' AND batch=? LIMIT 1''',
+                  (batch,original,final,batch)).fetchone())
+
+    def _video_commit_guard(self,db,expected,receipt,result):
+        previous=expected['result']
+        proof=previous.get('video_candidate') or {}
+        publication=result.get('publication') or {}
+        batch=expected['batch_id']
+        if (not proof or publication.get('confirmed') is not True or publication.get('stable_reads')!=4
+                or previous.get('status')!='unknown' or expected.get('state')!='submitted'
+                or any(publication.get(k)!=proof[k] for k in proof if k!='stable_reads')
+                or proof.get('receipt')!=receipt or proof.get('batch_id')!=batch
+                or any(proof.get(k)!=result.get(k) for k in ('work_id','verified_slot','published_work_id'))
+                or not self._video_ids_available(db,batch,result['work_id'],result['published_work_id'])):
+            return False
+        # Check for concurrent changes to the source claim and original receipt
+        # inside the same immediate transaction that advances the step.
+        held=db.execute('''SELECT sha FROM media_claims WHERE platform='channels'
+                           AND profile=? AND owner=?''',(proof['profile_dir'],'batch:'+batch)).fetchall()
+        row=db.execute('''SELECT r.payload,r.checks,r.binding,r.media,a.created_at,a.fingerprint
+                          FROM platform_receipts r JOIN platform_attempts a ON a.receipt=r.id
+                          WHERE r.id=? AND r.platform='channels' AND r.status='submitted' ''',(receipt,)).fetchall()
+        return (len(held)==1 and held[0][0]==proof['source_sha256'] and len(row)==1
+                and digest(list(row[0]))==proof['receipt_digest'])
+
     def set_step(self,batch,platform,state,message='',receipt=None,*,expected=None,result=None,history=None):
         with self.app.db_connection() as db:
+            published_id=(result or {}).get('published_work_id')
+            if published_id:
+                if platform!='channels' or state!='published' or not expected:
+                    raise ValueError('缺少视频号原预约回执')
+                db.execute('BEGIN IMMEDIATE')
+                if (receipts.channels_video(expected.get('payload') or {}) and
+                        (expected.get('batch_id')!=batch or not self._video_commit_guard(db,expected,receipt,result))):
+                    return False
+                prior=db.execute("SELECT result FROM distribution_results WHERE batch_id=? AND platform='channels'",
+                                 (batch,)).fetchone()
+                if (not prior or json.loads(prior[0])!=expected.get('result')
+                        or not self._album_ids_available(db,batch,result['work_id'],published_id)):
+                    return False
             now=time.time()
             sql="""UPDATE distribution_steps SET state=?,message=?,receipt=COALESCE(?,receipt),updated_at=?
                    WHERE batch_id=? AND platform=?"""
@@ -753,8 +834,10 @@ class DistributionService:
             db.execute('UPDATE distribution_batches SET updated_at=? WHERE id=?',(now,batch))
         if state=='published':
             # 官方确认已发布才写标记、才给这一组的叶目录加平台代号；重复确认不会重复追加。
-            try:published_marks.record(self.app,batch,platform,{'message':str(message)[:300],'receipt':receipt or '',
-                                                              'work_id':receipts.work_id(result or {})})
+            mark={'message':str(message)[:300],'receipt':receipt or '','work_id':receipts.work_id(result or {})}
+            if published_id:
+                mark.update(published_work_id=published_id,verified_slot=result['verified_slot'])
+            try:published_marks.record(self.app,batch,platform,mark)
             except (OSError,sqlite3.Error,ValueError) as exc:print('已发布标记未完成：'+type(exc).__name__,flush=True)
         return True
 
@@ -824,7 +907,9 @@ class DistributionService:
         if not delay:return False
         item=self.snapshot(batch_id=batch)['batches'][0]
         reason=self.auto_batch_reason(item)
-        if reason or distribution_plans.expired_schedule(item,delay):
+        # 额度为零时没有可等待的恢复时间，仍须停下，不长期阻塞队列。
+        if reason or (distribution_plans.expired_schedule(self._pending_schedule(item),delay)
+                      and not (0 < delay < float('inf') and self._confirmed_immediate(item,profile))):
             self.park_auto_batch(batch,reason or '等待小红书频率限制解除后已不足提前两小时，不自动补发')
         else:
             with self.app.db_connection() as db:
@@ -832,13 +917,41 @@ class DistributionService:
                               WHERE id=? AND state='queued' AND (message='' OR message LIKE '待确认，尚未上传或发布%')""",(batch,))
         return True
 
+    def _confirmed_immediate(self,item,profile):
+        """仅限本人从待确认放行、未占用任何时段的单次立即批次。"""
+        if (item['profile']!=profile or item['state']!='queued' or item['prepare_only']
+                or item['plan_run'] or item['plan_day'] or not item['plan_id']
+                or not item['request_id'].startswith('preview:') or not item['steps']):
+            return False
+        # 检查整批，不能因为已完成或暂缓的步骤被筛掉而把原预约当成即时任务。
+        for step in item['steps']:
+            raw=step['payload']
+            data=raw.get('payload') if step['platform']=='xhs' else raw
+            if (step['state']!='queued' or step['receipt'] or not isinstance(data,dict)
+                    or data.get('publish_mode')!='immediate' or data.get('schedule_time')!=''
+                    or data.get('schedule_window') or data.get('schedule_epoch') is not None):
+                return False
+        # 自动单次也使用 preview 前缀。仅确认模式的原版计划产生的暂停稿需要本人放行。
+        with self.app.db_connection() as db:
+            return db.execute("""SELECT 1 FROM distribution_plans
+                WHERE profile=? AND plan_id=? AND version=? AND archived=0
+                AND json_extract(config,'$.mode')='review'
+                AND NOT EXISTS (SELECT 1 FROM distribution_slots WHERE batch_id=?)""",
+                (profile,item['plan_id'],item['plan_version'],item['id'])).fetchone() is not None
+
+    @staticmethod
+    def _pending_schedule(item):
+        # 只核对待执行步骤的时刻。已核实的预约保留原值，绝不随补排改期。
+        if item.get('plan_run'):return item
+        return {**item,'steps':[s for s in item['steps'] if s.get('state') not in TERMINAL|{'unknown','deferred'}]}
+
     @staticmethod
     def _confirmed_schedule_expired(item):
         # 手动批量与每日计划共用排期，人工确认、重启和单端补发都不能把过期预约变成立即发布。
         manual=str(item.get('request_id') or '').startswith('manual-batch:')
         timed=manual and any(s['payload'].get('payload',s['payload']).get('publish_mode')=='scheduled'
                              for s in item['steps'])
-        return bool(item.get('plan_day') or timed) and distribution_plans.expired_schedule(item)
+        return bool(item.get('plan_day') or timed) and distribution_plans.expired_schedule(DistributionService._pending_schedule(item))
 
     @staticmethod
     def _auto_permission(db,item):
@@ -1101,6 +1214,79 @@ class DistributionService:
             self.wake.set()
             return {'approved':len(chosen),'message':f'已确认 {len(chosen)} 条，后台将按排期上传并提交'}
 
+    @staticmethod
+    def _rebook_targets(db,steps):
+        """只返回可改时的平台。视频号的原预约可保留待查，但绝不参与补排。"""
+        failed=[s for s in steps if s['state']=='failed']
+        if not failed:return []
+        pending=any(s['state']=='submitted' for s in steps)
+        for s in steps:
+            p,state,rid=s['platform'],s['state'],s['receipt']
+            evidence=s.get('result') or {}
+            if state in ('scheduled','published'):continue
+            if state=='submitted' and p=='channels' and rid and receipts.work_id(evidence):
+                payload=s['payload'].get('payload',s['payload'])
+                try:
+                    if payload.get('publish_mode')!='scheduled' or receipts.slot_epoch(payload)!=evidence.get('verified_slot'):
+                        return []
+                except ValueError:
+                    return []
+                if not db.execute("""SELECT 1 FROM platform_receipts
+                        WHERE id=? AND platform='channels' AND status='submitted'""",(rid,)).fetchone():
+                    return []
+                continue
+            if state!='failed' or receipts.work_id(evidence) or (pending and not rid):return []
+            if rid:
+                if p=='xhs':
+                    ok=db.execute("SELECT 1 FROM platform_xhs_receipts WHERE id=? AND status='not_received'",(rid,)).fetchone()
+                else:
+                    ok=db.execute("SELECT 1 FROM platform_receipts WHERE id=? AND platform=? AND status='not_received'",(rid,p)).fetchone()
+                if not ok:return []
+        return [s['platform'] for s in failed]
+
+    def rebook(self, request):
+        """仅改原计划当日已明确失败的预约分钟，不提交，也不自动解除停发。"""
+        batch=request['id']
+        slot=schedule_minute(request.get('slot'))
+        when=datetime.fromisoformat(slot).replace(tzinfo=distribution_plans.TZ)
+        now=datetime.now(distribution_plans.TZ)
+        if request.get('confirmed') is not True or when < now + distribution_plans.LEAD or when.date()!=now.date():
+            raise ValueError('补排仅限北京时间当天，请确认并预留至少 2 小时 15 分钟')
+        with self.lock, self.app.db_connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute("""SELECT profile,plan_day FROM distribution_batches WHERE id=? AND state='attention'
+                AND plan_id<>'' AND prepare_only=0 AND updated_at=?""",(batch,request.get('updated_at'))).fetchone()
+            if not row or row[0]!=self.app.active_profile_dir() or row[1]!=slot[:10]:
+                raise ValueError('仅支持当天原计划，任务或账号已变化请刷新')
+            profile=row[0]
+            steps=[dict(platform=p,state=state,payload=json.loads(raw),receipt=rid,result=json.loads(result) if result else {})
+                   for p,state,raw,rid,result in db.execute("""SELECT s.platform,s.state,s.payload,s.receipt,r.result
+                       FROM distribution_steps s LEFT JOIN distribution_results r USING(batch_id,platform)
+                       WHERE s.batch_id=?""",(batch,))]
+            selected=self._rebook_targets(db,steps)
+            if not selected or sorted(selected)!=sorted(request.get('platforms') or []):
+                raise ValueError('请核对原回执和预约时间，仅可补排已明确失败的平台')
+            if db.execute("""SELECT 1 FROM distribution_slots WHERE profile=? AND
+                    abs(strftime('%s',slot)-strftime('%s',?))<?""",(profile,slot,distribution_plans.SLOT_GAP*60)).fetchone():
+                raise ValueError('与已保留时段过近，请错开至少 15 分钟')
+            stamp=time.time()
+            for step in steps:
+                p,payload,receipt=step['platform'],step['payload'],step['receipt']
+                if p not in selected:continue
+                d=payload.get('payload',payload)
+                old=schedule_minute(d.get('schedule_time'))
+                if d.get('publish_mode')!='scheduled' or old[:10]!=slot[:10] or old>=slot:
+                    raise ValueError('只支持将当日预约延后')
+                d['schedule_time']=slot
+                if 'schedule_epoch' in d:d['schedule_epoch']=when.timestamp()
+                db.execute('INSERT INTO distribution_rebookings VALUES (?,?,?,?,?,?)',(batch,p,old,slot,receipt,stamp))
+                db.execute("""UPDATE distribution_steps SET payload=?,message=?,updated_at=? WHERE batch_id=? AND platform=?""",
+                           (json.dumps(payload,ensure_ascii=False),f'已改为北京时间 {slot}，尚未提交',stamp,batch,p))
+            db.execute('INSERT INTO distribution_slots VALUES (?,?,?)',(profile,slot,batch))
+            db.execute("""UPDATE distribution_batches SET plan_run='',updated_at=?,message=? WHERE id=?""",
+                       (stamp,'已补排未接收平台，请核对时刻后手动继续',batch))
+        return self.snapshot(batch_id=batch)
+
     def resume(self,batch,remaining_only=False,platforms=None):
         with self.lock:
             item=self.snapshot(batch_id=batch)['batches']
@@ -1212,11 +1398,20 @@ class DistributionService:
         if not step or (step['state'] not in ('unknown','submitted') and
                         not (step['state']=='scheduled' and state=='published')):
             raise ValueError('任务当前不需要结果确认')
+        if (platform=='channels' and receipts.channels_video(step['payload'])
+                and receipts.work_id(step.get('result') or {}) and (step.get('result') or {}).get('verified_slot')):
+            raise ValueError('视频号定时成片已有原预约编号，请重新读取官方结果并单独核实正式作品')
         if state=='published':
             receipts.require_due(step['payload'].get('payload',step['payload']), time.time())
         if state=='not_received':
             if receipts.work_id(step.get('result',{})):
                 raise ValueError('已有官方作品 ID，不能按未接收释放素材，请核对原作品')
+            if 'step_updated_at' in request:
+                if step['state']!='unknown' or step['updated_at']!=request['step_updated_at']:
+                    raise ValueError('待核实回执已变化，请刷新后重新核对')
+                if step.get('publication_pending'):
+                    raise ValueError('仍在原预约时间之前，请到点后先核对官方管理页')
+                self.check_binding(platform,step['binding'])
             # 核对的是这一次回执。状态、回执和占用一次性更新，避免晚到的操作释放已核销素材。
             with self.app.db_connection() as db:
                 now=time.time()
@@ -1232,6 +1427,13 @@ class DistributionService:
                 db.execute("DELETE FROM receipt_checks WHERE batch=? AND platform=?",(batch,platform))
                 if platform=='xhs':
                     row=db.execute('SELECT prepared FROM platform_xhs_receipts WHERE id=?',(step['receipt'],)).fetchone()
+                    if row and 'step_updated_at' in request:
+                        hid=json.loads(row[0])['history_id']
+                        history=db.execute('SELECT status,receipt_note_id,receipt_slot FROM publish_history WHERE id=? AND profile_dir=?',
+                                           (hid,item[0]['profile'])).fetchone()
+                        if not history or history[0]!='unknown' or history[1] or history[2]:
+                            raise ValueError('小红书原回执有冲突，请保留原作品并核对')
+                        db.execute("UPDATE publish_history SET status='not_received' WHERE id=? AND status='unknown'",(hid,))
                     db.execute("UPDATE platform_xhs_receipts SET status='not_received' WHERE id=?",(step['receipt'],))
                 else:
                     db.execute('DELETE FROM platform_attempts WHERE receipt=?',(step['receipt'],))
@@ -1243,6 +1445,241 @@ class DistributionService:
             raise ValueError('回执状态已变化，请重新核实')
         self.aggregate(batch)
         return self.snapshot(batch_id=batch)
+
+    def _video_context(self,item,step,attempt,card):
+        """Verify the original submission against the immutable file and its native form checks."""
+        from platform_publishing import canon
+        account=step['binding']
+        payload=step['payload']
+        token=step['receipt']
+        self.check_binding('channels',account)
+        with self.app.db_connection() as db:
+            self._check_claims(db,item,'channels')
+            saved=db.execute("""SELECT payload,binding,checks,media,created_at FROM platform_receipts
+                WHERE id=? AND platform='channels' AND status='submitted'""",(token,)).fetchone()
+            attempts=db.execute('SELECT created_at,fingerprint FROM platform_attempts WHERE receipt=?',(token,)).fetchall()
+        if not saved or len(attempts)!=1 or attempts[0][0]!=attempt or not 0<saved[4]<=attempt:
+            raise ValueError('视频号缺少唯一原始提交凭据')
+        task,binding,checks,media=map(json.loads,saved[:4])
+        if (not token or task!=payload or account.get('profile_dir')!=item['profile']
+                or account.get('platform')!='channels' or not item['profile']
+                or any(not account.get(k) or binding.get(k)!=account[k]
+                       for k in ('account_id','client_id','profile_dir','platform'))
+                or not isinstance(media,dict) or not media.get('reviewed_video')
+                or not isinstance(checks,list) or not checks
+                or any(c.get('ok') is not True or 'actual' not in c or c['actual']!=c.get('expected') for c in checks)):
+            raise ValueError('视频号成片的原账号、表单或素材凭据不一致')
+        slot=payload['schedule_time']
+        expected={'发布类型':'video','短标题':card['short_title'],'正文与换行':canon(card['caption']),
+                  '已识别话题':card['topics'],'内容声明':payload['declaration'],
+                  '视频就绪':True,'素材未被替换':True,'发布方式':['定时'],'北京时间':slot,
+                  '视频号定时外框时间':slot,'视频号时间控件外框':slot,'视频号时间控件内框':slot[11:16],
+                  '视频号定时选中日期':slot[:10],'视频号定时选中小时':slot[11:13],
+                  '视频号定时选中分钟':slot[14:16],'视频号定时面板已收起':True,
+                  '官方错误提示':[],'登录与安全验证正常':False}
+        for key,label in [('location','位置'),('collection','合集'),('activity','活动'),('music','音乐'),('hotspot','热点')]:
+            if payload.get(key):expected[label]=payload[key]
+        by_name={c['field']:c['actual'] for c in checks}
+        duration_checks=('视频时长符合要求','视频时长符合要求（以官方提交按钮为准）')
+        if (len(by_name)!=len(checks) or [by_name[k] for k in duration_checks if k in by_name]!=[True]
+                or any(by_name.get(k)!=v or type(by_name.get(k)) is not type(v) for k,v in expected.items())):
+            raise ValueError('视频号原生短标题、文案、话题、时间或视频提交前检查不完整')
+        self.check_render(item,'channels')
+        if self.publisher.submission_key(task,binding)!=attempts[0][1]:
+            raise ValueError('视频号冻结成片与实际提交的凭据不同')
+        source=item.get('source') or {}
+        proof=(source.get('video_checks') or {}).get('channels') or {}
+        if not proof.get('sha256') or source.get('hashes')!=[proof['sha256']]:
+            raise ValueError('视频号成片的原件和冻结记录不一致')
+        try:
+            import imageio_ffmpeg
+            frames=imageio_ffmpeg.read_frames(payload['files'][0])
+            try:meta=next(frames)
+            finally:frames.close()
+            width,height=meta['size']
+            seconds=meta['duration']
+        except Exception:
+            raise ValueError('无法读取冻结成片的画幅或时长，不能确认作品关联') from None
+        expected_size=[card['width'],card['height']]
+        if (any(type(v) is not int or v<=0 for v in (width,height))
+                or type(seconds) not in (int,float) or not 1<=seconds<=28800
+                or int(seconds)!=card['length']
+                or ([width,height]!=expected_size and
+                    ((width,height)!=(2160,3840) or expected_size!=[1080,1920]))):
+            raise ValueError('视频号正式作品的画幅或时长与冻结成片不一致')
+        return dict(batch_id=item['id'],receipt=token,profile_dir=item['profile'],account_id=account['account_id'],
+                    attempted_at=attempt,source_sha256=proof['sha256'],
+                    frozen_sha256=proof.get('rendered_sha256',proof['sha256']),
+                    frozen_size=[width,height],frozen_duration=seconds,form_digest=digest(checks),
+                    receipt_digest=digest([saved[0],saved[2],saved[1],saved[3],*attempts[0]]))
+
+    def _video_review(self,item,step,attempt,readback):
+        previous=step['result']
+        original=receipts.work_id(previous)
+        target=previous.get('verified_slot')
+        first,second,checked,account_id=readback
+        if (step['platform']!='channels' or step['state'] not in ('submitted','scheduled')
+                or item['state'] in ('queued','running','cancelled') or not isinstance(previous,dict)
+                or previous.get('status') not in ('scheduled','unknown','submitted')
+                or previous.get('published_work_id') or previous.get('reservation_conflict')
+                or account_id!=step['binding']['account_id'] or checked>time.time()):
+            raise ValueError('视频号成片两次管理页、账号或原预约凭据不一致')
+        pair=receipts.video_read_pair(first,second,step['payload'],attempt,checked,original,target)
+        if not pair:
+            raise ValueError('视频号原预约与正式作品不满足唯一匹配条件')
+        card,compared=pair
+        context=self._video_context(item,step,attempt,card)
+        reservation=previous.get('video_reservation')
+        if reservation:
+            same=('work_id','verified_slot','short_title','caption','topics','width','height','length',
+                  'visible_type','native_status')
+            if (any(reservation.get(k)!=card[k] for k in same) or reservation.get('effective_time')!=target
+                    or any(reservation.get(k)!=v for k,v in context.items())
+                    or not attempt<=reservation.get('checked_at',0)<target):
+                raise ValueError('视频号原预约卡片与当前正式成片不一致')
+        prior_text=previous.get('official_text')
+        if prior_text and not receipts.video_reservation_text(prior_text,card['caption'],target):
+            raise ValueError('视频号旧预约的文案或预约时间与候选不一致')
+        with self.app.db_connection() as db:
+            if not self._video_ids_available(db,item['id'],original,card['published_work_id']):
+                raise ValueError('视频号原预约号或正式作品号已有其他回执')
+        # No other card or URL is stored. A popup may not supply any candidate fields.
+        proof={**card,**context,'list_digest':digest(compared)}
+        proof['review_key']=digest(receipts.video_review_comparison(proof))
+        return proof
+
+    def confirm_channels_video(self,request):
+        """A separate user decision with a new pair of full manager reads; never called by polling."""
+        if (request.get('platform')!='channels' or request.get('confirmed') is not True
+                or not request.get('id') or not request.get('review_key')
+                or set(request)-{'id','platform','confirmed','review_key','step_updated_at',
+                                 'published_work_id','profile_dir'}):
+            raise ValueError('请先在视频号管理页核对原成片并明确确认关联')
+        batch=request['id']
+        with self.app.BROWSER_LOCK:
+            items=self.snapshot(batch_id=batch)['batches']
+            if (not items or items[0]['profile']!=self.app.active_profile_dir()
+                    or request.get('profile_dir')!=items[0]['profile']):
+                raise ValueError('视频号工作室已变化')
+            item=items[0]
+            step=next((s for s in item['steps'] if s['platform']=='channels'),None)
+            prior=(step or {}).get('result') or {}
+            proof=prior.get('video_candidate') or {}
+            if (not step or step['state']!='submitted' or prior.get('status')!='unknown'
+                    or not receipts.channels_video(step['payload']) or not proof
+                    or request.get('step_updated_at')!=step['updated_at']
+                    or request['review_key']!=proof.get('review_key')
+                    or request.get('published_work_id')!=proof.get('published_work_id')):
+                raise ValueError('视频号候选回执已变化，请刷新后重新核实')
+            self.check_binding('channels',step['binding'])
+            with self.app.db_connection() as db:
+                attempt=db.execute('SELECT created_at FROM platform_attempts WHERE receipt=?',(step['receipt'],)).fetchone()
+            if not attempt:raise ValueError('视频号原提交时间无法核实')
+            query={**step['payload'],**receipts.prior_evidence(prior)}
+            fresh=self.publisher.read_result('channels',query,attempt[0])
+            pair=fresh.get('_video_reads')
+            if (not pair or fresh.get('status')!='unknown' or receipts.work_id(fresh)
+                    or {'publication','published_work_id','reservation_conflict','video_candidate'} & fresh.keys()):
+                raise ValueError('视频号完整作品列表或成片信息已变化，未关联。请重新读取官方结果')
+            confirmed=self._video_review(item,step,attempt[0],pair)
+            if receipts.video_review_comparison(confirmed)!=receipts.video_review_comparison(proof):
+                raise ValueError('视频号完整作品列表或成片信息已变化，未关联。请重新读取官方结果')
+            receipts.require_due(step['payload'],time.time())
+            self.check_binding('channels',step['binding'])
+            checked=pair[2]
+            result=dict(status='published',work_id=proof['work_id'],published_work_id=proof['published_work_id'],
+                        verified_slot=proof['verified_slot'],checked_at=checked,official_text=proof['official_text'],
+                        publication={**proof,'confirmed':True,'confirmed_at':time.time(),'stable_reads':4,
+                                     'confirmed_official_text':confirmed['official_text']},
+                        message='本人已核对成片，视频号正式作品与原预约已再次核实并关联')
+            if prior.get('video_reservation'):result['video_reservation']=prior['video_reservation']
+            if (self.app.active_profile_dir()!=item['profile'] or not self.set_step(batch,'channels','published',
+                    result['message'],step['receipt'],expected=step,result=result)):
+                raise ValueError('原预约或作品编号已有变化，未关联')
+            self.aggregate(batch)
+            return self.snapshot(batch_id=batch)
+
+    def _album_context(self,item,step,attempt,card):
+        """Tie a manager card to this submission, its native checks and frozen image order."""
+        from PIL import Image
+        payload=step['payload']
+        binding=step['binding']
+        files=payload['files']
+        with self.app.db_connection() as db:
+            self._check_claims(db,item,'channels')
+            saved=db.execute("""SELECT payload,binding,checks FROM platform_receipts
+                WHERE id=? AND platform='channels' AND status='submitted'""",(step['receipt'],)).fetchone()
+            attempts=db.execute("SELECT created_at FROM platform_attempts WHERE receipt=?",(step['receipt'],)).fetchall()
+        if not saved or len(attempts)!=1 or attempts[0][0]!=attempt:
+            raise ValueError('视频号缺少原始提交凭据，无法核实预约图文')
+        task,account,checks=map(json.loads,saved)
+        if (not binding.get('account_id') or not binding.get('client_id') or binding.get('profile_dir')!=item['profile']
+                or any(account.get(k)!=binding[k] for k in ('account_id','client_id','profile_dir'))
+                or any(task.get(k)!=payload.get(k) for k in ('platform','media_type','title','content','tags',
+                                                           'visibility','publish_mode','schedule_time','files'))):
+            raise ValueError('视频号预约账号、任务或素材与原回执不同')
+        slot=payload['schedule_time']
+        expected={'标题':payload['title'],'已识别话题':card['topics'],'图片数量':len(files),
+                  '北京时间':slot,'视频号定时选中日期':slot[:10],'视频号定时选中小时':slot[11:13],
+                  '视频号定时选中分钟':slot[14:16],'视频号定时面板已收起':True}
+        if (not all(c.get('ok') is True for c in checks)
+                or any([c.get('actual') for c in checks if c.get('field')==k]!=[v] for k,v in expected.items())):
+            raise ValueError('视频号预约表单或原生时分缺少一致的提交前核对记录')
+        self.check_render(item,'channels')
+        frozen=[m['sha256'] for m in item['render']['outputs']]
+        if len(card['media'])!=len(frozen) or len(set(frozen))!=len(frozen):
+            raise ValueError('视频号图文数量或图片唯一性无法核实')
+        original=[]
+        for path in files:
+            with Image.open(path) as photo:
+                original.append((Path(path).stat().st_size,*photo.size))
+        actual=[(m['size'],m['width'],m['height']) for m in card['media']]
+        if len(set(actual))!=len(actual):
+            raise ValueError('视频号图片字节数和尺寸重复，无法唯一核实图片顺序')
+        context=dict(batch_id=item['id'],receipt=step['receipt'],profile_dir=item['profile'],
+                     account_id=binding['account_id'],attempted_at=attempt,frozen_sha256=frozen)
+        if actual==original:
+            return context
+        # 官方卡片可能同时保留原文件字节数和缩放后的竖图尺寸。整组只能用同一规则，
+        # 不允许逐张择优匹配、重排、推测横图缩放或加像素容差。
+        scaled=[]
+        for size,width,height in original:
+            if max(width,height)<=2048:
+                scaled.append((size,width,height))
+            elif height>width:
+                # 官方竖图缩至 2048 时，短边直接取整数部分。
+                scaled.append((size,width*2048//height,2048))
+            else:
+                raise ValueError('视频号官方图片大小、尺寸或顺序与冻结成品不一致')
+        if actual!=scaled:
+            raise ValueError('视频号官方图片大小、尺寸或顺序与冻结成品不一致')
+        return dict(**context,dimension_rule='portrait_2048_floor',
+                    frozen_dimensions=[[w,h] for _,w,h in original])
+
+    def _confirmed_album(self,item,step,attempt,readback):
+        rows,earlier,checked,account_id=readback
+        previous=step['result']
+        reservation=previous['reservation']
+        payload=step['payload']
+        original=receipts.work_id(previous)
+        if (not original or previous.get('reservation_conflict') or previous.get('published_work_id')
+                or original!=reservation.get('work_id') or account_id!=step['binding']['account_id']
+                or previous.get('verified_slot')!=receipts.slot_epoch(payload) or checked>time.time()
+                or [r.get('id') for r in rows]!=[r.get('id') for r in earlier]):
+            raise ValueError('视频号原预约与本次回查不一致，保留预约编号')
+        final=receipts.published_album(rows,payload,reservation,attempt,checked)
+        if not final or final!=receipts.published_album(earlier,payload,reservation,attempt,checked):
+            raise ValueError('视频号发表卡片与原预约的完整图文或时间无法核实')
+        context=self._album_context(item,step,attempt,final)
+        if any(reservation.get(k)!=v for k,v in context.items()):
+            raise ValueError('视频号正式发表与原预约的账号、任务或冻结清单不一致')
+        new_id=final['published_work_id']
+        with self.app.db_connection() as db:
+            if not self._album_ids_available(db,item['id'],original,new_id):
+                raise ValueError('视频号原预约号或正式作品号已有其他回执，需人工核实')
+        return dict(status='published',work_id=original,published_work_id=new_id,checked_at=checked,
+                    verified_slot=previous['verified_slot'],publication={**final,**context,'stable_reads':2},
+                    official_text=final['official_text'],message='视频号已核实原预约与正式作品的图片顺序、全文、话题和发表分钟')
 
     def reconcile(self,batch,platform):
         item=self.snapshot(batch_id=batch)['batches']
@@ -1276,12 +1713,63 @@ class DistributionService:
                     attempt = db.execute('SELECT created_at FROM platform_attempts WHERE receipt=?',(step['receipt'],)).fetchone()
                 if not attempt or not attempt[0]:
                     raise ValueError('缺少实际提交时间，请人工到官方作品管理核对')
-                result = self.publisher.read_result(platform, {**payload, **prior}, attempt[0])
+                request={**payload,**prior}
+                if (platform=='channels' and receipts.channels_album(payload)
+                        and isinstance(previous.get('reservation'),dict) and not previous.get('reservation_conflict')):
+                    request['_reservation']=previous['reservation']
+                result = self.publisher.read_result(platform,request,attempt[0])
 
         # 即使读取器返回成功，写入前仍须核对到点和原作品号。空结果不得清掉旧凭据。
         expected_id, found_id = prior['expected_work_id'], receipts.work_id(result)
+        conflict=previous.get('reservation_conflict') or result.get('reservation_conflict')
         try:
+            candidate=result.pop('_album',None)
+            video_reads=result.pop('_video_reads',None)
+            video_reservation=result.pop('_video_reservation',None)
+            if {'published_work_id','publication','video_candidate','video_reservation'} & result.keys():
+                raise ValueError('不能直接更换原预约编号，需核对原凭据')
+            if video_reads is not None:
+                if (candidate is not None or video_reservation is not None or platform!='channels' or found_id
+                        or not expected_id or result.get('status')!='unknown' or conflict
+                        or not receipts.channels_video(payload)):
+                    raise ValueError('视频号成片候选与原预约回执不一致')
+                try:
+                    review=self._video_review(item[0],step,attempt[0],video_reads)
+                except (KeyError,TypeError,OSError):
+                    raise ValueError('视频号成片原凭据不完整，未关联') from None
+                result=dict(status='unknown',work_id=expected_id,video_candidate=review,checked_at=video_reads[2],
+                            message='找到唯一候选，请本人在视频号管理页对照成片，再单独确认关联。尚未标为已发布')
+                found_id=expected_id
+            if video_reservation is not None:
+                row,account_id=video_reservation
+                if (platform!='channels' or candidate is not None or result['status']!='scheduled'
+                        or account_id!=step['binding']['account_id'] or result['checked_at']>time.time()):
+                    raise ValueError('视频号成片原预约账号或时间不符')
+                video=receipts.video_card(row,payload,attempt[0],result['checked_at'],scheduled=True)
+                if not video or video['work_id']!=found_id or video['verified_slot']!=result.get('verified_slot'):
+                    raise ValueError('视频号成片原预约内容或时间不符')
+                try:
+                    context=self._video_context(item[0],step,attempt[0],video)
+                except (OSError,KeyError,TypeError):
+                    raise ValueError('视频号成片的原始凭据不完整，未关联') from None
+                proof={**video,**context,'checked_at':result['checked_at']}
+                old=previous.get('video_reservation')
+                if old and {**proof,'checked_at':old.get('checked_at')}!=old:
+                    conflict=True
+                    raise ValueError('视频号成片原预约卡片有冲突，请本人核对')
+                result['video_reservation']=old or proof
+            if candidate is not None:
+                if (platform!='channels' or not expected_id or found_id or result.get('status')!='unknown'
+                        or not previous.get('reservation') or conflict):
+                    raise ValueError('视频号发表关联缺少可核实的原预约凭据')
+                try:
+                    result=self._confirmed_album(item[0],step,attempt[0],candidate)
+                except (KeyError,TypeError,OSError):
+                    raise ValueError('视频号原预约图文或回执不完整，无法核实关联') from None
+                found_id=receipts.work_id(result)
             if expected_id and expected_id != found_id:
+                if not found_id and result.get('status')=='unknown' and result.get('match_issue'):
+                    raise ValueError(result['match_issue']+'，保留原编号，继续核对')
                 raise ValueError('未找到原作品 ID 对应的回执，保留原编号，继续核对')
             if result['status'] in ('published','scheduled') and not found_id:
                 raise ValueError('缺少官方作品 ID，请核对管理页')
@@ -1289,6 +1777,24 @@ class DistributionService:
                 receipts.require_due(payload, time.time())
             if expected_id and prior['verified_slot'] and prior['verified_slot'] != receipts.slot_epoch(payload):
                 raise ValueError('原作品预约与任务时间冲突，请人工核对')
+            capture=result.pop('_reservation_card',None)
+            if capture is not None:
+                row,account_id=capture
+                if (platform!='channels' or result['status']!='scheduled' or account_id!=step['binding']['account_id']
+                        or result['checked_at']>time.time() or receipts.slot_epoch(payload)<=time.time()):
+                    raise ValueError('视频号原预约账号或读取时间未通过核对')
+                card=receipts.scheduled_album_card(row,payload,attempt[0],result['checked_at'])
+                if not card or card['work_id']!=found_id or card['verified_slot']!=result.get('verified_slot'):
+                    raise ValueError('视频号预约卡片与原编号、时间或文案不一致')
+                try:
+                    proof={**card,**self._album_context(item[0],step,attempt[0],card)}
+                except (OSError,KeyError,TypeError):
+                    raise ValueError('视频号原预约清单无法核实，保留原凭据') from None
+                previous_proof=previous.get('reservation')
+                if previous_proof and {**proof,'checked_at':previous_proof.get('checked_at')}!=previous_proof:
+                    conflict=True
+                    raise ValueError('视频号同一预约号的两次图文证据冲突，需人工核对')
+                result['reservation']=previous_proof or proof
         except ValueError as exc:
             history = None
             result = {'status':'unknown', 'message':str(exc), 'checked_at':time.time()}
@@ -1296,12 +1802,25 @@ class DistributionService:
             result['work_id'] = expected_id
             result['url'] = result.get('url') or previous.get('url','')
             result['verified_slot'] = prior['verified_slot'] or result.get('verified_slot')
+            if platform=='channels' and receipts.channels_video(payload):
+                if previous.get('video_reservation'):
+                    result['video_reservation']=previous['video_reservation']
+                if conflict:result['reservation_conflict']=True
+                if previous.get('official_text') and not result.get('official_text'):
+                    result['official_text']=previous['official_text']
+            if platform=='channels' and previous.get('reservation'):
+                result['reservation']=previous['reservation']
+                if conflict:result['reservation_conflict']=True
         state = result['status']
         if state not in RECEIVED:
             state = 'unknown' if step['state']=='unknown' else 'submitted'
         if self.set_step(batch,platform,state,result.get('message',step['message']),step['receipt'],
                          expected=step,result=result,history=history):
             self.aggregate(batch)
+            if history and state in ('scheduled','published') and found_id:
+                # An interrupted click can leave a pending editor. Only clear
+                # the matching history once its official receipt is committed.
+                self.app.clear_manual_pending(history[0],item[0]['profile'])
         return self.snapshot(batch_id=batch)
 
     def schedule_check(self,batch,platform,tries=0,message=''):
@@ -1361,7 +1880,7 @@ class DistributionService:
                     if self.next_group_in()<=0:
                         with self.app.db_connection() as db:
                             # 在填写前等额度。手动批量确认后没有 plan_run，不能等到提交时才遇限频并留下待确认页。
-                            row=db.execute("""SELECT id,profile,(plan_run<>'' OR request_id LIKE 'manual-batch:%')
+                            row=db.execute("""SELECT id,profile,(plan_run<>'' OR plan_id<>'' OR request_id LIKE 'manual-batch:%')
                                 AND prepare_only=0 AND EXISTS (
                                 SELECT 1 FROM distribution_steps s WHERE s.batch_id=b.id AND platform='xhs'
                                 AND s.state IN ('queued','preparing','verified'))

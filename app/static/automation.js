@@ -20,8 +20,8 @@
       <label>最少选几张<input id="auto_min_images" type="number" min="1" max="18"/></label>
       <label>最多选几张<input id="auto_max_images" type="number" min="1" max="18"/></label>
       <label>图片组合<select id="auto_layout"><option value="original">直接发布原图组</option><option value="2x2">四宫格封面＋原图</option><option value="3x3">九宫格封面＋原图</option><option value="collage_only">只发四宫格拼图</option></select></label>
-      <label>文案来源<select id="auto_copy_mode"><option value="local">随机选择内置文案风格</option><option value="library">从我的配套文案库随机选择</option><option value="ai">根据账号画像生成 AI 文案</option><option value="manual">我自己写（生成空白草稿）</option></select></label>
-      <div class="auto-wide"><span style="font-size:12px">参与随机的文案风格</span><div id="autoStyles" class="auto-actions">${Object.entries(styles).map(([k,v])=>`<label class="auto-check"><input type="checkbox" data-auto-style="${k}"/>${v}</label>`).join("")}</div></div>
+      <label>文案来源<select id="auto_copy_mode"><option value="local">随机选择内置文案风格</option><option value="library">从我的配套文案库随机选择</option><option value="ai">使用当前账号的 AI 文案设置生成</option><option value="manual">我自己写（生成空白草稿）</option></select></label>
+      <div class="auto-wide"><span style="font-size:12px">每组从勾选的文案类型中随机选一种，AI 使用该类型的提示词和范本</span><div id="autoStyles" class="auto-actions">${Object.entries(styles).map(([k,v])=>`<label class="auto-check"><input type="checkbox" data-auto-style="${k}"/>${v}</label>`).join("")}</div></div>
       <label class="auto-check auto-wide"><input id="auto_allow_template_fallback" type="checkbox"/>AI 失败时允许使用内置模板；关闭时会暂停并提醒</label>
       <div class="auto-wide"><div class="auto-row"><span style="font-size:12px">我的配套文案库</span><button id="autoAddCopy">＋ 添加一组标题与正文</button></div><div id="autoLibrary"></div></div>
       <label>固定话题（空格或逗号分隔）<input id="auto_tags" placeholder="与文案中的话题合并，最多 10 个"/></label>
@@ -162,16 +162,21 @@
     const pending=snapshot.alerts.filter(a=>!a.acknowledged_at);const badge=document.getElementById("automationAlertBtn");badge.hidden=!pending.length;badge.textContent=`${pending.length} 项需要处理`;
     document.getElementById("autoAlerts").innerHTML=pending.length?pending.map(a=>`<div class="auto-alert"><strong>${html(a.profile_dir)}</strong> · ${html(a.created_at)}<br/>${html(a.message)}<p>已请求提醒 ${a.delivered_count} 次${a.delivery_error?` · 声音/通知失败：${html(a.delivery_error)}`:""}</p><button data-ack-alert="${a.id}">已处理，停止重复提醒</button></div>`).join(""):"<p>当前没有待处理事项。</p>";
   }
-  let runtimeReady=false;
-  function showRuntime(runtime) {
-    const label=runtime.loaded?"登录启动已生效":runtime.login_start?"已保存登录项，尚未加载":"未开启登录启动";
+  let runtimeReady=false, lastRuntime=null;
+  function showRuntime(runtime,refresh=false) {
+    const running=runtime.running===true&&Number.isInteger(runtime.supervisor_pid)&&runtime.supervisor_pid>0;
+    const label=runtime.loaded
+      ? (running?"后台监督进程 "+runtime.supervisor_pid+" 正在运行":"登录项已注册，是否已生效仍待核实")
+      : runtime.login_start?"已保存登录项，尚未加载":"未开启登录启动";
     const problem=runtime.supported?runtime.warning:"当前系统不支持 Mac 登录启动";
     document.getElementById("autoRuntimeStatus").textContent=`本机服务进程号 ${runtime.pid} · ${problem||label}`;
-    runtimeReady=!problem;
+    // 已核实归属但未运行的登录项仍可停用，其他安装或查询异常仍受保护。
+    runtimeReady=!problem||(runtime.supported===true&&runtime.login_start===true&&runtime.loaded===true&&runtime.running===false);
     for (const key of ["login_start","prevent_sleep"]) {
-      field(key).checked=!!runtime[key];
+      if(!refresh||!lastRuntime||field(key).checked===!!lastRuntime[key])field(key).checked=!!runtime[key];
       field(key).disabled=!runtimeReady;
     }
+    lastRuntime={...runtime};
     document.getElementById("autoSaveRuntime").disabled=!runtimeReady||busy;
   }
   async function loadOptions() {
@@ -187,6 +192,7 @@
     try {
       const data=await api(`/api/automation?profile_dir=${encodeURIComponent(profile)}`);if(id!==loadId||profile!==state.activeProfile||data.profile_dir!==profile)return;
       snapshot=data;await loadOptions();if(id!==loadId||profile!==state.activeProfile)return;
+      if(data.runtime&&!busy)showRuntime(data.runtime,true);
       renderCommonWindows();
       if(loadedProfile!==profile||force){fillConfig();fillNotifications();loadedProfile=profile;}
       renderStatus();renderJobs();

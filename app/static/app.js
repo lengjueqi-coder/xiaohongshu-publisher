@@ -1,4 +1,9 @@
 const MAX_NOTE_IMAGES = 18;
+const COPY_STYLE_LABELS = {
+  praise: "夸赞型", professional: "专业展示", process: "过程分享", opinion: "观点讨论",
+  story: "案例故事", painpoint: "行业痛点视角", knowledge: "行业干货分享", advantage: "自我优势",
+};
+const COPY_STYLE_KEYS = Object.keys(COPY_STYLE_LABELS);
 
 const state = {
   config: {},
@@ -6,9 +11,12 @@ const state = {
   current: null,
   style: "professional",
   generated: null,
-  styleCopies: {}, // 8 种风格预生成结果 { style: {title, content, tags} }
+  styleCopies: {}, // 本组素材已生成的文案和手改稿，按类型保留
+  copyTarget: null,
+  polishTarget: null,
   styleLoading: {},
   copyEpoch: 0,
+  styleEpoch: {},
   collageSelection: [],
   previewDebounce: null,
   excluded: new Set(), // 单张垃圾桶：本次发布排除
@@ -62,7 +70,13 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
-async function api(path, body = null) {
+// 同一账号切走再切回后，先前工作区的异步结果也已过期。
+function accountGuard() {
+  const { activeProfile, accountEpoch } = state;
+  return () => state.activeProfile === activeProfile && state.accountEpoch === accountEpoch;
+}
+
+async function api(path, body = null, { keepalive = false } = {}) {
   const options = body
     ? {
         method: "POST",
@@ -70,6 +84,7 @@ async function api(path, body = null) {
         body: JSON.stringify(body),
       }
     : {};
+  if (keepalive && options.body && new Blob([options.body]).size <= 65536) options.keepalive = true;
   const res = await fetch(path, options);
   const data = await res.json();
   if (!res.ok || data.ok === false) {
@@ -506,12 +521,23 @@ function updateChecklist() {
 }
 
 function draftSnapshot() {
+  rememberEditedCopy();
   const payload = currentPayload();
   const current = state.current || {};
   const allImages = current.selected_images || [];
+  // 草稿只保留可继续编辑的文字与模型标识，识图观察和请求内容不写入草稿。
+  const styleDrafts = {};
+  for (const style of COPY_STYLE_KEYS) {
+    const copy = state.styleCopies[style];
+    if (!copy || copy.engine === "fixed-template") continue;
+    const { title, content, engine, model, provider, provider_label, warning } = copy;
+    styleDrafts[style] = { title, content, engine, model, provider, provider_label, warning,
+      edited: !!copy._edited, ai_used: !!copy.ai_used };
+  }
   return {
-    title: payload.title,
-    content: payload.content,
+    title: $("titleInput").value,
+    content: $("contentInput").value,
+    style_drafts: styleDrafts,
     tags: payload.tags,
     mentions: payload.mentions,
     selected_local_template: payload.local_topic_template,
@@ -532,7 +558,7 @@ function draftSnapshot() {
           name: current.name || "",
           material_root: current.materialRoot || "",
           material_mode: current.materialMode || "mixed",
-          all_images: allImages,
+          all_images: [...allImages],
           excluded: [...state.excluded],
         }
       : null,
@@ -546,17 +572,23 @@ function scheduleDraftSave() {
   state.draftSaveTimer = setTimeout(() => {
     state.draftSaveTimer = null;
     if (!state.draftDirty || state.restoringAccount || state.queuePreview) return;
-    state.draftDirty = false;
     saveActiveDraft().catch(() => {});
   }, 700);
 }
 
-async function saveActiveDraft({ profile = state.activeProfile, silent = true } = {}) {
-  if (!profile || state.queuePreview) return null;
+let draftWrites = Promise.resolve();
+async function saveActiveDraft({ profile = state.activeProfile, silent = true, keepalive = false } = {}) {
+  if (!profile || profile !== state.activeProfile || state.restoringAccount || state.queuePreview) return null;
   // 工作区尚未加载完成时不要用空表单覆盖该账号已保存的草稿。
   if (!state.config || !Object.keys(state.config).length) return null;
+  clearTimeout(state.draftSaveTimer);
+  state.draftSaveTimer = null;
+  state.draftDirty = false;
   try {
-    const data = await api("/api/draft", { profile_dir: profile, draft: draftSnapshot() });
+    // 在等待前固定本次账号、素材和各类型文案，避免慢请求晚于新稿落盘。
+    const draft = draftSnapshot();
+    draftWrites = draftWrites.catch(() => {}).then(() => api("/api/draft", { profile_dir: profile, draft }, { keepalive }));
+    const data = await draftWrites;
     return data.draft || null;
   } catch (error) {
     if (!silent) log(`保存账号草稿失败：${error.message}`);
@@ -568,6 +600,7 @@ async function loadDraft(profile) {
   const requestId = ++state.draftLoadId;
   const data = await api(`/api/draft?profile_dir=${encodeURIComponent(profile)}`);
   if (requestId !== state.draftLoadId || profile !== state.activeProfile) return null;
+  if (data.profile_dir && data.profile_dir !== profile) throw new Error("草稿账号不一致，请刷新后重试。");
   return data.draft || null;
 }
 
@@ -575,7 +608,8 @@ function restoreDraft(draft) {
   if (!draft) return false;
   const folder = draft.folder;
   const tags = Array.isArray(draft.tags) ? draft.tags : [];
-  const hasContent = Boolean(draft.title || draft.content || tags.length || draft.notes);
+  const hasContent = Boolean(draft.title || draft.content || tags.length || draft.notes ||
+    COPY_STYLE_KEYS.some(style => draft.style_drafts?.[style]));
   if (folder?.path && Array.isArray(folder.all_images) && folder.all_images.length) {
     renderRecommendation(
       {
@@ -629,10 +663,21 @@ function restoreDraft(draft) {
   $("originalChk").checked = draft.original !== false;
   renderManualAlbumChips();
   renderXhsUiSettings();
-  state.style = draft.style || "professional";
-  document.querySelectorAll("[data-style]").forEach((button) => {
-    button.classList.toggle("selected", button.dataset.style === state.style);
-  });
+  setCopyStyle(draft.style);
+  for (const style of COPY_STYLE_KEYS) {
+    const copy = draft.style_drafts?.[style];
+    if (typeof copy?.title !== "string" || typeof copy.content !== "string") continue;
+    state.styleCopies[style] = { ...copy, _edited: copy.edited === true };
+  }
+  state.generated = state.styleCopies[state.style] || null;
+  if (!state.generated && draft.style_drafts) {
+    // 当前编辑框可能仍显示已失效的生成稿。保留文字，但切回时不复用旧设置的结果。
+    state.generated = { title: $("titleInput").value, content: $("contentInput").value };
+  } else {
+    // 旧版只有当前编辑框，没有类型记录，按手改稿保护。
+    rememberEditedCopy();
+  }
+  updateCopyButtons();
   if ($("mentionsInput")) {
     $("mentionsInput").value = (Array.isArray(draft.mentions) ? draft.mentions : []).join("\n");
   }
@@ -767,17 +812,21 @@ function renderRecommendation(item, opts = {}) {
   item.materialMode ||= "folder";
   item.materialRoot ||= $("rootPath").value.trim();
   leaveQueuePreview();
+  if (state.current && state.current.path !== item.path) $("notes").value = "";
   state.current = item;
   updateFixedTitlePreview();
   state.excluded = new Set();
-  invalidateCopies();
-  ["titleInput", "contentInput"].forEach(id => { $(id).value = ""; });
-  $("contentCount").textContent = "0";
-  $("copyEngine").textContent = "等待生成";
-  $("tagPreview").innerHTML = "";
-  restorePublishMemory();
-  $("modelName").value = item.model_name || "";
-  $("shootingDate").value = item.shooting_date || "";
+  if (opts.attachToDraft) {
+    // 拖入首张图片是在给现有草稿配图，保留各类型文案和表单。
+    invalidateCopies({ keepCopies: true });
+    $("contentCount").textContent = String($("contentInput").value.length);
+  } else {
+    invalidateCopies({ reset: true });
+    clearCopyEditor();
+    restorePublishMemory();
+    $("modelName").value = item.model_name || "";
+    $("shootingDate").value = item.shooting_date || "";
+  }
   $("recommendation").className = "recommend-card collapsed";
   $("recommendation").innerHTML = `
     <button id="recommendToggle" class="rc-toggle" type="button">
@@ -809,16 +858,66 @@ function renderRecommendation(item, opts = {}) {
   renderThumbStrip(selected);
   updateCoverPreview();
   updateChecklist();
-  if (opts.prefetch !== false) prefetchAllStyles();
+  if (opts.prefetch !== false && (aiCopyEnabled() || fixedTemplateEnabled())) {
+    generateCopy().catch(e => log(e.message));
+  }
 }
 
-// 推荐后自动生成全部 8 种风格文案：当前风格立即应用，其余后台静默生成
-function invalidateCopies() {
-  state.copyEpoch += 1;
-  state.styleCopies = {};
-  state.styleLoading = {};
-  const button = $("generateBtn");
-  if (button) { button.disabled = false; button.textContent = fixedTemplateEnabled() ? "套用模板" : "重新生成"; }
+function setCopyStyle(style) {
+  state.style = COPY_STYLE_KEYS.includes(style) ? style : "professional";
+  document.querySelectorAll("[data-style]").forEach(button => {
+    const selected = button.dataset.style === state.style;
+    button.classList.toggle("selected", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  });
+}
+
+// 编辑框始终属于已显示的类型。等待新类型时继续修改的旧稿也要保留。
+function rememberEditedCopy() {
+  const title = $("titleInput").value, content = $("contentInput").value;
+  const original = state.generated;
+  if (title === (original?.title || "") && content === (original?.content || "")) return;
+  const draft = { title, content, engine: "手动编辑", _edited: true };
+  state.styleCopies[state.style] = draft;
+  state.generated = draft;
+}
+
+function updateCopyButtons() {
+  document.querySelectorAll("[data-style]").forEach(button => {
+    const style = button.dataset.style;
+    const pending = !!state.styleLoading[style];
+    const copy = state.styleCopies[style];
+    button.classList.toggle("is-loading", pending);
+    button.classList.toggle("is-ready", !pending && !!copy);
+    button.setAttribute("aria-busy", String(pending));
+    button.title = pending ? "正在生成" : copy?._edited ? "已保留手改稿" : copy ? "查看已生成的文案" : "选择此类型";
+  });
+  const generate = $("generateBtn"), polish = $("polishBtn");
+  if (generate) {
+    generate.disabled = !!state.copyTarget || !!state.queuePreview;
+    generate.textContent = state.copyTarget ? "生成中…" : fixedTemplateEnabled() ? "套用模板" : "重新生成";
+  }
+  if (polish) {
+    polish.disabled = !!state.copyTarget || !!state.polishTarget || !!state.queuePreview;
+    polish.textContent = state.polishTarget ? "润色中…" : "更自然";
+  }
+}
+
+function invalidateCopies({ reset = false, styles = null, keepCopies = false } = {}) {
+  if (!reset) rememberEditedCopy();
+  const affected = reset || !styles ? COPY_STYLE_KEYS : styles;
+  if (reset || !styles) state.copyEpoch++;
+  for (const style of affected) {
+    state.styleEpoch[style] = (state.styleEpoch[style] || 0) + 1;
+    if (reset || (!keepCopies && !state.styleCopies[style]?._edited)) delete state.styleCopies[style];
+    delete state.styleLoading[style];
+    if (state.copyTarget?.style === style) state.copyTarget = null;
+    if (state.polishTarget?.style === style) state.polishTarget = null;
+  }
+  if (reset) state.generated = null;
+  else scheduleDraftSave();
+  updateCopyButtons();
+  if (affected.includes(state.style) && $("aiCopyStatus")) $("aiCopyStatus").textContent = "";
 }
 
 function aiCopyEnabled() {
@@ -845,16 +944,8 @@ function applyAiCopyMode(enabled, options = {}) {
   }
   if ($("contentInput")) {
     $("contentInput").placeholder = on
-      ? "填写正文描述，分享你的拍摄故事…\n推荐素材后 8 种风格文案会自动生成，点上方风格名切换。"
+      ? "推荐素材后只生成当前类型。切换类型可生成新文案，切回来可继续编辑。"
       : "自己填写正文，或用其他方式写好后粘贴进来…";
-  }
-  if (!on && options.clear) {
-    if ($("titleInput")) $("titleInput").value = "";
-    if ($("contentInput")) $("contentInput").value = "";
-    if ($("contentCount")) $("contentCount").textContent = "0";
-    if ($("copyEngine")) $("copyEngine").textContent = "手动填写";
-    $("titleInput")?.dispatchEvent(new Event("input", { bubbles: true }));
-    $("contentInput")?.dispatchEvent(new Event("input", { bubbles: true }));
   }
   if (!on && $("aiCopyStatus")) $("aiCopyStatus").textContent = "";
   if (typeof CustomEvent === "function") {
@@ -903,28 +994,16 @@ function applyFixedTemplate(template) {
 }
 
 async function saveFixedTemplate(patch = {}) {
+  const isCurrent = accountGuard();
   const data = await api("/api/copy/fixed", { ...fixedTemplateFields(), ...patch });
+  if (!isCurrent()) return null;
   state.config.fixed_template = data.fixed_template;
   applyFixedTemplate(data.fixed_template);
-  invalidateCopies();
+  invalidateCopies({ reset: true });
   if ($("fixedTemplateStatus")) $("fixedTemplateStatus").textContent = data.fixed_template.enabled ? "已保存，正在使用固定模板" : "已保存，已关闭固定模板";
   return data.fixed_template;
 }
 
-
-function prefetchAllStyles() {
-  if (fixedTemplateEnabled()) {
-    updateFixedTitlePreview();
-    generateCopy(state.style, { apply: true, randomize: false }).catch(e => log(e.message));
-    return;
-  }
-  if (!aiCopyEnabled()) return;
-  const selected = state.style;
-  for (const style of [selected, ...["praise", "professional", "process", "opinion", "story", "painpoint", "knowledge", "advantage"].filter(s => s !== selected)]) {
-    generateCopy(style, {apply:style === selected, randomize:false})
-      .catch(e => log(`${styleLabel(style)}生成失败：${e.message}`));
-  }
-}
 
 function renderThumbStrip(selected, forceReload = false) {
   updateImageCount(selected.filter(p => !state.excluded.has(p)).length);
@@ -961,6 +1040,7 @@ function removeImageFromList(path) {
   if (idx < 0) return;
   const wasFirst = idx === 0;
   list.splice(idx, 1);
+  invalidateCopies();
   const cell = $("thumbGrid").querySelector(`.thumb-cell[data-path="${CSS.escape(path)}"]`);
   if (cell) cell.remove(); // 只移除这一格，其他图片元素原封不动
   $("thumbGrid").querySelectorAll(".thumb-cell").forEach((el, i) => {
@@ -979,6 +1059,7 @@ function reorderImages(srcPath, targetPath) {
   if (from < 0 || to < 0 || from === to) return;
   list.splice(from, 1);
   list.splice(to, 0, srcPath);
+  invalidateCopies();
   renderThumbStrip(list);
   updateCoverPreview();
   updateChecklist();
@@ -1044,6 +1125,7 @@ function bindMaterialDropZone() {
 }
 
 async function importDroppedImages(files) {
+  const isCurrent = accountGuard();
   const accepted = files.filter((file) => /\.(jpe?g|png|webp|gif|heic|heif)$/i.test(file.name));
   const skipped = files.length - accepted.length;
   if (!accepted.length) {
@@ -1062,6 +1144,7 @@ async function importDroppedImages(files) {
       body: file,
     });
     const data = await response.json();
+    if (!isCurrent()) return;
     if (!response.ok || data.ok === false) throw new Error(data.error || `导入失败：${file.name}`);
     imported.push(data);
   }
@@ -1079,6 +1162,7 @@ function appendImportedImages(items) {
     resetMaterialSelection("已从队列快照退出，当前为新的混合素材草稿。");
   }
   if (!state.current) {
+    const hasCopy = $("titleInput").value || $("contentInput").value || Object.keys(state.styleCopies).length;
     const images = paths;
     renderRecommendation({
       name: "手动导入图片",
@@ -1095,7 +1179,7 @@ function appendImportedImages(items) {
       images,
       selected_images: images,
       materialMode: "mixed",
-    });
+    }, { attachToDraft: true, prefetch: !hasCopy });
     return;
   }
   appendImportedPaths(paths);
@@ -1118,9 +1202,10 @@ function appendImportedPaths(paths) {
 
 // ---------- 图片区操作 ----------
 
-async function ensureCandidates() {
+async function ensureCandidates(isCurrent = accountGuard()) {
   if (!state.candidates.length) {
     const data = await api("/api/scan", { root_path: $("rootPath").value.trim(), folder_order: state.folderOrder });
+    if (!isCurrent()) return;
     state.candidates = data.items;
     $("candidateCount").textContent = `${data.items.length} 个可用文件夹`;
     if (data.exhausted) log(EXHAUSTED_MATERIAL_MESSAGE);
@@ -1128,8 +1213,11 @@ async function ensureCandidates() {
 }
 
 async function changeGroup(expectedDraft = null) {
+  const isCurrent = accountGuard();
   await saveConfig();
-  await ensureCandidates();
+  if (!isCurrent()) return false;
+  await ensureCandidates(isCurrent);
+  if (!isCurrent()) return false;
   if (expectedDraft !== null && JSON.stringify(currentPayload()) !== expectedDraft) {
     log("编辑区已有新内容，已保留当前编辑。");
     return false;
@@ -1140,7 +1228,6 @@ async function changeGroup(expectedDraft = null) {
     log("所有素材组都看过了。可选择素材文件夹，或拖入单张图片。");
     return false;
   }
-  invalidateCopies(); // 换组后文案缓存失效
   renderRecommendation({ ...next, selected_images: next.images.slice(0, MAX_NOTE_IMAGES).sort() });
   state.viewedGroups.add(next.path);
   log(`已换组：${next.name}`);
@@ -1168,7 +1255,7 @@ function resetMaterialSelection(message) {
   state.current = null;
   updateFixedTitlePreview();
   state.excluded = new Set();
-  invalidateCopies();
+  invalidateCopies({ reset: true });
   renderThumbStrip([]);
   updateImageCount(0);
   $("recommendation").className = "empty recommend-empty";
@@ -1229,11 +1316,14 @@ function updateEditorPathUI() {
 }
 
 async function chooseMaterialFolder() {
+  const isCurrent = accountGuard();
   const chosen = await api("/api/choose-folder", {});
-  if (!chosen.path) return;
+  if (!isCurrent() || !chosen.path) return;
   $("rootPath").value = chosen.path;
   await saveConfig();
+  if (!isCurrent()) return;
   const data = await api("/api/scan", { root_path: chosen.path, folder_order: state.folderOrder });
+  if (!isCurrent()) return;
   state.candidates = data.items;
   state.viewedGroups.clear();
   $("candidateCount").textContent = `${data.items.length} 个可用文件夹`;
@@ -1420,6 +1510,7 @@ function updateQueuePreviewControls() {
       queuePreviewDisabledControls.delete(control);
     }
   }
+  updateCopyButtons();
 }
 
 const queuePreviewDisabledControls = new WeakMap();
@@ -1637,16 +1728,22 @@ async function publishScheduled(skipConfirm = false) {
   });
 }
 
-function resetEditorForm() {
-  ["titleInput", "contentInput", "modelName", "notes", "shootingDate"].forEach((id) => ($(id).value = ""));
+function clearCopyEditor() {
+  state.generated = null;
+  $("titleInput").value = "";
+  $("contentInput").value = "";
   $("contentCount").textContent = "0";
-  $("tagPreview").innerHTML = "";
+  $("copyEngine").textContent = "等待生成";
+}
+
+function resetEditorForm() {
+  clearCopyEditor();
+  ["modelName", "notes", "shootingDate"].forEach((id) => ($(id).value = ""));
   $("schedulePreview").value = "";
   state.scheduleSuggestion = "";
   state.collageSelection = [];
   state.selectedLocalTemplate = "";
   restorePublishMemory();
-  $("copyEngine").textContent = "等待生成";
 }
 
 function loadQueueItem(idx) {
@@ -1659,7 +1756,7 @@ function loadQueueItem(idx) {
     payload: q.payload || {},
     scheduleTime: q.schedule_time || q.payload?.schedule_time || "",
   };
-  const p = q.payload;
+  const p = state.queuePreview.payload;
   showView("publish");
   const images = p.source_images || p.images || [];
   state.current = {
@@ -1671,13 +1768,15 @@ function loadQueueItem(idx) {
   };
   state.excluded = new Set();
   syncMaterialFolderPreview();
-  state.styleCopies = {};
-  state.styleLoading = {};
-  state.copyEpoch += 1;
+  invalidateCopies({ reset: true });
+  setCopyStyle(p.style || p.copy_style);
   renderThumbStrip(images);
   $("titleInput").value = p.title || "";
   $("contentInput").value = p.content || "";
   $("contentCount").textContent = (p.content || "").length;
+  $("copyEngine").textContent = p.copy_engine || "队列文案";
+  $("notes").value = p.notes || "";
+  rememberEditedCopy();
   $("tagsInput").value = (p.tags || []).map((t) => `#${t}`).join(" ");
   $("modelName").value = p.model_name || "";
   $("shootingDate").value = p.shooting_date || "";
@@ -1750,7 +1849,7 @@ function updateTextProviderUI() {
   const pptoken = currentTextProvider() === "pptoken";
   $("pptokenSettings").hidden = !pptoken;
   $("deepseekSettings").hidden = pptoken;
-  $("modelStatus").textContent = `画像和文案将使用：${currentTextModelLabel()}`;
+  $("modelStatus").textContent = `共享默认模型（账号可在「AI 文案」单独指定文案模型）：${currentTextModelLabel()}`;
 }
 
 function renderManualAlbumChips() {
@@ -2308,6 +2407,7 @@ function savePublishPreferences(values) {
 }
 
 async function saveConfig() {
+  const isCurrent = accountGuard();
   if (state.queuePreview) leaveQueuePreview();
   const windows = scheduleWindowsFromEditor();
   const payload = {
@@ -2342,6 +2442,7 @@ async function saveConfig() {
   if ($("pptokenKey").value.trim()) payload.pptoken_api_key = $("pptokenKey").value.trim();
   if ($("apiyiKey")?.value.trim()) payload.apiyi_key = $("apiyiKey").value.trim();
   await api("/api/config", payload);
+  if (!isCurrent()) return;
   if ($("apiyiKey")) {
     if (payload.apiyi_key) $("apiyiKey").placeholder = "已保存，留空保留当前 Key";
     $("apiyiKey").value = "";
@@ -2395,9 +2496,12 @@ async function previewSchedule() {
 }
 
 async function scan() {
+  const isCurrent = accountGuard();
   await saveConfig();
+  if (!isCurrent()) return;
   log("正在扫描素材文件夹...");
   const data = await api("/api/scan", { root_path: $("rootPath").value.trim(), folder_order: state.folderOrder });
+  if (!isCurrent()) return;
   state.candidates = data.items;
   state.viewedGroups.clear();
   $("candidateCount").textContent = `${data.items.length} 个可用文件夹`;
@@ -2411,63 +2515,101 @@ async function scan() {
 }
 
 async function recommend() {
+  const isCurrent = accountGuard();
   await saveConfig();
+  if (!isCurrent()) return;
   log(`正在推荐素材（${folderOrderLabel()}）…`);
   const data = await api("/api/recommend", { root_path: $("rootPath").value.trim(), folder_order: state.folderOrder, max_images: MAX_NOTE_IMAGES });
+  if (!isCurrent()) return;
   renderRecommendation(data.item);
   state.viewedGroups.add(data.item.path);
   log(`已推荐：${data.item.name}`);
 }
 
-function copyContext() {
-  return `${state.activeProfile}|${state.current?.path || state.current?.name || ""}|${state.copyEpoch}`;
+function copyContext(style = state.style) {
+  return JSON.stringify([state.activeProfile, state.current?.path || state.current?.name, state.copyEpoch, state.styleEpoch[style]]);
 }
 
 function currentText() {
   return JSON.stringify([$("titleInput").value, $("contentInput").value, $("tagsInput").value]);
 }
 
-async function generateCopy(style = state.style, opts = { apply: true }) {
-  if (!aiCopyEnabled() && !fixedTemplateEnabled()) throw new Error("AI 文案已关闭，请先开启 AI 文案或固定模板");
-  if ($("randomStyleChk").checked && opts.apply && opts.randomize !== false) {
-    const styles = ["praise", "professional", "process", "opinion", "story", "painpoint", "knowledge", "advantage"];
-    style = styles[Math.floor(Math.random() * styles.length)];
-  }
+async function generateCopy(style = state.style, opts = {}) {
+  const fixed = fixedTemplateEnabled();
+  if (!aiCopyEnabled() && !fixed) throw new Error("AI 文案已关闭，请先开启 AI 文案或固定模板");
   if (!state.current) throw new Error("请先推荐一组素材");
-  if (opts.apply) state.style = style;
-  const useVision=fixedTemplateEnabled() ? false : document.querySelector('#xhsVision [data-vision-use]')?.checked===true;
-  if (!useVision && state.styleCopies[style]) {
-    if (opts.apply) applyCopy(style);
-    return state.styleCopies[style];
+  if (!fixed && $("randomStyleChk").checked && opts.randomize !== false && !opts.regenerate) {
+    style = COPY_STYLE_KEYS[Math.floor(Math.random() * COPY_STYLE_KEYS.length)];
   }
-  if (state.styleLoading[style]) return state.styleLoading[style];
-  const origin = copyContext();
+  if (!COPY_STYLE_KEYS.includes(style)) throw new Error("请选择有效的文案类型");
+  const apply = opts.apply !== false;
+  const regenerate = !!opts.regenerate && style === state.style;
+  if (apply) {
+    state.polishTarget = null;
+    if (!fixed) rememberEditedCopy();
+  }
+  const cached = state.styleCopies[style];
+  if (cached && !regenerate && !opts.force && !fixed) {
+    if (apply) {
+      state.copyTarget = null;
+      updateCopyButtons();
+      applyCopy(style);
+    }
+    return cached;
+  }
+
+  // 相同类型只发一次请求。用户切回时复用请求，只有最后一次选择可以填入编辑框。
+  const origin = copyContext(style);
   const before = currentText();
-  const button = $("generateBtn");
-  if (opts.apply && button) { button.disabled = true; button.textContent = "生成中…"; }
-  const pending = (async () => {
-    log(`正在调用文案引擎生成「${styleLabel(style)}」…`);
-    const data = await api(useVision?"/api/vision/generate":"/api/generate", {
-      style, profile_dir: state.activeProfile,
-      folder_name: state.current?.name || "",
-      ...(useVision?{platform:'xhs',use_vision:true,files:currentPayload().images,tags:currentPayload().tags}:{}),
-      model_name: $("modelName").value.trim(), notes: $("notes").value.trim(),
-      copy_engine: $("copyEngineSelect").value,
-      deepseek_model: currentTextProvider() === "deepseek" ? $("deepseekModel").value : "",
-      previous_title: $("titleInput").value,
-    });
-    if (copyContext() !== origin) return null;
-    state.generated = data.copy;
-    state.styleCopies[style] = {...data.copy, _style:style};
-    if (opts.apply && state.style === style && currentText() === before) applyCopy(style);
-    log(data.copy.warning || `文案已生成：${data.copy.engine} · ${styleLabel(style)}`);
-    return data.copy;
-  })();
-  state.styleLoading[style] = pending;
-  try { return await pending; }
-  finally {
+  const target = { style };
+  if (apply) {
+    state.copyTarget = target;
+    updateCopyButtons();
+  }
+  let pending = state.styleLoading[style];
+  try {
+    if (!pending) {
+      const useVision = !fixed && (opts.useVision ?? document.querySelector("#xhsVision [data-vision-use]")?.checked === true);
+      const material = useVision ? currentPayload() : null;
+      log("正在生成「" + styleLabel(style) + "」文案…");
+      pending = api(useVision ? "/api/vision/generate" : "/api/generate", {
+        style, profile_dir: state.activeProfile,
+        folder_name: state.current?.name || "",
+        ...(useVision ? { platform: "xhs", use_vision: true, files: material.images, tags: material.tags } : {}),
+        model_name: $("modelName").value.trim(), notes: $("notes").value.trim(),
+        copy_engine: $("copyEngineSelect").value,
+        deepseek_model: currentTextProvider() === "deepseek" ? $("deepseekModel").value : "",
+        ...(regenerate && !fixed ? { previous_title: $("titleInput").value } : {}),
+      });
+      state.styleLoading[style] = pending;
+      updateCopyButtons();
+    }
+    const { copy } = await pending;
+    if (copyContext(style) !== origin) return null;
+    const changed = currentText() !== before;
+    if (changed) {
+      rememberEditedCopy();
+      // 仅修改话题也会阻止回填，当前类型的缓存必须和编辑框保持一致。
+      if (style === state.style) return null;
+    }
+    // 首次生成的结果可以留待切回时使用。离开后返回的重写结果不能替换已保留的稿件。
+    if (apply && state.copyTarget !== target && (cached || regenerate)) return null;
+    if (state.styleCopies[style] === cached) {
+      state.styleCopies[style] = copy;
+      scheduleDraftSave();
+    }
+    if (!apply) return copy;
+    if (state.copyTarget !== target || changed || state.styleCopies[style] !== copy) return null;
+    applyCopy(style);
+    log(copy.warning || ("文案已生成：" + formatCopyEngine(copy) + " · " + styleLabel(style)));
+    return copy;
+  } catch (error) {
+    if (copyContext(style) !== origin || (apply && state.copyTarget !== target)) return null;
+    throw error;
+  } finally {
     if (state.styleLoading[style] === pending) delete state.styleLoading[style];
-    if (opts.apply && button && copyContext() === origin) { button.disabled = false; button.textContent = fixedTemplateEnabled() ? "套用模板" : "重新生成"; }
+    if (state.copyTarget === target) state.copyTarget = null;
+    updateCopyButtons();
   }
 }
 
@@ -2478,14 +2620,19 @@ async function generateQueueItemCopy() {
     return;
   }
   const status = $("aiCopyStatus");
+  const origin = copyContext();
   if (status) status.textContent = "正在生成 AI 文案…";
   try {
-    await generateCopy(state.style, { apply: true, randomize: false });
-    if (!aiCopyEnabled()) return;
+    const result = await generateCopy(state.style, { randomize: false, force: true });
+    if (!aiCopyEnabled() || copyContext() !== origin) return;
+    if (!result) {
+      if (status) status.textContent = "已保留当前编辑";
+      return;
+    }
     if (status) {
       status.textContent = "AI 文案已生成";
       setTimeout(() => {
-        if (status.textContent === "AI 文案已生成") status.textContent = "";
+        if (copyContext() === origin && status.textContent === "AI 文案已生成") status.textContent = "";
       }, 2500);
     }
   } catch (e) {
@@ -2499,31 +2646,37 @@ async function polishCurrentCopy() {
   const origin = copyContext();
   const before = currentText();
   const style = state.style;
-  const button = $("polishBtn");
-  button.disabled = true; button.textContent = "润色中…";
+  if (state.copyTarget) throw new Error("请等当前文案生成完成后再润色");
+  const target = { style };
+  state.polishTarget = target;
+  updateCopyButtons();
   try {
     const data = await api("/api/polish", {
       title: $("titleInput").value, content: $("contentInput").value,
       tags: $("tagsInput").value.split(/[#\s]+/).filter(Boolean),
       profile_dir:state.activeProfile,
       deepseek_model:currentTextProvider() === "deepseek" ? $("deepseekModel").value : "",
-      style:state.style,
+      style,
     });
-    if (copyContext() !== origin || currentText() !== before || state.style !== style) {
+    if (state.polishTarget !== target || copyContext() !== origin) return;
+    if (currentText() !== before || state.style !== style) {
       log("当前内容或账号已变化，已保留你的编辑；本次润色未覆盖。"); return;
     }
-    state.styleCopies[state.style] = {...data.copy, _style:state.style};
-    $("titleInput").value = data.copy.title;
-    $("contentInput").value = data.copy.content;
-    $("contentCount").textContent = data.copy.content.length;
-    $("copyEngine").textContent = formatCopyEngine(data.copy);
-    updateChecklist();
+    state.styleCopies[style] = data.copy;
+    applyCopy(style);
     log("已润色当前标题和正文；话题保持原样。");
-  } finally { button.disabled = false; button.textContent = "更自然"; }
+  } catch (error) {
+    if (state.polishTarget === target && copyContext() === origin) throw error;
+  } finally {
+    if (state.polishTarget === target) {
+      state.polishTarget = null;
+      updateCopyButtons();
+    }
+  }
 }
 
 function styleLabel(style) {
-  return { praise: "夸赞型", professional: "专业展示", process: "过程分享", opinion: "观点讨论", story: "案例故事", painpoint: "行业痛点视角", knowledge: "行业干货分享", advantage: "自我优势" }[style] || style;
+  return COPY_STYLE_LABELS[style] || style;
 }
 
 function applyCopy(style) {
@@ -2541,23 +2694,26 @@ function applyCopy(style) {
   if (tp) {
     tp.innerHTML = tagsFromInput().slice(0, 12).map((t) => `<span class="tag-chip">#${escapeHtml(t)}</span>`).join("");
   }
-  state.style = style;
-  document.querySelectorAll("[data-style]").forEach((b) => {
-    b.classList.toggle("selected", b.dataset.style === style);
-  });
+  state.generated = copy;
+  setCopyStyle(style);
   updateChecklist();
 }
 
 async function selectStyle(style) {
-  const old = state.styleCopies[state.style];
-  if (old) Object.assign(old, {title: $("titleInput").value, content: $("contentInput").value});
-  if (state.styleCopies[style]) {
-    applyCopy(style);
+  if (!state.current) {
+    if (style === state.style) return;
+    rememberEditedCopy();
+    if (state.styleCopies[style]) {
+      applyCopy(style);
+    } else {
+      setCopyStyle(style);
+      clearCopyEditor();
+      updateChecklist();
+    }
+    updateCopyButtons();
     return;
   }
-  const before = currentText();
-  await generateCopy(style, {apply:true, randomize:false});
-  if (state.style === style && currentText() === before && state.styleCopies[style]) applyCopy(style);
+  return generateCopy(style, { randomize: false });
 }
 
 async function checkLogin() {
@@ -2738,7 +2894,7 @@ function samplesToEditor(samples) {
 
 function updateSamplesStatus(count) {
   $("samplesStatus").textContent = count
-    ? `已保存 ${count} 条，生成文案时会一起发送`
+    ? `已保存 ${count} 条通用范本，仅当所选类型没有专属范本时使用`
     : "尚未保存风格样本";
 }
 
@@ -2749,6 +2905,7 @@ async function saveSamples() {
   try {
     const data = await api("/api/profile/samples", {profile_dir: origin, samples: samplesFromEditor()});
     if (state.activeProfile !== origin) return;
+    invalidateCopies();
     state.profileSamples.set(origin, data.samples || []);
     samplesToEditor(data.samples);
     updateSamplesStatus((data.samples || []).length);
@@ -2806,6 +2963,7 @@ async function saveProfile() {
   state.profileSamples.set(origin, Array.isArray(data.samples) ? data.samples : []);
   if (JSON.stringify(profileFields()) === JSON.stringify(fields) && state.activeProfile === origin) state.profileDrafts.delete(origin);
   if (state.activeProfile === origin) {
+    invalidateCopies();
     displayProfile();
     state.config.schedule_windows = Array.isArray(data.schedule_windows) ? data.schedule_windows : windows;
     state.config.default_schedule_window = data.default_schedule_window || state.config.default_schedule_window || "";
@@ -2833,6 +2991,7 @@ async function generateProfile() {
     // Persist the selected provider/model/key before the backend reads it for profile analysis.
     await saveConfig();
     const saved = await api("/api/profile/save", {profile_dir:origin, ...fields});
+    if (state.activeProfile === origin) invalidateCopies();
     state.profilePrompts.set(origin, saved.prompts || {});
     state.profileSamples.set(origin, Array.isArray(saved.samples) ? saved.samples : []);
     const data = await api("/api/profile", {
@@ -2842,6 +3001,7 @@ async function generateProfile() {
     });
     if (data.profile_dir !== origin) throw new Error("账号画像归属不一致，请重新加载");
     state.profiles.set(origin, data.profile);
+    if (state.activeProfile === origin) invalidateCopies();
     if (JSON.stringify(state.profileDrafts.get(origin)) === JSON.stringify(fields)) state.profileDrafts.delete(origin);
     const modelLabel = profileModelLabel(data.profile || {});
     const completeness = data.profile?.source_completeness || {};
@@ -3540,6 +3700,7 @@ async function confirmCollage() {
   });
 
   // 插入为第一张（封面）
+  invalidateCopies();
   state.current.selected_images = [saved.path, ...state.current.selected_images.filter((p) => p !== saved.path)];
   renderThumbStrip(state.current.selected_images);
   switchRightTab("cover");
@@ -3550,32 +3711,36 @@ async function confirmCollage() {
 
 // ---------- 视图切换 / 导航 ----------
 
-function showView(name) {
+const WORKSPACE_VIEWS = ["publish", "records", "settings", "profile", "automation", "copySettings", "hot"];
+
+function showView(name, hostingQueue = false) {
   if (window.platformWorkspace?.active && name === "publish") { window.platformWorkspace.show(); return; }
   if (window.platformWorkspace?.active && name === "records") { window.platformWorkspace.history(); return; }
   if (window.platformWorkspace?.active) {
     if (window.platformWorkspace.busy) return;
     window.platformWorkspace.select("xhs");
   }
-  $("appShell").classList.toggle("automation-view", name === "automation");
-  ["publish", "records", "settings", "profile", "automation", "hot"].forEach((v) => {
+  $("appShell").classList.toggle("automation-view", name === "automation" || name === "copySettings");
+  WORKSPACE_VIEWS.forEach((v) => {
     const el = $(`page${v[0].toUpperCase()}${v.slice(1)}`);
     if (el) el.style.display = v === name ? "" : "none";
   });
   $("bottomBar").hidden = name !== "publish" || state.publishScope === "host";
-  document.querySelectorAll("[data-nav]").forEach((el) => {
-    el.classList.toggle("active", el.dataset.nav === name);
-    if (el.dataset.nav === name) el.setAttribute("aria-current", "page");
+  document.querySelectorAll("[data-nav], #openHostingQueue").forEach((el) => {
+    const selected = hostingQueue ? el.id === "openHostingQueue" : el.dataset.nav === name;
+    el.classList.toggle("active", selected);
+    if (selected) el.setAttribute("aria-current", "page");
     else el.removeAttribute("aria-current");
   });
   const main = document.querySelector(".main-area");
   if (main) main.scrollTop = 0;
   if (name === "automation") window.loadAutomation?.();
+  if (name === "copySettings" && !state.restoringAccount) window.copySettings?.open();
   if (name === "settings") window.distributionUI?.load();
 }
 
 function handleNav(target) {
-  if (["publish", "settings", "records", "profile", "automation", "hot"].includes(target)) {
+  if (WORKSPACE_VIEWS.includes(target)) {
     showView(target);
     if (target === "hot" && !$("hotKeyword").value) useProfileHotKeyword();
   } else if (target === "follow") {
@@ -3930,8 +4095,9 @@ function setPublishScope(scope) {
 }
 
 async function chooseBatchFolder() {
+  const isCurrent = accountGuard();
   const chosen = await api("/api/choose-folder", {});
-  if (!chosen.path) return;
+  if (!isCurrent() || !chosen.path) return;
   state.batchRootPath = chosen.path;
   $("rootPath").value = chosen.path;
   if ($("batchFolderPath")) {
@@ -3939,6 +4105,7 @@ async function chooseBatchFolder() {
     $("batchFolderPath").title = chosen.path;
   }
   await saveConfig();
+  if (!isCurrent()) return;
   syncBatchFolderPreview();
   log(`批量发布素材文件夹已选择：${chosen.path}`);
 }
@@ -3983,6 +4150,10 @@ async function performPublishAction(skipConfirm = false) {
 }
 
 function bindEvents() {
+  // 快速刷新时，尽量在离开页面前提交仍在等待自动保存的修改。
+  window.addEventListener("pagehide", () => {
+    if (state.draftDirty) saveActiveDraft({ keepalive: true }).catch(() => {});
+  });
   // 左栏导航（图标栏 + 侧栏统一委托）
   document.querySelectorAll("[data-nav]").forEach((el) => {
     el.addEventListener("click", (e) => {
@@ -4113,17 +4284,27 @@ function bindEvents() {
   // 文案：AI 生成 + 风格切换
   $("aiCopyChk")?.addEventListener("change", () => {
     const enabled = $("aiCopyChk").checked;
-    applyAiCopyMode(enabled, { persist: !state.queuePreview, clear: !enabled });
+    if (!enabled) invalidateCopies({ keepCopies: true });
+    applyAiCopyMode(enabled, { persist: !state.queuePreview });
     if (enabled && state.queuePreview) {
       generateQueueItemCopy().catch((e) => log(e.message));
     }
   });
-  $("generateBtn")?.addEventListener("click", () => { delete state.styleCopies[state.style]; generateCopy(state.style, {apply:true, randomize:false}).catch((e) => log(e.message)); });
+  $("generateBtn")?.addEventListener("click", () => {
+    generateCopy(state.style, { regenerate: true, randomize: false }).catch(e => log(e.message));
+  });
+  // 识图控件由分发模块在工作台初始化之后插入。
+  document.addEventListener("change", event => {
+    if (event.target.matches?.("#xhsVision [data-vision-use]")) invalidateCopies();
+  });
   $("fixedTemplateChk")?.addEventListener("change", () => {
     const enabled = $("fixedTemplateChk").checked;
-    saveFixedTemplate({ enabled })
-      .then(() => {
-        if (enabled && state.current) generateCopy(state.style, { apply: true, randomize: false }).catch((e) => log(e.message));
+    const material = state.current;
+    return saveFixedTemplate({ enabled })
+      .then(template => {
+        if (template?.enabled && material && material === state.current) {
+          generateCopy(state.style, { apply: true, randomize: false }).catch((e) => log(e.message));
+        }
       })
       .catch((e) => {
         if ($("fixedTemplateChk")) $("fixedTemplateChk").checked = fixedTemplateEnabled();
@@ -4136,8 +4317,11 @@ function bindEvents() {
     $(id)?.addEventListener("input", updateFixedTitlePreview);
   });
   $("polishBtn")?.addEventListener("click", () => polishCurrentCopy().catch((e) => log(e.message)));
-  ["notes", "modelName", "copyEngineSelect", "deepseekModel", "pptokenModel", "textProvider"].forEach((id) => {
-    $(id)?.addEventListener("change", invalidateCopies);
+  ["notes", "modelName"].forEach(id => {
+    $(id)?.addEventListener("input", () => invalidateCopies());
+  });
+  ["copyEngineSelect", "deepseekModel", "pptokenModel", "textProvider", "textBaseUrl"].forEach((id) => {
+    $(id)?.addEventListener("change", () => invalidateCopies());
   });
   $("textProvider").addEventListener("change", updateTextProviderUI);
   document.querySelectorAll("[data-style]").forEach((btn) => {
@@ -4439,7 +4623,7 @@ function bindEvents() {
   // 表单变更刷新清单
   [
     "titleInput", "contentInput", "tagsInput", "defaultAlbum", "defaultLocation",
-    "shootingDate", "scheduleWindow", "publishMode",
+    "shootingDate", "scheduleWindow", "publishMode", "notes",
     "copyEngineSelect", "deepseekModel", "modelName",
   ].forEach((id) => {
     $(id).addEventListener("input", updateChecklist);
@@ -4551,6 +4735,8 @@ function renderCurrentAccount() {
 }
 
 function resetAccountWorkspaceUi() {
+  window.distributionUI?.resetAccount?.();
+  window.copySettings?.reset();
   state.config = {};
   state.localTopicTemplates = [];
   state.manualAlbums = [];
@@ -4562,9 +4748,8 @@ function resetAccountWorkspaceUi() {
   state.queue = [];
   state.queueEnabled = false;
   state.manualPublish = null;
-  state.styleCopies = {};
-  state.styleLoading = {};
-  state.copyEpoch += 1;
+  setCopyStyle("professional");
+  applyAiCopyMode(state.aiCopyDefault, { persist: false });
   state.coverResult = null;
   state.scheduleSuggestion = "";
   state.collageSelection = [];
@@ -4599,7 +4784,7 @@ function resetAccountWorkspaceUi() {
   $("publishScopeHost")?.classList.remove("active");
   if ($("planBar")) $("planBar").hidden = true;
   if ($("hostPanel")) $("hostPanel").hidden = true;
-  if ($("bottomBar")) $("bottomBar").hidden = false;
+  if ($("bottomBar")) $("bottomBar").hidden = $("pagePublish").style.display === "none";
   if ($("imagePanel")) $("imagePanel").style.display = "";
   if ($("mediaTabVideo")) $("mediaTabVideo").disabled = false;
   $("dailyLimit").value = "3";
@@ -4651,7 +4836,10 @@ async function loadAccountWorkspace(profile, force = false) {
   } catch (error) {
     if (epoch === state.accountEpoch) log(`加载账号工作区失败：${error.message}`);
   } finally {
-    if (epoch === state.accountEpoch) state.restoringAccount = false;
+    if (epoch === state.accountEpoch) {
+      state.restoringAccount = false;
+      if (!$("pagePublish").inert && $("pageCopySettings")?.style.display === "") window.copySettings?.open();
+    }
   }
 }
 
@@ -5053,6 +5241,7 @@ async function saveCover(data, target) {
     });
     if (coverTargetIsCurrent(target)) {
       state.current.selected_images.unshift(result.path);
+      invalidateCopies();
       updateImageCount(state.current.selected_images.filter((path) => !state.excluded.has(path)).length);
       renderThumbStrip(state.current.selected_images);
       updateCoverPreview(result.path);

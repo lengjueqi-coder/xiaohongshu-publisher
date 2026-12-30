@@ -2,18 +2,38 @@
 
 .dist-actions label,.vision-controls label{display:inline-flex;flex-direction:row;align-items:center;gap:6px}.dist-actions input[type=checkbox],.vision-controls input[type=checkbox]{width:auto;margin:0}.dist-marks{font-size:12px!important;color:#175cd3!important;background:#eff8ff;border-radius:6px;padding:6px 8px}
 
-/* 每日计划列表和当前计划 */
+/* 托管队列和当前任务 */
+/* 窄屏或收起侧栏时左侧分隔条会隐藏，主区仍需使用第三列。 */
+.app-shell.automation-view > .main-area{grid-column:3}
 #distPlanFields{padding:0;margin:0;min-width:0;border:0}
 #distPlanManager{font-size:13px;color:#475467;padding:16px 0;border-block:1px solid #eaecf0;margin:0 0 18px}
 .dist-plan-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px}
 .dist-plan-heading h3{margin:0;color:#252830;font-size:15px}
-#distPlanList{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:10px}
-#pageAutomation #distPlanList button{display:grid;gap:6px;padding:13px;text-align:left;color:#475467;overflow-wrap:anywhere}
+#hostQueueSummary{font-size:13px;line-height:1.6;color:#475467;border-bottom:1px solid var(--line,#eaecf0);padding-bottom:12px}
+#hostQueueSummary p{margin-top:8px;font-size:12px;color:#667085}
+#hostQueueSummary button{background:#fff;border:1px solid #dfe3e8;border-radius:8px;font-size:12px;cursor:pointer}
+#distPlanTotal,#hostQueueSummary [role=status]{line-height:1.7;font-variant-numeric:tabular-nums;color:#344054}
+#distPlanList,.host-queue-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:10px}
+#pageAutomation #distPlanList button,#hostQueueSummary button{display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:5px;padding:12px;text-align:left;color:#475467;overflow-wrap:anywhere;line-height:1.5}
+#pageAutomation #distPlanList button:hover,#hostQueueSummary button:hover{border-color:#fc9aaa;background:#fff8f9}
+#distPlanList button:focus-visible,#hostQueueSummary button:focus-visible{outline:2px solid var(--accent,#ff2442);outline-offset:2px}
 #pageAutomation #distPlanList button[aria-pressed=true]{background:#fff6f7;border-color:var(--accent,#ff2442);box-shadow:inset 0 0 0 1px var(--accent,#ff2442)}
-#distPlanList strong{font-size:14px;color:#252b35}
-#distPlanList span{display:flex;justify-content:space-between;gap:10px;align-items:center}
-#distPlanList b{color:#475467;background:#f2f4f7;border-radius:12px;padding:4px 8px;white-space:nowrap;font-weight:500}
-#distPlanList b.running{color:#067647;background:#eaf7ef}
+.dist-plan-title strong{min-width:0;font-size:14px;color:#252b35}
+.dist-plan-title{display:flex;justify-content:space-between;gap:10px;align-items:center}
+.dist-plan-schedule{font-variant-numeric:tabular-nums;font-weight:600;color:#344054}
+.dist-plan-root{color:#667085;white-space:normal}
+.dist-empty-queue{padding:15px;background:#f8f9fb;border:1px dashed #dfe3e8;border-radius:8px}
+#pageAutomation #distQueueFull{color:#805800;background:#fff9ef;padding:8px 12px;border-radius:8px}
+.dist-keyword{display:grid;gap:7px;min-width:0}
+#pageAutomation .dist-keyword .dist-exact{flex-direction:row;align-items:center;cursor:pointer}
+#pageAutomation .dist-exact input{margin:0;accent-color:var(--accent,#ff2442)}
+#distKeywordHint{color:#667085;font-size:12px;line-height:1.5}
+.vision-controls select{border:1px solid #d9dde5;border-radius:7px;padding:6px;background:#fff;max-width:100%}
+.vision-controls label:has(select){flex-wrap:wrap;min-width:0}
+.dist-plan-title b{color:#475467;background:#f2f4f7;border-radius:12px;padding:4px 8px;white-space:nowrap;font-weight:500}
+.dist-plan-title b.running{color:#067647;background:#eaf7ef}
+.dist-plan-title b.waiting{color:#805800;background:#fff4dc}
+#pageAutomation #distAiHint{margin:0;padding:10px 12px;border-radius:8px;background:#f3f6fc;color:#475467}
 #distArchived{margin-top:12px;line-height:1.8;overflow-wrap:anywhere}
 #distArchived summary{cursor:pointer}
 #distArchived ul{margin:4px 0;padding-left:20px}
@@ -35,6 +55,13 @@
 .dist-video a{display:grid;gap:6px;max-width:165px;overflow-wrap:anywhere}
 .dist-video img{width:138px;height:184px;max-width:100%;border-radius:8px;object-fit:contain;background:#f3f4f7}
 .dist-record .dist-video video{height:184px}
+#distRebook{box-sizing:border-box;width:min(420px,94vw);padding:24px;border:1px solid #e1e4ea;border-radius:14px;color:#252830}
+#distRebook::backdrop{background:#18233280}
+#distRebook h2{font-size:19px;margin:0 0 12px}
+#distRebook p,#distRebook label{font-size:14px;line-height:1.65}
+#distRebook label{display:grid;gap:6px;font-weight:600}
+#distRebook input{border:1px solid #cdd2de;border-radius:8px;padding:10px 12px;font-size:17px;min-width:0}
+#distRebook .dist-actions{justify-content:flex-end;margin-bottom:0}
 .video-cover-panel,.right-panel.show-video > :not(.video-cover-panel){display:none!important}
 .right-panel.show-video > .video-cover-panel{display:grid!important;gap:14px;padding:22px;line-height:1.55;overflow-wrap:anywhere;color:#51565f}
 .video-cover-panel h2{font-size:17px;color:#23262b}

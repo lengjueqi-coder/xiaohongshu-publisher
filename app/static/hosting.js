@@ -3,8 +3,28 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   let snap = null;
+  let account = null;
   let loading = false;
   let loadSeq = 0;
+  const sameAccount = (owner = account) => !!owner && owner === account &&
+    owner.profile === state.activeProfile && owner.epoch === state.accountEpoch;
+
+  function showSinglePlan(visible) {
+    $("hostPanel")?.querySelectorAll(".host-status-card, .host-grid, .host-actions, #hostFolderPreview")
+      .forEach(el => { el.hidden = !visible; });
+  }
+
+  window.resetHost = function () {
+    account = { profile: state.activeProfile, epoch: state.accountEpoch };
+    ++loadSeq;
+    loading = false;
+    snap = null;
+    showSinglePlan(false);
+    $("host_root_path").value = "";
+    $("host_fixed_window").replaceChildren();
+    $("hostMigration").hidden = true;
+    feedback("");
+  };
 
   function feedback(msg) {
     const el = $("hostFeedback");
@@ -91,7 +111,7 @@
     const wins = Array.isArray(snap.common_windows) ? snap.common_windows : [];
     const sel = $("host_fixed_window");
     if (sel) {
-      const cur = sel.value || c.fixed_window || "";
+      const cur = c.fixed_window || "";
       sel.innerHTML = wins.length
         ? wins.map((w) => `<option value="${escapeHtml(w)}">${escapeHtml(w)}</option>`).join("")
         : '<option value="">未设置常用时间段</option>';
@@ -104,26 +124,31 @@
   window.loadHost = async function (force = false) {
     const panel = $("hostPanel");
     if (!panel || panel.hidden) return;
-    if (loading) return;
+    // 仅在打开面板时主动刷新队列，后台刷新沿用自动发布页的轮询。
+    const queue = force ? window.distributionUI?.load() : null;
+    if (!sameAccount()) window.resetHost();
+    if (loading) return queue;
     loading = true;
     const seq = ++loadSeq;
-    const profile = state.activeProfile;
+    const owner = account, profile = owner.profile;
     try {
       const data = await api(`/api/automation?profile_dir=${encodeURIComponent(profile)}`);
-      if (seq !== loadSeq || profile !== state.activeProfile || data.profile_dir !== profile) return;
+      if (seq !== loadSeq || !sameAccount(owner)) return;
+      if (data.profile_dir !== profile) throw Error("单计划与当前账号不符，请重新读取。");
       const refreshForm = force || snap?.profile_dir !== profile;
       snap = data;
-      if (refreshForm) fill();
+      if (refreshForm) { fill(); showSinglePlan(true); feedback(""); }
       else renderStatus();
     } catch (e) {
-      log(`自动托管读取失败：${e.message}`);
+      if (seq === loadSeq && sameAccount(owner)) feedback(`小红书单计划读取失败：${e.message}`);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
+      await queue;
     }
   };
 
   function readConfig() {
-    if (!snap) throw new Error("计划尚未加载，请稍候重试");
+    if (!snap || !sameAccount() || state.restoringAccount) throw new Error("计划尚未加载，请稍候重试");
     const c = { ...snap.plan.config };
     const val = (id) => ($(id)?.value ?? "").trim();
     const num = (id) => Number($(id)?.value);
@@ -152,12 +177,19 @@
   }
 
   async function run(path, body = {}) {
-    const profile = state.activeProfile;
+    if (!snap || !sameAccount() || state.restoringAccount) return false;
+    const owner = account, profile = owner.profile;
     try {
       const data = await api(path, { ...body, profile_dir: profile });
-      if (profile === state.activeProfile) { snap = data; fill(); }
+      if (!sameAccount(owner)) return false;
+      if (data.profile_dir !== profile) throw Error("单计划与当前账号不符，请重新读取。");
+      ++loadSeq;
+      loading = false;
+      snap = data;
+      fill();
       return true;
     } catch (e) {
+      if (!sameAccount(owner)) return false;
       feedback(e.message);
       window.alert(e.message);
       return false;
@@ -170,11 +202,13 @@
     $("host_root_path")?.addEventListener("input", () => window.syncHostFolderPreview?.());
 
     $("hostChooseRoot")?.addEventListener("click", async () => {
+      const owner = account;
       try {
         const d = await api("/api/choose-folder", {});
+        if (!sameAccount(owner)) return;
         if (d.path) $("host_root_path").value = d.path;
         window.syncHostFolderPreview?.();
-      } catch (e) { feedback(e.message); window.alert(e.message); }
+      } catch (e) { if (sameAccount(owner)) { feedback(e.message); window.alert(e.message); } }
     });
 
     $("hostSave")?.addEventListener("click", async () => {
@@ -184,8 +218,9 @@
     });
 
     $("hostEnable")?.addEventListener("click", async () => {
+      const owner = account;
       try {
-        if (!(await run("/api/automation/save", { config: readConfig() }))) return;
+        if (!(await run("/api/automation/save", { config: readConfig() })) || !sameAccount(owner)) return;
         if ($("host_mode")?.value === "automatic") {
           const ok = window.confirm(
             `启用「${snap.plan.config.account_name || "当前账号"}」的全自动托管？\n后续符合规则的任务会自动提交，当前可见范围：${$("host_visibility")?.value || ""}`

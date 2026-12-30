@@ -8,6 +8,93 @@ async function officialPage(p) {
   const text=e=>clean(e?.innerText ?? e?.textContent);
   const one=(xs,name)=>{if(xs.length!==1)throw Error(name+'：官方控件'+(xs.length?'不唯一':'未找到'));return xs[0];};
   const vis=s=>all(s).filter(visible);
+  // Channels photo posts use a structured description. Do not copy the
+  // original object (it also contains signed URLs and unrelated metadata).
+  function channelsVideo(post){
+    const d=post.desc, m=d?.media?.[0], title=d?.shortTitle;
+    if(post.objectType!==0||d?.mediaType!==4||m?.mediaType!==4||typeof post.objectId!=='string'||
+       !Array.isArray(d.media)||d.media.length!==1||!Array.isArray(title)||title.length!==1||
+       typeof title[0]?.shortTitle!=='string'||typeof d.description!=='string'||
+       ![m.width,m.height,m.videoPlayLen,post.createTime].every(n=>Number.isSafeInteger(n)&&n>0)||
+       ('effectiveTime' in post&&!Number.isSafeInteger(post.effectiveTime)))return;
+    return {short_title:title[0].shortTitle,caption:d.description,width:m.width,height:m.height,
+      length:m.videoPlayLen,visible_type:post.visibleType,effective_time:post.effectiveTime??null};
+  }
+  function channelsAlbum(post){
+    const d=post.desc,rich=d?.finderNewlifeDesc;
+    if(post.objectType!==7||d?.mediaType!==2||typeof post.objectId!=='string'||
+       !Array.isArray(d.media)||d.media.length<3||d.media.length>18||
+       typeof d.description!=='string'||typeof rich?.richTextTitle!=='string'||
+       typeof rich.richTextJson!=='string'||('effectiveTime' in post&&!Number.isSafeInteger(post.effectiveTime)))return;
+    let lines;
+    try{lines=JSON.parse(rich.richTextJson);}catch{return;}
+    if(!Array.isArray(lines)||lines[0]?.insert!==rich.richTextTitle||
+       lines[1]?.insert!=='\n'||lines[1]?.attributes?.header!==1)return;
+    let full='';
+    const topics=[],positions=[];
+    for(const part of lines){
+      if(typeof part?.insert!=='string')return;
+      const topic=part.attributes?.topic_ref;
+      if(topic!==undefined){
+        if(topic!==part.insert||!/^#[^#\s]+$/.test(topic))return;
+        topics.push(topic);positions.push(full.length);
+      }
+      full+=part.insert;
+    }
+    if(full!==d.description)return;
+    const rawCaption=full.trimEnd();
+    const prefix=rawCaption.slice(0,positions[0]??rawCaption.length);
+    if((topics.length&&!prefix.endsWith(' '))||/(?:^|\s)#[^\s]+/.test(prefix))return;
+    // Only normalize the platform's separators between native topic nodes.
+    // Keep the title, paragraph breaks and all spacing before the first topic.
+    for(let i=0;i<topics.length;i++){
+      const end=positions[i]+topics[i].length;
+      if(i===topics.length-1){
+        if(end!==rawCaption.length)return;
+      }else{
+        const gap=rawCaption.slice(end,positions[i+1]);
+        if(gap!==' '&&gap!=='  ')return;
+      }
+    }
+    const caption=prefix+topics.join(' ');
+    const media=[];
+    for(const m of d.media){
+      if(m?.mediaType!==2||typeof m.md5sum!=='string'||!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(m.md5sum)||
+         !/^[1-9]\d*$/.test(m.fileSize)||![m.width,m.height,Number(m.fileSize)].every(n=>Number.isSafeInteger(n)&&n>0))return;
+      media.push({uuid:m.md5sum,width:m.width,height:m.height,size:Number(m.fileSize)});
+    }
+    return {title:rich.richTextTitle,caption,topics,media,visible_type:post.visibleType,
+            effective_time:'effectiveTime' in post?post.effectiveTime:null};
+  }
+  function scheduledRow(row,checkboxOnly=false){
+    const selector='input[type=radio],input[type=checkbox]';
+    const labels=['立即发布','定时发布'].map(name=>one(radio(name),name));
+    const inputs=labels.map(label=>one(all(selector,label),'抖音发布时间选项'));
+    if(all(selector,row).length!==2||inputs[0].type!==inputs[1].type)return false;
+    return inputs.every((input,i)=>{
+      const label=labels[i],expected=i===1;
+      if(label.parentElement!==row||input.disabled||input.indeterminate||input.checked!==expected)return false;
+      const marked=label.getAttribute('data-checked');
+      if(input.type==='radio')return !checkboxOnly&&(marked===null||marked===String(expected));
+      // React 初始 checked 属性可能仍指向立即发布。只读实时属性和同一标签的状态。
+      return input.type==='checkbox'&&input.parentElement===label&&input.className.startsWith('radio-native-')&&
+        input.value===String(i)&&marked===String(expected);
+    });
+  }
+  function douyinCalendarOpen(){
+    // Semi 的常驻时间输入框也可能带 semi-datepicker。仅排除明确的
+    // 单输入框外壳；展开标识、独立浮层、滚轮或未知结构都阻止提交。
+    if(vis('.semi-datepicker-day,.semi-datepicker-navigation,.semi-datepicker-switch-time,.semi-datepicker-footer,.semi-scrolllist-item-wheel,.semi-datepicker-panel').length)return true;
+    const roots=vis('.semi-datepicker');
+    if(!roots.length)return false;
+    const field=fieldElement('schedule_time');
+    if(!field||roots.length!==1)return true;
+    const box=roots[0];
+    return !box.contains(field)||box.querySelectorAll('input').length!==1||
+      box.matches('[aria-expanded="true"],[role="dialog"]')||
+      !!box.querySelector('[aria-expanded="true"],[role="dialog"],[role="grid"],table')||
+      document.activeElement===field||!!text(box);
+  }
   const chLabels={location:'位置',collection:'添加到合集',activity:'活动',music:'音乐',declaration:'视频标注',link:'链接'};
   function fieldElement(field) {
     if (field==='title') return vis('input[placeholder*="作品标题"],input[placeholder*="填写标题"]').at(0);
@@ -52,6 +139,32 @@ async function officialPage(p) {
       if (field==='music' && text(e)==='选择背景音乐') return '不添加音乐';
     }
     return text(e);
+  }
+  function channelsSchedule(){
+    // The readonly outer input may show the requested minute even while the
+    // native selected item (which the publisher submits) is still "00".
+    if(p.platform!=='channels'||location.origin!=='https://channels.weixin.qq.com'||
+       !['/platform/post/create','/platform/post/finderNewLifeCreate'].includes(location.pathname))return null;
+    const outer=fieldElement('schedule_time');
+    const picker=outer?.closest('.weui-desktop-picker__date-time');
+    if(!picker)return null;
+    // The native lists remain mounted after blur. Read only the unique
+    // selected items inside this field, including when its popup is closed.
+    const unique=s=>{
+      const items=all(s,picker);
+      return items.length===1?items[0]:null;
+    };
+    const selected=s=>clean(unique(s)?.textContent);
+    const inner=unique('.weui-desktop-picker__time input[placeholder="请选择时间"]');
+    const labels=all('.weui-desktop-picker__panel__label',picker).map(el=>parseInt(el.textContent,10));
+    const day=selected('table.weui-desktop-picker__table a.weui-desktop-picker__selected:not(.weui-desktop-picker__faded)');
+    const hour=selected('.weui-desktop-picker__time__hour > li.weui-desktop-picker__selected');
+    const minute=selected('.weui-desktop-picker__time__minute > li.weui-desktop-picker__selected');
+    if(!inner||labels.length!==2||!labels.every(Number.isInteger)||!/^\d{1,2}$/.test(day)||
+       !/^(?:[01]\d|2[0-3])$/.test(hour)||!/^[0-5]\d$/.test(minute))return null;
+    const date=[labels[0],String(labels[1]).padStart(2,'0'),day.padStart(2,'0')].join('-');
+    return {outer:outer.value,inner:inner.value,date,hour,minute,
+            closed:!all('.weui-desktop-picker__dd',picker).some(visible)};
   }
   function radio(value) {return vis('label').filter(e=>text(e)===value&&e.querySelector('input[type=radio],input[type=checkbox]'));}
   function coverState() {
@@ -189,7 +302,9 @@ async function officialPage(p) {
       } else e.click();
       return true;
     }
-    case 'exists':return vis(p.selector).length>0;
+    case 'exists':
+      if(p.platform==='douyin'&&p.selector==='.semi-datepicker')return douyinCalendarOpen();
+      return vis(p.selector).length>0;
     case 'cover_state':return coverState();
     case 'cover_editor_ready':return !!coverEditor();
     case 'cover_upload_ready':return coverUploadReady();
@@ -207,6 +322,7 @@ async function officialPage(p) {
       entry.click();
       return true;
     }
+    case 'channels_schedule':return channelsSchedule();
     case 'calendar_month': {const es=vis('.weui-desktop-picker__panel__label');return es.slice(0,2).map(e=>parseInt(text(e),10));}
     case 'wheel_selected': {
       const wheel=one(vis('.semi-scrolllist-item-wheel.undefined-list-'+p.name),'时间滚轮');
@@ -231,6 +347,143 @@ async function officialPage(p) {
       outer.dispatchEvent(new Event('scroll',{bubbles:true}));
       return outer.scrollTop;
     }
+    case 'finish_channels_declaration_exit': {
+      const path={image:'/platform/post/finderNewLifeCreate',video:'/platform/post/create'}[p.media_type];
+      if(p.platform!=='channels'||!document.hidden||location.origin!=='https://channels.weixin.qq.com'||
+         !path||location.pathname!==path)throw Error('视频号后台发布页不匹配，未操作声明');
+      const menus=vis('.mark-tag-options');
+      if(!menus.length)return false;
+      const panel=one(menus,'视频号声明下拉框');
+      if(!p.value||readField('declaration')!==p.value||!fieldElement('declaration')?.contains(panel)||
+         text(one(all('.mark-tag-option.is-selected',panel).filter(visible),'视频号已选声明'))!==p.value)
+        throw Error('视频号声明读回不一致，未操作下拉框');
+      if(!panel.matches('.mark-tag-options.zoom-in-top-leave-active')||getComputedStyle(panel).opacity!=='0')
+        throw Error('视频号声明下拉框尚未退出，请先核对');
+      // The selected item has a separate animation. Leave it and all other
+      // controls untouched. Only this panel's own exit transition may finish.
+      const exits=panel.getAnimations();
+      if(!exits.length||!exits.every(a=>a.effect?.target===panel&&a.playState==='running'&&
+         ['opacity','transform'].includes(a.transitionProperty)))throw Error('视频号声明退出动画无法确认，未操作');
+      for(const exit of exits)exit.finish();
+      return true;
+    }
+    case 'douyin_video_calendar': {
+      // 只读原视频工作页。透明的上传成功提示仅允许请求一帧，不作为上传或发布成功的凭据。
+      const after=p.document!=null;
+      const panels=vis('.semi-popover-wrapper-show'),box=panels[0];
+      const stalled=document.timeline?.currentTime===0&&box?.matches('.semi-animated.semi-semi-tooltip-bounceIn')&&
+        getComputedStyle(box).opacity==='0';
+      if(p.platform!=='douyin'||document.visibilityState!=='hidden'||location.origin!=='https://creator.douyin.com'||
+         location.pathname!=='/creator-micro/content/post/video'||(after&&p.document!==performance.timeOrigin)||
+         vis('iframe[src*=captcha],[class*=captcha],.verify-dialog,[role=alert],[role=dialog],.semi-modal-content,.semi-form-field-error-message').length)
+        return false;
+      const notices=vis('.semi-toast'),messages=vis('.semi-toast-content');
+      if(notices.length||messages.length){
+        if((!stalled&&!after)||notices.length!==1||messages.length!==1)return false;
+        const notice=notices[0],content=messages[0];
+        if(!notice.matches('.semi-toast.semi-toast-success')||!notice.contains(content)||
+           getComputedStyle(notice).opacity!=='0'||text(notice)!==text(content)||
+           !/^极速上传成功，上传时间[0-9]{1,3}秒$/.test(text(content)))return false;
+      }
+      if(!after&&!stalled)return null;
+      const field=fieldElement('schedule_time');
+      const row=field?.closest('div[class^="row-"]');
+      if(!row||!field.matches('input.semi-input[placeholder="日期和时间"]')||field.disabled||
+         !/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(p.slot)||field.value!==p.slot||!scheduledRow(row,true))return false;
+      if(after&&(notices.length||!(document.timeline?.currentTime>0)))return 'waiting';
+      if(after&&!panels.length&&!douyinCalendarOpen())return performance.timeOrigin;
+      if(panels.length!==1||box.contains(field))return false;
+      const inside=s=>all(s,box).filter(visible);
+      const dates=inside('.semi-datepicker-switch-date'),times=inside('.semi-datepicker-switch-time');
+      if(inside('.semi-datepicker').length!==1||dates.length!==1||times.length!==1||
+          text(dates[0])+' '+text(times[0])!==p.slot)return false;
+      if(after&&getComputedStyle(box).opacity!=='1')return 'waiting';
+      return performance.timeOrigin;
+    }
+    case 'blur_douyin_calendar': {
+      // Semi listens for an outside press. A synthetic click alone leaves the
+      // time input focused. Never move the pointer, issue click, or edit a value.
+      const field=fieldElement('schedule_time');
+      const panel=one(vis('.semi-popover-wrapper-show'),'抖音日期浮层');
+      const inside=s=>one(all(s,panel).filter(visible),'抖音日期浮层时间');
+      const heading=()=>one(vis('span[class^="title-content-"]').filter(e=>text(e)==='发布时间'),'抖音发布时间标题');
+      const title=heading();
+      const row=field?.closest('div[class^="row-"]');
+      const titleShape=()=>{
+        const children=title.parentElement.children;
+        if(children.length===1)return true;
+        if(p.media_type!=='video'||children.length!==2||children[0]!==title)return false;
+        const icon=children[1],svg=icon.children[0];
+        return icon.matches('span[class^="icon-"]')&&!text(icon)&&icon.children.length===1&&
+          svg.matches('svg[width="14"][height="14"][viewBox="0 0 14 14"]')&&
+          svg.children.length===1&&svg.children[0].matches('path');
+      };
+      const guard=(point)=>{
+        if(p.platform!=='douyin'||!document.hidden||document.visibilityState!=='hidden'||
+           location.origin!=='https://creator.douyin.com'||!['image','video'].includes(p.media_type)||
+           location.pathname!=='/creator-micro/content/post/'+p.media_type||
+           !(p.document>0)||performance.timeOrigin!==p.document||!(document.timeline?.currentTime>0)||
+           vis('iframe[src*=captcha],[class*=captcha],.verify-dialog,[role=alert],[role=dialog],.semi-modal-content,.semi-toast,.semi-toast-content,.semi-form-field-error-message').length)
+          throw Error('抖音日期页面变化或有提示，未提交');
+        if(!row||!field?.matches('input.semi-input[placeholder="日期和时间"]')||fieldElement('schedule_time')!==field||
+           field.disabled||!/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(p.slot)||field.value!==p.slot||
+           !scheduledRow(row))
+          throw Error('抖音定时状态或北京时间不一致，未提交');
+        if(heading()!==title||!title.parentElement?.matches('div[class^="title-"]')||
+           !titleShape()||title.children.length||title.isContentEditable||
+           title.onclick||title.onmousedown||title.onmouseup||
+           title.closest('a,button,input,textarea,select,label,[role=button],[role=link],[role=radio],[role=checkbox],[role=switch],[onclick],[tabindex],[contenteditable=true],.semi-popover-wrapper')||
+           getComputedStyle(title).cursor==='pointer'||getComputedStyle(title).opacity!=='1'||panel.contains(title))
+          throw Error('无法确认抖音发布时间静态标题，未提交');
+        const b=title.getBoundingClientRect(),x=(b.left+b.right)/2,y=(b.top+b.bottom)/2;
+        if(b.width<=0||b.height<=0||x<0||y<0||x>=innerWidth||y>=innerHeight||
+           (point&&(x!==point.clientX||y!==point.clientY))||document.elementFromPoint(x,y)!==title)
+          throw Error('抖音发布时间标题被遮挡，未提交');
+        return {clientX:x,clientY:y};
+      };
+      const point=guard();
+      inside('.semi-datepicker');
+      if(document.activeElement!==field||panel.contains(field)||!panel.matches('.semi-animated.semi-semi-tooltip-bounceIn')||
+         getComputedStyle(panel).opacity!=='1'||panel.getAnimations().some(a=>a.playState!=='finished')||
+         text(inside('.semi-datepicker-switch-date'))+' '+text(inside('.semi-datepicker-switch-time'))!==p.slot)
+        throw Error('抖音日历或焦点与任务时间不一致，未提交');
+      const press=(name,buttons)=>title.dispatchEvent(new MouseEvent(name,
+        {view:window,bubbles:true,cancelable:true,composed:true,button:0,buttons,...point}));
+      press('mousedown',1);
+      guard(point);
+      if(document.activeElement===field)HTMLElement.prototype.blur.call(field);
+      guard(point);
+      if(document.activeElement&&document.activeElement!==document.body)
+        throw Error('抖音定时输入未失焦或焦点已变化，未提交');
+      press('mouseup',0);
+      guard(point);
+      return document.activeElement!==field;
+    }
+    case 'finish_douyin_calendar_exit': {
+      // Background tabs can freeze the vendor's already-started exit transition.
+      // Finish only that animation. Its owner must remove the actual panel.
+      if(p.platform!=='douyin'||!document.hidden||location.origin!=='https://creator.douyin.com'||
+         !['image','video'].includes(p.media_type)||location.pathname!=='/creator-micro/content/post/'+p.media_type||
+         !p.slot||readField('schedule_time')!==p.slot)throw Error('抖音原发布页或北京时间不一致');
+      const wrappers=vis('.semi-popover-wrapper-show').filter(el=>all('.semi-datepicker',el).some(visible));
+      if(!wrappers.length)return false;
+      const wrapper=one(wrappers,'抖音日期浮层');
+      if(!wrapper.classList.contains('semi-semi-tooltip-zoomOut'))return false;
+      const animations=wrapper.getAnimations().filter(a=>a.animationName==='semi-tooltip-zoomOut'&&a.effect?.target===wrapper);
+      const exit=one(animations,'抖音日期浮层退出动画');
+      if(exit.playState!=='running')throw Error('日期浮层未正常退出，未操作其他控件');
+      exit.finish();
+      return true;
+    }
+    case 'close_douyin_calendar': {
+      if(p.platform!=='douyin')throw Error('平台不匹配');
+      // Kept as a read-only compatibility check for Page.schedule(). The
+      // Python submit boundary owns the single Escape and validated trigger
+      // click, followed by readback of the exact scheduled minute.
+      return !douyinCalendarOpen();
+    }
+    case 'submit_douyin':
+    case 'form_control':
     case 'point': {
       const e=findTarget(); if(!e)throw Error('控件未找到');
       if(e.disabled||e.getAttribute('aria-disabled')==='true'||/btn_disabled|option-disabled/.test(e.className))throw Error('官方控件不可用：'+text(e));
@@ -241,12 +494,47 @@ async function officialPage(p) {
       const x=(left+right)/2,y=(top+bottom)/2;
       const hit=root.elementFromPoint?.(x,y);
       if(!hit||!e.contains(hit))throw Error('官方控件被其他界面遮挡，请先处理官方页面再重新核对');
+      if(p.action==='point'&&p.platform==='channels'&&p.button==='发表'&&p.schedule_time!==undefined){
+        const n=channelsSchedule();
+        const path={image:'/platform/post/finderNewLifeCreate',video:'/platform/post/create'}[p.media_type];
+        if(!document.hidden||!n||location.pathname!==path||!n.closed||n.outer!==p.schedule_time||
+           n.inner!==n.hour+':'+n.minute||n.date+' '+n.inner!==p.schedule_time||
+           radio('定时').length!==1||radio('不定时').length!==1||
+           !radio('定时')[0].querySelector('input').checked||radio('不定时')[0].querySelector('input').checked)
+          throw Error('视频号定时时间或原生选中项已变化，未点击发表');
+      }
+      if(p.action==='submit_douyin'){
+        if(p.platform!=='douyin'||p.button!=='发布'||e.tagName!=='BUTTON'||text(e)!=='发布'||
+           location.origin!=='https://creator.douyin.com'||!location.pathname.startsWith('/creator-micro/content/post')||
+           !document.hidden||douyinCalendarOpen()||vis('.semi-modal-content,[role=dialog],.verify-dialog,[class*=captcha],iframe[src*=captcha]').length)
+          throw Error('抖音后台发布页面或遮挡状态已变化，未操作发布按钮');
+        e.click();
+        return true;
+      }
+      if(p.action==='form_control'){
+        const dialogButton=p.dialog && ['确定','取消'].includes(p.button) && e.closest('[role=dialog],.semi-modal-content,.weui-desktop-dialog');
+        if(!['channels','douyin'].includes(p.platform)||(p.button&&!dialogButton)||(!p.radio&&/^(发表|发布|定时发表|定时发布)$/.test(text(e))))throw Error('此操作仅用于官方表单');
+        if(e.matches('input,textarea'))e.focus();
+        const trigger=p.field==='declaration'?e.querySelector('.select-display'):
+          p.field==='location'?e.querySelector('.location-name'):
+          p.field==='music'?e.querySelector('.music-name,.display-text'):null;
+        const control=trigger||e;
+        if(p.platform==='douyin' && p.field==='declaration'){
+          control.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,cancelable:true}));
+          control.dispatchEvent(new MouseEvent('mouseup',{bubbles:true,cancelable:true}));
+        }
+        control.click();
+        return true;
+      }
       return {x,y};
     }
     case 'text':inputValue(p.selector?one(vis(p.selector),p.selector):fieldElement(p.field),p.value);return true;
     case 'focus_editor': {
-      const e=editor();e.focus();
-      if(p.clear){const selection=window.getSelection();const range=document.createRange();range.selectNodeContents(e);selection.removeAllRanges();selection.addRange(range);}
+      const e=editor();
+      e.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+      e.focus({preventScroll:true});
+      if(root.activeElement!==e&&!e.contains(root.activeElement))throw Error('正文框未获得输入焦点，已停止以免改动其他字段');
+      if(p.clear){const selection=root.getSelection?.()||window.getSelection();const range=e.ownerDocument.createRange();range.selectNodeContents(e);selection.removeAllRanges();selection.addRange(range);}
       return true;
     }
     case 'blur_editor':editor().blur();return true;
@@ -272,12 +560,16 @@ async function officialPage(p) {
       const radios=vis('label').filter(e=>e.querySelector('input[type=radio]:checked,input[type=checkbox]:checked')).map(text);
       const fields={}; for(const key of ['title','short_title','schedule_time','location','collection','declaration','activity','music','hotspot'])fields[key]=readField(key);
       const ed=vis('[contenteditable]').find(e=>e.getAttribute('contenteditable')!=='false');
+      if(p.platform==='channels'&&radios.includes('定时'))fields.schedule_native=channelsSchedule();
       fields.declaration_detail=text(root.querySelector('.mark-tag-summary'));
       fields.content=ed?clean(ed.innerText):null;
       if(ed&&p.platform==='douyin'&&ed.querySelector('[data-mention=activity]'))fields.content=all('.ace-line',ed).map(line=>{const copy=line.cloneNode(true);copy.querySelectorAll('[data-mention=activity]').forEach(e=>e.remove());return clean(copy.textContent);}).join('\n');
       fields.tags=ed?all('[data-mention="#"],[data-type=topic],a',ed).map(text):[];
       const images=p.platform==='douyin'?vis('div[draggable=true][class*="img-"]'):vis('.thumb-item');
       let video=vis('video').at(0);
+      // 创作者中心首页的教学和推荐视频不是本地上传，不能据此判为草稿。
+      if(p.platform==='douyin'&&location.pathname==='/creator-micro/home'&&!ed&&!images.length&&
+         !vis('input[type=file]').length&&!fields.title&&!fields.short_title) video=null;
       if(!video&&p.platform==='douyin'&&/重新上传/.test(text(body))){
         // 抖音改版后视频预览不再渲染 <video>，只剩官方“重新上传”和封面预览图。
         const bg=vis('[class*=preview-cover-bg],[class*=preview-container] img,[class*=uploaderWrapper] img')
@@ -301,7 +593,9 @@ async function officialPage(p) {
         const images=vis('input[type=file][accept*="image"]'),videos=vis('input[type=file][accept*="video"]');
         return images.length&&!videos.length?'image':'video';
       };
-      return {url:location.origin+location.pathname,media_type:kind(),ready:!!ed,account,fields,radios,image_count:images.length,media,media_ready,video:video?{src:video.currentSrc||video.src,preview:!!video.preview,duration:Number.isFinite(video.duration)?video.duration:null}:null,errors,risky,buttons,has_private:vis('label').some(e=>text(e)==='仅自己可见'),cover:coverState(),summary:text(body).slice(0,8500)};
+      const calendar=p.platform==='douyin'&&document.hidden&&radios.includes('定时发布')
+        ? {calendar_document:performance.timeOrigin} : {};
+      return {...calendar,url:location.origin+location.pathname,media_type:kind(),ready:!!ed,account,fields,radios,image_count:images.length,media,media_ready,video:video?{src:video.currentSrc||video.src,preview:!!video.preview,duration:Number.isFinite(video.duration)?video.duration:null}:null,errors,risky,buttons,has_private:vis('label').some(e=>text(e)==='仅自己可见'),cover:coverState(),summary:text(body).slice(0,8500)};
     }
     case 'management': {
       // 抖音作品管理改版后卡片类名是 creator-work-card-*，老选择器匹配不到任何作品，
@@ -309,6 +603,17 @@ async function officialPage(p) {
       const selector=p.platform==='channels'?'.post-feed-item,.feed-item,.feed-card':'[class*=creator-work-card],[class^=video-card-content-],[class*=video-card-v2],[class*=content-item],[class*=content-card]';
       const raw=vis(selector);
       const cards=raw.filter(e=>!raw.some(other=>other!==e&&other.contains(e)));
+      let albumTotal, videoTotal;
+      if(p.platform==='channels'&&p.capture_video){
+        const body=root.querySelector('body')||root.body||root;
+        const counts=text(body).split('\n').map(line=>line.trim().match(/^视频[ \t]*[(（]([1-9]\d*)[)）]$/)).filter(Boolean);
+        if(counts.length===1)videoTotal=Number(counts[0][1]);
+      }
+      if(p.platform==='channels'&&p.capture_album){
+        const body=root.querySelector('body')||root.body||root;
+        const counts=[...text(body).matchAll(/^图文[ \t]*[(（]([1-9]\d*)[)）]$/gm)];
+        if(counts.length===1)albumTotal=Number(counts[0][1]);
+      }
       return cards.map(e=>{
         let post=e.__vue__?.$props?.post||{};
         if(p.platform==='douyin'){
@@ -324,7 +629,10 @@ async function officialPage(p) {
         if(p.platform==='douyin'&&post.share_url){
           try{const share=new URL(post.share_url);if(share.protocol==='https:'&&/\/(?:video|share\/(?:video|note))\/\d+\/?$/.test(share.pathname))url=share.origin+share.pathname;}catch{}
         }
-        const description=clean(post.desc)||text(e.querySelector('.post-desc,.feed-desc,[class^=info-desc-]'));
+        // 视频号图文卡片的 desc 可能为结构对象。不能把 "[object Object]"
+        // 当成用户正文，只有官方确实展示的文字才参与标题和预约分钟核对。
+        const description=(typeof post.desc==='string'?clean(post.desc):'')||
+          text(e.querySelector('.post-desc,.feed-desc,[class^=info-desc-]'));
         const statusNodes=all('[class^=info-status-],.post-status,.feed-status,[class*=visibility],[class*=permission]',e).filter(visible);
         let status=Array.from(new Set(statusNodes.map(text))).join('\n');
         if(!status&&p.platform==='douyin')status=text(e.querySelector('[class^=info-status-]'));
@@ -333,7 +641,25 @@ async function officialPage(p) {
           status=text(e);
           for(const part of new Set([title,description].filter(Boolean).sort((a,b)=>b.length-a.length)))status=status.replace(part,'\n');
         }
-        return {title,description,text:text(e),id:String(post.objectId||post.aweme_id||e.getAttribute('data-id')||''),created_at:Number(post.createTime||post.create_time||0),native_status:p.platform==='channels'?post.status:undefined,status_text:status.trim(),status_source,url};
+        const id=String(post.objectId||post.aweme_id||e.getAttribute('data-id')||'');
+        let native_visibility;
+        if(p.platform==='douyin'&&post.status&&typeof post.status==='object'){
+          // Export only permission indicators from this work. An incomplete
+          // or contradictory record must not look like a legacy label-only card.
+          const flags=post.status;
+          if(['is_private','self_see','private_status'].some(k=>k in flags)){
+            const {is_private,self_see,private_status}=flags;
+            const sameWork=id&&id===String(post.aweme_id)&&
+              (!('aweme_id' in flags)||String(flags.aweme_id)===id);
+            native_visibility=sameWork&&typeof is_private==='boolean'&&typeof self_see==='boolean'&&
+              Number.isSafeInteger(private_status)?{is_private,self_see,private_status}:null;
+          }
+        }
+        const album=p.platform==='channels'&&p.capture_album?channelsAlbum(post):undefined;
+        const channels_video=p.platform==='channels'&&p.capture_video?channelsVideo(post):undefined;
+        return {title,description,text:text(e),id,album,album_total:post.objectId===id?albumTotal:undefined,
+          channels_video,video_total:post.objectId===id?videoTotal:undefined,
+          native_visibility,created_at:Number(post.createTime||post.create_time||0),native_status:p.platform==='channels'?post.status:undefined,status_text:status.trim(),status_source,url};
       });
     }
     case 'select_editor': {
@@ -362,7 +688,17 @@ async function officialPage(p) {
         if(result.status_code != null && Number(result.status_code)!==0) throw Error('无法核对抖音账号，请在官方页面确认登录和权限');
         const stringId=stable(user.uid_str), numericId=stable(user.uid);
         if(stringId && numericId && stringId!==numericId) return {account_id:'',conflict:true};
-        return {account_id:stringId||numericId, account:clean(user.nick_name||user.nickname)};
+        let id=stringId||numericId;
+        // 部分创作者中心账号只返回不透明的用户标识。只在 UID 字段均缺失时使用其摘要，
+        // 不保存原值，不以展示号或昵称兜底，也不将旧绑定静默转换为新账号。
+        if(!id && user.uid == null && user.uid_str == null &&
+           typeof user.secret_id==='string' && /^[A-Za-z0-9._=-]{12,256}$/.test(user.secret_id) &&
+           user.secret_id!==user.unique_id && !/^0+$/.test(user.secret_id)){
+          const data=new TextEncoder().encode('douyin:creator:profile:'+user.secret_id);
+          const digest=await crypto.subtle.digest('SHA-256',data);
+          id='dy_'+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
+        }
+        return {account_id:id, account:clean(user.nick_name||user.nickname)};
       }
       const finder=window._store?.userStore?.finder;
       return {account_id:stable(finder?.finderUsername),account:clean(finder?.nickname)};

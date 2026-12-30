@@ -15,6 +15,49 @@ sys.path.insert(0, str(server.XHS_SKILL_DIR / "scripts"))
 from xhs import publish as form
 
 
+class PublishInputTests(unittest.TestCase):
+    def test_published_text_keeps_typing_delay_without_typos(self):
+        for label, value in (("title", "原文标题"), ("content", "第一行\n第二行"), ("tag:摄影", "#摄影")):
+            with self.subTest(label=label), patch.object(form, "_pace", return_value={
+                "typing_delay_ms": 123, "typo_rate": 0.3
+            }):
+                page = Mock()
+                form._human_type(page, value, ".field", label)
+                page.human_type.assert_called_once_with(
+                    value, selector=".field", delay_ms=123, typo_rate=0.0, label=label)
+
+    def test_background_topic_waits_for_new_native_node_without_reclick(self):
+        page = Mock()
+        page.evaluate.side_effect = [None, {"before": ["原有"]}, ["原有"], ["原有", "摄影"]]
+        with patch.object(form.time, "sleep"), patch.object(form, "_topic_action", wraps=form._topic_action) as action:
+            form._input_single_tag(page, ".ql-editor", "摄影")
+        page.human_type.assert_called_once()
+        self.assertEqual(page.human_type.call_args.kwargs["typo_rate"], 0.0)
+        page.human_click.assert_not_called()
+        self.assertEqual([call.kwargs.get("read_only", False) for call in action.call_args_list],
+                         [False, False, True, True])
+
+    def test_background_topic_refuses_plain_text_wrong_node_and_reordering(self):
+        for names in (["原有"], ["原有", "摄影师"], ["摄影", "原有"]):
+            with self.subTest(names=names), patch.object(form.time, "sleep"), \
+                    patch.object(form.time, "monotonic", side_effect=range(20)):
+                page = Mock()
+                page.evaluate.side_effect = [{"before": ["原有"]}] + [names] * 5
+                with self.assertRaisesRegex(form.PublishError, "原生话题"):
+                    form._input_single_tag(page, ".ql-editor", "摄影")
+                page.human_click.assert_not_called()
+                page.human_type.assert_called_once()
+
+    def test_no_exact_topic_does_not_fall_back_to_plain_text(self):
+        page = Mock()
+        page.evaluate.return_value = None
+        with patch.object(form.time, "sleep"), patch.object(form.time, "monotonic", side_effect=range(20)):
+            with self.assertRaisesRegex(form.PublishError, "唯一精确联想"):
+                form._input_single_tag(page, ".ql-editor", "摄影")
+        page.human_click.assert_not_called()
+        page.human_type.assert_called_once()
+
+
 class PreviewCopyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

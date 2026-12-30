@@ -31,6 +31,7 @@ class XHSDistributionTests(unittest.TestCase):
         fixture.write_text("""<!doctype html><meta charset="utf-8">
             <input id="initial" type="file" class="upload-input" accept="image/*">
             <style>.content-hide{display:none}</style>
+            <div class="post-time-wrapper"><label class="d-switch" aria-checked="false"><input type="checkbox">定时发布</label></div>
             <div role="combobox"><span class="select-placeholder">选择合集</span></div>
             <div class="tiptap ProseMirror" contenteditable="true"><p>第一段正文</p><p>第二段正文</p>
               <p><a class="tiptap-topic" data-topic="摄影">#摄影<span class="content-hide">[话题]#</span></a>&nbsp;</p>
@@ -56,6 +57,7 @@ class XHSDistributionTests(unittest.TestCase):
         self.assertEqual((result['first'],result['gallery'],result['missing']),('initial','gallery',''))
         official={**result['official'],'original':False,'visibility':'公开可见'}
         native_draft={'content':'第一段正文\n第二段正文','original':False,'tags':['摄影'],'album':''}
+        self.assertIs(official['schedule_on'], False)
         validate_state(official,native_draft)
         self.assertEqual(official['topics'],['摄影'])
         with self.assertRaisesRegex(ValueError,'正文'):
@@ -228,6 +230,233 @@ class XHSDistributionTests(unittest.TestCase):
                        {'album':'','location':'摄影'}, {'album':None}]:
             with self.subTest(change=change),self.assertRaises(ValueError):
                 validate_state({**state,**change},draft)
+
+
+class XHSScheduledImageTab(unittest.TestCase):
+    """Exercise the real submit guard in Node, without a browser or account."""
+    DOM = r"""
+const state=JSON.parse(require('fs').readFileSync(0,'utf8'))
+global.window=global
+global.location=new URL(state.form.url)
+global.__xhsAssistantPreviewIds=new Map(state.ids.map((id,i)=>[String(i),id]))
+global.getComputedStyle=()=>({display:'block',visibility:'visible',opacity:'1'})
+const host={getAttribute:key=>key==='submit-text'?'定时发布':'false'}
+const dialog={getBoundingClientRect:()=>({width:100,height:50}),innerText:state.prompt}
+const videos=(state.players||[]).map(v=>({...v,getBoundingClientRect:()=>({width:v.width,height:v.height})}))
+global.document={timeline:{currentTime:state.timeline},querySelectorAll:s=>s==='video'?videos:
+ s==='xhs-publish-btn'?[host]:s.includes('.d-modal-wrapper')&&state.prompt?[dialog]:[]}
+process.stdout.write(JSON.stringify(Function('formData','surfaceData','return ('+state.js+')')(state.form,state.surface)))
+"""
+
+    def setUp(self):
+        import publish_checks
+        scripts=Path(__file__).parent/'vendor/xiaohongshu-skills/scripts'
+        self.enterContext(patch.object(sys,'path',[str(scripts),*sys.path]))
+        import xhs.publish as publish
+        self.enterContext(patch.object(publish_checks,'FORM_STATE','formData'))
+        self.enterContext(patch.object(publish,'_PUBLISH_SURFACE','surfaceData'))
+        self.enterContext(patch.object(publish,'_CAPTCHA_JS','({visible:false})'))
+        self.page=Mock()
+        self.enterContext(patch.object(publish_checks,'page_for',return_value=self.page))
+        self.enterContext(patch.object(platform_xhs,'_submission_binding',return_value='bridge'))
+        self.enterContext(patch.object(platform_xhs.publish_guard,'ensure_allowed'))
+        self.enterContext(patch.object(platform_xhs.time,'sleep'))
+        self.app=Mock()
+        self.payload=dict(title='测试',content='原稿',media_type='image',images=['1','2'],tags=['摄影'],
+            publish_mode='scheduled',schedule_time='2030-12-31 13:00',visibility='公开可见',original=False,
+            profile_dir='test',expected_client='bridge',expected_user_id='user',work_tab_id=8)
+        self.refs=['88eae4a5-2370-4233-be40-467b98230df3','8bc51144-638d-4fcc-ba56-d601833373c8']
+        self.effective={**self.payload,'native_image_refs':self.refs}
+        self.actual=dict(url='https://creator.xiaohongshu.com/publish/publish?from=tab_switch',
+            title='测试',content='原稿 #摄影',topics=['摄影'],image_count=2,native_image_refs=self.refs,
+            schedule=self.payload['schedule_time'],schedule_on=True,visibility='公开可见',original=False,
+            submit_ready=True,alerts=[],risky=False,source_dialog=False)
+        surface=dict(hidden=True,publish_document=123.25,issue='',button='可见',menu=False,permission_exit=False,
+            success=False,success_title=False,permission='公开可见')
+        self.state=dict(timeline=0,form=self.actual.copy(),surface=surface,ids=self.refs,prompt='')
+        self.page.evaluate.side_effect=self.read
+        self.page.screenshot_element.side_effect=self.frame
+        self.after=lambda:None
+        self.filled=dict(self.payload,schedule_time='2030-12-31T13:00')
+
+    def read(self,js):
+        result=subprocess.run(['node','-e',self.DOM],input=json.dumps(dict(self.state,js=js)),
+                              capture_output=True,text=True,timeout=8,check=True)
+        return json.loads(result.stdout)
+
+    def frame(self,selector):
+        self.state['timeline']=222.5
+        self.after()
+        return b'discard'
+
+    def check(self,attempt=None,*,status='verified',actions='[]'):
+        row=(None,None,None,status,platform_xhs.time.time(),attempt,actions)
+        platform_xhs._check_scheduled_render(self.app,self.payload,
+            dict(history_id=6,verification_payload=self.effective,payload=self.filled),
+            dict(profile_dir='test',user_id='user'),'bridge',self.effective,self.actual,row)
+        self.app.click_publish.assert_not_called()
+
+    def test_verified_image_tab_switch_one_frame(self):
+        self.check()
+        self.page.screenshot_element.assert_called_once_with('xhs-publish-btn')
+        self.assertEqual(self.page.evaluate.call_count,2)
+
+    def test_native_datetime_separator_on_both_routes(self):
+        self.effective['schedule_time']='2030-12-31T13:00'
+        for switch in ('&from=tab_switch',''):
+            with self.subTest(switch=switch):
+                self.actual['url']='https://creator.xiaohongshu.com/publish/publish?source=fixture'+switch
+                self.state['form']=self.actual.copy()
+                self.state['timeline']=0
+                self.page.screenshot_element.reset_mock()
+                self.check()
+                self.page.screenshot_element.assert_called_once()
+
+    def test_task_times_accept_only_the_same_complete_minute(self):
+        for switch in ('&from=tab_switch',''):
+            self.actual['url']='https://creator.xiaohongshu.com/publish/publish?source=fixture'+switch
+            self.state['form']=self.actual.copy()
+            for value in ('2030-12-31T13:01','2030-12-30T13:00','2030-12-31T13:00:01',
+                          '2030-12-31T13:00:00','2030-12-31T13:00Z','2030-12-31T13:00 ',
+                          '2030-02-31T13:00','2030-12-31T13:00+08:00',None):
+                for target in (self.payload,self.effective,self.filled):
+                    with self.subTest(switch=switch,value=value),patch.dict(target,schedule_time=value):
+                        with self.assertRaises(ValueError):self.check()
+                        self.page.screenshot_element.assert_not_called()
+                        self.app.click_publish.assert_not_called()
+
+    def test_live_switch_still_checks_original_refs_and_never_repaints(self):
+        self.state['timeline']=45
+        self.check()
+        for target, changes in [(self.state,dict(ids=[])),(self.state,dict(prompt='恢复草稿')),
+                                (self.state['form'],dict(url=self.actual['url']+'&published=true'))]:
+            with self.subTest(changes=changes),patch.dict(target,changes),self.assertRaises(ValueError):
+                self.check()
+        self.page.screenshot_element.assert_not_called()
+
+    def test_switched_page_stops_before_frame(self):
+        for target,changes in [
+            (self.state,dict(ids=[])),(self.state,dict(prompt='恢复草稿')),
+            (self.state,dict(prompt='离开编辑')), (self.state,dict(prompt='暂存离开')),
+            (self.state['form'],dict(url=self.actual['url']+'&published=false')),
+            (self.state['form'],dict(url=self.actual['url']+'&from=tab_switch')),
+            (self.state['form'],dict(native_image_refs=self.refs[::-1])),
+            (self.effective,dict(title='另一份稿件')),(self.effective,dict(content='其他正文')),
+            (self.effective,dict(schedule_time='2030-12-31 13:01')),
+            (self.payload,dict(content='不同批次')),(self.payload,dict(media_type='video'))]:
+            with self.subTest(changes=changes),patch.dict(target,changes),self.assertRaises(ValueError):
+                self.check()
+        with self.assertRaises(ValueError):
+            self.check(attempt=1)
+        self.page.screenshot_element.assert_not_called()
+        self.app.click_publish.assert_not_called()
+
+    def test_same_document_and_form_after_frame(self):
+        for target,changes in [
+            (self.state['surface'],dict(publish_document=123.26)),(self.state,dict(prompt='继续编辑')),
+            (self.state,dict(ids=[])),(self.state,dict(timeline=0)),
+            (self.state['form'],dict(url=self.actual['url']+'&published=1')),
+            (self.state['form'],dict(native_image_refs=self.refs[::-1])),
+            (self.state['form'],dict(schedule='2030-12-31 13:01'))]:
+            with self.subTest(changes=changes),patch.dict(target,{}):
+                self.state['timeline']=0
+                self.page.screenshot_element.reset_mock()
+                self.after=lambda:target.update(changes)
+                with self.assertRaises(ValueError):self.check()
+                self.page.screenshot_element.assert_called_once()
+                self.app.click_publish.assert_not_called()
+
+
+
+    def configure_video(self):
+        self.src='blob:https://creator.xiaohongshu.com/88eae4a5-2370-4233-be40-467b98230df3'
+        self.payload.update(media_type='video',images=[],video_path='original.mp4')
+        self.effective=dict(self.payload,native_video_src=self.src)
+        self.filled=self.effective.copy()
+        self.actual.update(url='https://creator.xiaohongshu.com/publish/publish?source=fixture&from=tab_switch',
+                           native_image_refs=[],image_count=0,video=dict(src=self.src,duration=None))
+        self.state.update(ids=[],form=self.actual.copy(),players=[
+            dict(src=self.src,currentSrc=self.src,width=w,height=h,error=None,readyState=0) for w,h in [(0,0),(250,390),(0,0),(0,0)]])
+
+    def test_switched_video_same_blob_in_four_elements_requests_one_frame(self):
+        self.configure_video()
+        self.check()
+        self.page.screenshot_element.assert_called_once_with('xhs-publish-btn')
+        self.assertEqual(self.page.evaluate.call_count,2)
+        self.app.click_publish.assert_not_called()
+        self.page.screenshot_element.reset_mock()
+        self.check()
+        self.page.screenshot_element.assert_not_called()
+
+    def test_video_entry_is_still_dirty_and_attempted_receipts_cannot_reenter(self):
+        self.configure_video()
+        initial=r'''
+          const js=require('fs').readFileSync(0,'utf8');
+          global.getComputedStyle=()=>({display:'block',visibility:'visible',opacity:'1'});
+          const el={innerText:'上传视频',getBoundingClientRect:()=>({width:90,height:24})};
+          global.document={querySelector:()=>null,querySelectorAll:s=>s==='div,span,li,a'?[el]:[]};
+          global.location=new URL('https://creator.xiaohongshu.com/publish/publish?from=tab_switch');
+          process.stdout.write(JSON.stringify(Function('return ('+js+')')()));
+        '''
+        page=json.loads(subprocess.run(['node','-e',initial],input=platform_xhs._PAGE_STATE_PROBE,
+                            text=True,capture_output=True,timeout=8,check=True).stdout)
+        self.assertTrue(page['loaded'])
+        self.assertTrue(page['restored'])
+        self.assertFalse(page['empty'])
+        for kwargs in [dict(status='unknown'),dict(status='submitted'),dict(status='submitting'),
+                       dict(actions='[{}]'),dict(attempt=0)]:
+            with self.subTest(kwargs=kwargs),self.assertRaises(ValueError):self.check(**kwargs)
+        self.page.screenshot_element.assert_not_called()
+        self.app.click_publish.assert_not_called()
+
+    def test_switched_video_evidence_required_before_frame(self):
+        self.configure_video()
+        other='blob:https://creator.xiaohongshu.com/'+self.refs[1]
+        for target,changes in [
+                (self.filled,dict(native_video_src=other)),(self.filled,dict(video_path='changed.mp4')),
+                (self.payload,dict(video_path='changed.mp4')),(self.payload,dict(cover='changed.png')),
+                (self.effective,dict(native_video_src='')),(self.actual,dict(image_count=1)),
+                (self.actual,dict(native_image_refs=self.refs)),(self.effective,dict(images=['cover.png'])),
+                (self.payload,dict(expected_client='other')),(self.payload,dict(work_tab_id=9)),
+                (self.state,dict(players=[])),(self.state,dict(prompt='恢复草稿')),
+                (self.state,dict(prompt='离开编辑')),(self.state['surface'],dict(issue='审核中')),
+                (self.state['form'],dict(url=self.actual['url']+'&published=false')),
+                (self.state['form'],dict(url=self.actual['url']+'&draft_id=1')),
+                (self.state['form'],dict(schedule_on=False)),(self.state['form'],dict(submit_ready=False)),
+                (self.state['players'][3],dict(src=other)),(self.state['players'][0],dict(error=True)),
+                (self.state['players'][1],dict(width=0)),(self.state['players'][0],dict(width=250,height=300)),
+                (self.state['players'][0],dict(currentSrc=other))]:
+            with self.subTest(changes=changes),patch.dict(target,changes),self.assertRaises(ValueError):
+                self.check()
+        with self.assertRaises(ValueError):self.check(attempt=5)
+        self.page.screenshot_element.assert_not_called()
+        self.app.click_publish.assert_not_called()
+
+    def test_switched_video_same_untrusted_src_still_rejected(self):
+        for src in ['blob:https://example.org/'+self.refs[0],'blob:https://creator.xiaohongshu.com/not-an-upload', 'blob:null/'+self.refs[0],
+                    'https://creator.xiaohongshu.com/'+self.refs[0]]:
+            self.configure_video()
+            for task in [self.filled,self.effective]:task['native_video_src']=src
+            self.actual['video']['src']=src
+            for player in self.state['players']:player.update(src=src,currentSrc=src)
+            with self.subTest(src=src),self.assertRaises(ValueError):self.check()
+        self.page.screenshot_element.assert_not_called()
+
+    def test_switched_video_rechecks_hidden_players_form_and_document_after_frame(self):
+        self.configure_video()
+        for target,changes in [(self.state['players'][0],dict(error=True)),
+                (self.state['players'][2],dict(src='blob:null/'+self.refs[1])),
+                (self.state['form'],dict(video=dict(src=self.src,duration=5))),
+                (self.state['form'],dict(schedule='2030-12-31 13:01')),
+                (self.state['surface'],dict(publish_document=999)),
+                (self.state['surface'],dict(success=True)),(self.state,dict(prompt='暂存离开'))]:
+            with self.subTest(changes=changes),patch.dict(target,{}):
+                self.state['timeline']=0
+                self.page.screenshot_element.reset_mock()
+                self.after=lambda:target.update(changes)
+                with self.assertRaises(ValueError):self.check()
+                self.page.screenshot_element.assert_called_once()
+                self.app.click_publish.assert_not_called()
 
 
 if __name__=='__main__':unittest.main()

@@ -2,12 +2,13 @@
 import contextlib,hashlib,json,sqlite3,tempfile,threading,unittest,time
 from pathlib import Path
 from unittest.mock import Mock,patch
-import platform_publishing_tests as publishing_fixtures
 import imagefx
+import platform_publishing_tests as publishing_fixtures
+import publish_guard
 from distribution_service import DistributionService,GROUP_GAP
 from distribution_plans import DailyPlans,init_tables
 import vision_service
-import publish_guard
+from server import COPY_STYLES
 
 class PublisherRegressions(unittest.TestCase):
     setUp=publishing_fixtures.PlatformPublishingTests.setUp
@@ -43,7 +44,6 @@ class DurableBatches(unittest.TestCase):
         outer=self
         class App:
             APP_ROOT=outer.root;BROWSER_LOCK=threading.RLock();PublishError=RuntimeError
-            # 03：图文一律经过托管加工步骤；测试账号没有保存水印/Logo，所以只复制，不读数据库。
             freeze_payload=staticmethod(imagefx.hosted_freeze)
             @contextlib.contextmanager
             def db_connection(self):
@@ -192,6 +192,25 @@ class DurableBatches(unittest.TestCase):
     def test_retry_recompresses_the_frozen_image_for_the_platform_limit(self):
         import os
         from PIL import Image
+        Image.frombytes('RGB',(4800,3600),os.urandom(4800*3600*3)).save(self.image,'JPEG',quality=98)
+        # 旧上限下制作的成品仍与清单一致，重试时才按新上限压缩。
+        with patch('distribution_service.IMAGE_LIMIT',50*1024**2):
+            item=self.create(paused=False)
+        frozen=Path(item['steps'][0]['payload']['files'][0])
+        self.assertGreater(frozen.stat().st_size,20*1024**2)
+        self.service.check_render(item,'douyin')
+        self.service.set_step(item['id'],'douyin','failed');self.service.set_batch(item['id'],'attention')
+        self.service.resume(item['id'],platforms=['douyin'])
+        retried=self.service.snapshot(batch_id=item['id'])['batches'][0]
+        self.service.check_render(retried,'douyin')
+        step=retried['steps'][0]
+        self.assertEqual(step['state'],'queued')
+        self.assertLessEqual(Path(step['payload']['files'][0]).stat().st_size,20*1024**2)
+        self.assertGreater(self.image.stat().st_size,20*1024**2)
+
+    def test_retry_updates_render_digest_after_lowering_the_platform_limit(self):
+        import os
+        from PIL import Image
         import distribution_service
         big=self.root/'big2.jpg'
         Image.frombytes('RGB',(4800,3600),os.urandom(4800*3600*3)).save(big,'JPEG',quality=98)
@@ -225,6 +244,21 @@ class DurableBatches(unittest.TestCase):
         self.service.execute(item['id'])
         self.assertEqual(self.service.snapshot(batch_id=item['id'])['batches'][0]['steps'][0]['state'],'failed')
         self.pub.prepare.assert_not_called()
+
+    def test_retry_rejects_replaced_frozen_image_before_recompression(self):
+        item=self.create(paused=False)
+        frozen=Path(item['steps'][0]['payload']['files'][0])
+        frozen.write_bytes(b'replaced after review')
+        self.service.set_step(item['id'],'douyin','failed')
+        self.service.set_batch(item['id'],'attention')
+        with patch('distribution_service.fit_image') as fit:
+            with self.assertRaisesRegex(ValueError,'与加工记录不一致'):
+                self.service.resume(item['id'],platforms=['douyin'])
+            fit.assert_not_called()
+        unchanged=self.service.snapshot(batch_id=item['id'])['batches'][0]
+        self.assertEqual(unchanged['state'],'attention')
+        self.assertEqual(unchanged['render'],item['render'])
+        self.pub.submit.assert_not_called()
 
     def test_retry_only_the_platform_that_failed(self):
         item=self.create(paused=False)
@@ -470,6 +504,7 @@ class DailyPlanChecks(unittest.TestCase):
                     db.execute('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT)')
                     db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(key,json.dumps(value)))
         self.app=App();self.publisher=Mock();self.publisher.binding.return_value={'account_id':'user','account':'test'}
+        self.app.COPY_STYLES = COPY_STYLES
         self.service=DistributionService(self.app,self.publisher);self.plans=DailyPlans(self.app,self.service)
         with self.app.db_connection() as db:db.execute('CREATE TABLE automation_plans(profile_dir TEXT,enabled INTEGER)')
         folder=self.root/'materials'/'one';folder.mkdir(parents=True)
@@ -481,7 +516,11 @@ class DailyPlanChecks(unittest.TestCase):
         self.assertEqual(result['state'],'paused');self.publisher.prepare.assert_not_called()
         self.assertEqual(self.plans.scan('profile'),[])
     def test_automatic_daily_count_is_bounded(self):
-        with self.assertRaisesRegex(ValueError,'1～2'):self.plans.save('profile',{**self.config,'daily_count':3})
+        self.plans.save('profile', {**self.config, 'daily_count': 3, 'times': ['10:00', '16:00', '21:00']})
+        with self.assertRaisesRegex(ValueError, '1～3'):
+            self.plans.save('profile', {**self.config, 'daily_count': 4, 'times': ['10:00', '13:00', '16:00', '21:00']})
+        with self.assertRaisesRegex(ValueError, '三个时刻'):
+            self.plans.save('profile', {**self.config, 'daily_count': 3})
     def test_vision_is_optional_without_api_key(self):
         self.plans.save('profile',{**self.config,'use_vision':False})
         self.app.db_get_setting=lambda key,default=None:default
@@ -556,12 +595,22 @@ class DailyPlanChecks(unittest.TestCase):
         self.service.cancel(result['batches'][0]['id'])
         publish_guard.grant_auto_submit(self.app,'profile')
         result=self.plans.build_once('profile')
+        self.assertEqual(len(result['batches']),1)
         self.assertEqual(result['batches'][0]['state'],'queued')
         self.assertTrue(result['batches'][0]['steps'][0]['payload']['publish_mode']=='immediate')
         with self.assertRaisesRegex(ValueError,'仍在处理'):
             self.plans.build_once('profile')
         self.assertFalse(self.plans.get('profile')['config']['enabled'])
         self.assertEqual(self.plans.scan('profile'),[])
+
+    def test_single_run_without_automatic_consent_only_creates_a_paused_draft(self):
+        self.plans.save('profile',{**self.config,'mode':'automatic'})
+        result=self.plans.build_once('profile')
+        self.assertEqual(result['batches'][0]['state'],'paused')
+        self.assertFalse(publish_guard.auto_submit_allowed(self.app,'profile'))
+        self.assertFalse(self.plans.get('profile')['config']['enabled'])
+        self.publisher.prepare.assert_not_called()
+        self.publisher.submit.assert_not_called()
 
     def test_single_run_keeps_draft_mode_paused(self):
         self.plans.save('profile',self.config)
@@ -572,6 +621,7 @@ class DailyPlanChecks(unittest.TestCase):
     def test_single_run_can_repeat_after_the_previous_group_submitted(self):
         import os
         self.plans.save('profile',{**self.config,'mode':'automatic'})
+        publish_guard.grant_auto_submit(self.app,'profile')
         first=self.plans.build_once('profile')['batches'][0]['id']
         with self.app.db_connection() as db:
             db.execute("UPDATE distribution_batches SET state='submitted' WHERE id=?",(first,))

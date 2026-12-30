@@ -1,5 +1,5 @@
 diff --git a/extension/background.js b/extension/background.js
-index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e6a10ab65 100644
+index 773fd89..c3bc919 100644
 --- a/extension/background.js
 +++ b/extension/background.js
 @@ -4,31 +4,60 @@
@@ -65,7 +65,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
      console.log("[XHS Bridge] 已连接到 bridge server");
 -    ws.send(JSON.stringify({ role: "extension" }));
 +    // no_cookies_v1：本版权限已收紧（无 cookies 权限、无页面常驻脚本），软件据此提示旧版扩展。
-+    socket.send(JSON.stringify({ role: "extension", client_id:clientId, caps:["app_open", "window_minimize", "platforms_v1", "xhs_background_tabs", "platforms_background_v1", "platforms_tabs_v1", "xhs_cleanup", "tabs_report_v1", "human_actions_v1", "no_cookies_v1", "quiet_tabs_v2"] }));
++    socket.send(JSON.stringify({ role: "extension", client_id:clientId, caps:["app_open", "window_minimize", "platforms_v1", "xhs_background_tabs", "platforms_background_v1", "platforms_tabs_v1", "xhs_cleanup", "tabs_report_v1", "human_actions_v1", "no_cookies_v1", "quiet_tabs_v2", "xhs_reload_discarded_manager_v1"] }));
 +    chrome.tabs.query({}).then(tabs => tabs.forEach(announcePair));
    };
  
@@ -92,7 +92,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
  }
  
  // ───────────────────────── 命令路由 ─────────────────────────
-@@ -62,6 +94,39 @@ async function handleCommand(msg) {
+@@ -62,6 +94,41 @@ async function handleCommand(msg) {
    const { method, params = {} } = msg;
  
    switch (method) {
@@ -115,6 +115,8 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
 +    }
 +    case "platform":
 +      return await platformCommand(params);
++    case "xhs_reload_discarded_manager":
++      return await reloadDiscardedManager(params);
 +    case "xhs_cleanup":
 +      return await cmdXhsCleanup();
 +    case "list_tabs":
@@ -132,7 +134,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
      // ── 导航 ──
      case "navigate":
        return await cmdNavigate(params);
-@@ -69,6 +134,13 @@ async function handleCommand(msg) {
+@@ -69,6 +136,13 @@ async function handleCommand(msg) {
      case "wait_for_load":
        return await cmdWaitForLoad(params);
  
@@ -146,7 +148,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
      // ── 截图 ──
      case "screenshot_element":
        return await cmdScreenshot(params);
-@@ -76,9 +148,13 @@ async function handleCommand(msg) {
+@@ -76,9 +150,13 @@ async function handleCommand(msg) {
      case "set_file_input":
        return await cmdSetFileInputViaDebugger(params);
  
@@ -162,7 +164,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
  
      // ── 在页面主 world 执行 JS（可访问 window.__INITIAL_STATE__ 等） ──
      case "evaluate":
-@@ -101,15 +177,18 @@ async function handleCommand(msg) {
+@@ -101,15 +179,18 @@ async function handleCommand(msg) {
  
  // ───────────────────────── 导航 ─────────────────────────
  
@@ -185,26 +187,21 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
    await waitForTabComplete(tab.id, null, timeout);
    return null;
  }
-@@ -147,24 +226,72 @@ async function waitForTabComplete(tabId, expectedUrlPrefix, timeout) {
+@@ -147,24 +228,72 @@ async function waitForTabComplete(tabId, expectedUrlPrefix, timeout) {
    });
  }
  
 -// ───────────────────────── 截图 ─────────────────────────
 +// ───────────────────────── 工作台窗口 ─────────────────────────
- 
--async function cmdScreenshot() {
--  const tab = await getOrOpenXhsTab();
--  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
--  return { data: dataUrl.split(",")[1] };
++
 +function isAppUrl(raw) {
 +  try {
 +    return new URL(raw).origin === "http://127.0.0.1:5818";
 +  } catch {
 +    return false;
 +  }
- }
- 
--// ───────────────────────── Cookies ─────────────────────────
++}
++
 +async function cmdOpenAppTab({ url }) {
 +  if (!url || !isAppUrl(url)) throw new Error("工作台地址无效");
 +  const target = new URL(url);
@@ -234,8 +231,10 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
 +  return { tabId: tab.id, windowId: tab.windowId };
 +}
  
--async function cmdGetCookies({ domain = "xiaohongshu.com" }) {
--  return await chrome.cookies.getAll({ domain });
+-async function cmdScreenshot() {
+-  const tab = await getOrOpenXhsTab();
+-  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+-  return { data: dataUrl.split(",")[1] };
 +async function cmdMinimizeWindow() {
 +  const windows = await chrome.windows.getAll({ populate: true });
 +  const hosting = windows.find((w) => (w.tabs || []).some((t) => isAppUrl(t.url)));
@@ -243,10 +242,13 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
 +  if (!win || win.id == null || win.state === "minimized") return { windowId: win?.id ?? null };
 +  await chrome.windows.update(win.id, { state: "minimized" });
 +  return { windowId: win.id };
-+}
-+
+ }
+ 
+-// ───────────────────────── Cookies ─────────────────────────
 +// ───────────────────────── 截图 ─────────────────────────
-+
+ 
+-async function cmdGetCookies({ domain = "xiaohongshu.com" }) {
+-  return await chrome.cookies.getAll({ domain });
 +async function cmdScreenshot(params) {
 +  const tab = await xhsTarget(params);
 +  const target = {tabId: tab.id};
@@ -267,7 +269,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
    const results = await chrome.scripting.executeScript({
      target: { tabId: tab.id },
      world: "MAIN",
-@@ -268,8 +395,9 @@ function mainWorldExecutor(method, params) {
+@@ -268,8 +397,9 @@ function mainWorldExecutor(method, params) {
  
  // ───────────────────────── 文件上传（chrome.debugger + CDP） ─────────
  
@@ -279,7 +281,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
    const target = { tabId: tab.id };
  
    await chrome.debugger.attach(target, "1.3");
-@@ -290,10 +418,197 @@ async function cmdSetFileInputViaDebugger({ selector, files }) {
+@@ -290,10 +420,197 @@ async function cmdSetFileInputViaDebugger({ selector, files }) {
    return null;
  }
  
@@ -478,7 +480,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
    const results = await chrome.scripting.executeScript({
      target: { tabId: tab.id },
      world: "MAIN",
-@@ -334,10 +649,43 @@ function domExecutor(method, params) {
+@@ -334,10 +651,43 @@ function domExecutor(method, params) {
        const el = requireEl(params.selector);
        if (el.__xhs_error) return el;
        el.focus();
@@ -526,7 +528,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
      }
  
      case "input_content_editable": {
-@@ -348,13 +696,32 @@ function domExecutor(method, params) {
+@@ -348,13 +698,32 @@ function domExecutor(method, params) {
          document.execCommand("selectAll", false, null);
          document.execCommand("delete", false, null);
          await sleep(80);
@@ -561,7 +563,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
            }
          }
          resolve(null);
-@@ -516,21 +883,306 @@ function domExecutor(method, params) {
+@@ -516,21 +885,342 @@ function domExecutor(method, params) {
  
  // ───────────────────────── Tab 管理 ─────────────────────────
  
@@ -632,8 +634,44 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
 +    title: tab.title || '',
 +    active: tab.active === true,
 +    window_id: tab.windowId,
++    // url 的公共清单不含查询串，恢复资格必须基于原地址判断。
++    ...(inactiveManager(tab) ? {discarded_manager: tab.discarded} : {}),
 +    platform: platformOfTab(tab.pendingUrl || tab.url),
 +  }));
++}
++
++function inactiveManager(tab) {
++  return tab?.active === false && !tab.pendingUrl && tab.url === XHS_START_PAGES.management;
++}
++
++const restoringManagers = new Set();
++
++async function reloadDiscardedManager(params) {
++  const {tabId, windowId} = params;
++  if (Object.keys(params).length !== 2 || !Number.isSafeInteger(tabId) || tabId <= 0 ||
++      !Number.isSafeInteger(windowId) || windowId <= 0 || restoringManagers.has(tabId)) {
++    throw new Error('后台笔记管理页恢复请求无效或正在执行');
++  }
++  let switched = false;
++  const activated = info => { if (info.tabId === tabId) switched = true; };
++  const matches = tab => !switched && inactiveManager(tab) && tab.id === tabId && tab.windowId === windowId;
++  restoringManagers.add(tabId);
++  chrome.tabs.onActivated.addListener(activated);
++  try {
++    // 紧邻 reload 再核对 Chrome 的原始状态。绝不接收新网址，也不激活或另开标签。
++    const before = await chrome.tabs.get(tabId);
++    if (!matches(before) || before.discarded !== true) throw new Error('原后台笔记管理页已变化，未刷新');
++    await chrome.tabs.reload(tabId);
++    await waitForTabComplete(tabId, XHS_START_PAGES.management, 60000);
++    const after = await chrome.tabs.get(tabId);
++    if (!matches(after) || after.discarded !== false || after.status !== 'complete') {
++      throw new Error('后台笔记管理页未在原位置恢复，请手动核对');
++    }
++    return {id:tabId, window_id:windowId, restored:true};
++  } finally {
++    chrome.tabs.onActivated.removeListener(activated);
++    restoringManagers.delete(tabId);
++  }
 +}
 +
 +async function cmdXhsCleanup() {
@@ -883,7 +921,7 @@ index 773fd8999ccafcd3f4bd5bbf8843f0a748485545..f95e9999c4959b1b0928ee23902c1b7e
 +}
 diff --git a/extension/content.js b/extension/content.js
 deleted file mode 100644
-index e0f2904b9563fc4f0dfa31ca90f99bc2c92bf3a1..0000000000000000000000000000000000000000
+index e0f2904..0000000
 --- a/extension/content.js
 +++ /dev/null
 @@ -1,212 +0,0 @@
@@ -1100,7 +1138,7 @@ index e0f2904b9563fc4f0dfa31ca90f99bc2c92bf3a1..00000000000000000000000000000000
 -  return new Promise((r) => setTimeout(r, ms));
 -}
 diff --git a/extension/manifest.json b/extension/manifest.json
-index fb18808b5c54b72f825de6c8d7f3160e565f69f1..e61f8ded352d91c0e062e34cb88ee2c8513c41a7 100644
+index fb18808..bdbd5f8 100644
 --- a/extension/manifest.json
 +++ b/extension/manifest.json
 @@ -1,11 +1,11 @@
@@ -1109,7 +1147,7 @@ index fb18808b5c54b72f825de6c8d7f3160e565f69f1..e61f8ded352d91c0e062e34cb88ee2c8
    "name": "XHS Bridge",
 -  "version": "1.0.0",
 -  "description": "小红书自动化 Bridge - 连接本地 Python CLI",
-+  "version": "1.4.0",
++  "version": "1.4.1",
 +  "description": "本地创作工作台：连接小红书、抖音和视频号官方发布页面",
    "permissions": [
      "tabs",
@@ -1144,7 +1182,7 @@ index fb18808b5c54b72f825de6c8d7f3160e565f69f1..e61f8ded352d91c0e062e34cb88ee2c8
 +  }
  }
 diff --git a/scripts/bridge_server.py b/scripts/bridge_server.py
-index e22fe330c3002d867a2cf74006eb0f1c230d1228..0904b3e7241931610ab34d19d0549606aad995d5 100644
+index e22fe33..0904b3e 100644
 --- a/scripts/bridge_server.py
 +++ b/scripts/bridge_server.py
 @@ -12,6 +12,7 @@ Bridge 将命令路由给 Extension 并把结果返回给 CLI。
@@ -1341,7 +1379,7 @@ index e22fe330c3002d867a2cf74006eb0f1c230d1228..0904b3e7241931610ab34d19d0549606
      logging.basicConfig(
          level=logging.INFO,
 diff --git a/scripts/cli.py b/scripts/cli.py
-index 20c459f23a7418e2ffec751b5145db43338dd3ee..d1f5b35ccbb383ddde8dc6b5bc563e9e9d551ce4 100644
+index 20c459f..d1f5b35 100644
 --- a/scripts/cli.py
 +++ b/scripts/cli.py
 @@ -14,6 +14,7 @@ import json
@@ -1485,10 +1523,18 @@ index 20c459f23a7418e2ffec751b5145db43338dd3ee..d1f5b35ccbb383ddde8dc6b5bc563e9e
  
      # fill-publish-video
 diff --git a/scripts/xhs/bridge.py b/scripts/xhs/bridge.py
-index ec0751c359f55bf28fa11ecd8c3ef3e01ce18085..2cf16ab57f680d719da454db592b91b7bfe88ebd 100644
+index ec0751c..ce5e0c6 100644
 --- a/scripts/xhs/bridge.py
 +++ b/scripts/xhs/bridge.py
-@@ -24,14 +24,39 @@ BRIDGE_URL = "ws://localhost:9333"
+@@ -12,6 +12,7 @@ from __future__ import annotations
+ import base64
+ import json
+ import os
++import time
+ from typing import Any
+ 
+ import websockets.sync.client as ws_client
+@@ -24,14 +25,50 @@ BRIDGE_URL = "ws://localhost:9333"
  class BridgePage:
      """与 CDP Page 接口兼容的 Extension Bridge 实现。"""
  
@@ -1523,13 +1569,33 @@ index ec0751c359f55bf28fa11ecd8c3ef3e01ce18085..2cf16ab57f680d719da454db592b91b7
 +
 +    def _request(self, method: str, params: dict | None = None) -> Any:
          """向 bridge server 发送一条命令并等待结果。"""
++        started = time.monotonic()
++        trace = os.getenv("XHS_FILL_PROGRESS")
++        def progress(stage):
++            if trace:
++                try:
++                    with open(trace, "a", encoding="utf-8") as output:
++                        # Only method and timing, never form data or expressions.
++                        output.write(f"{time.strftime('%F %T')} {method} {stage} {time.monotonic()-started:.2f}s\n")
++                except OSError:
++                    pass
++        progress("begin")
          msg: dict[str, Any] = {"role": "cli", "method": method}
 +        if self.client_id:
 +            msg["client_id"] = self.client_id
          if params:
              msg["params"] = params
          try:
-@@ -141,11 +166,11 @@ class BridgePage:
+@@ -40,6 +77,8 @@ class BridgePage:
+                 raw = ws.recv(timeout=90)
+         except OSError as e:
+             raise CDPError(f"无法连接到 bridge server（ws://localhost:9333）: {e}") from e
++        finally:
++            progress("end")
+ 
+         resp = json.loads(raw)
+         if "error" in resp and resp["error"]:
+@@ -141,11 +180,11 @@ class BridgePage:
              """
          )
  
@@ -1545,7 +1611,7 @@ index ec0751c359f55bf28fa11ecd8c3ef3e01ce18085..2cf16ab57f680d719da454db592b91b7
  
      def get_element_text(self, selector: str) -> str | None:
          return self._call("get_element_text", {"selector": selector})
-@@ -218,6 +243,38 @@ class BridgePage:
+@@ -218,6 +257,38 @@ class BridgePage:
          abs_paths = [os.path.abspath(path) for path in files]
          self._call("set_file_input", {"selector": selector, "files": abs_paths})
  
@@ -1585,7 +1651,7 @@ index ec0751c359f55bf28fa11ecd8c3ef3e01ce18085..2cf16ab57f680d719da454db592b91b7
  
      def screenshot_element(self, selector: str, padding: int = 0) -> bytes:
 diff --git a/scripts/xhs/cdp.py b/scripts/xhs/cdp.py
-index a8e4a426accc9d6d8a8250dd4a316a4d0d761a52..072da0957a27d9e73e73e53f5b3064dac8d01162 100644
+index a8e4a42..072da09 100644
 --- a/scripts/xhs/cdp.py
 +++ b/scripts/xhs/cdp.py
 @@ -474,8 +474,14 @@ class Page:
@@ -1606,7 +1672,7 @@ index a8e4a426accc9d6d8a8250dd4a316a4d0d761a52..072da0957a27d9e73e73e53f5b3064da
              (() => {{
 diff --git a/scripts/xhs/cookies.py b/scripts/xhs/cookies.py
 deleted file mode 100644
-index c9dfab23ee714b1288d4cdfa04c226515f38c2c3..0000000000000000000000000000000000000000
+index c9dfab2..0000000
 --- a/scripts/xhs/cookies.py
 +++ /dev/null
 @@ -1,59 +0,0 @@
@@ -1671,7 +1737,7 @@ index c9dfab23ee714b1288d4cdfa04c226515f38c2c3..00000000000000000000000000000000
 -        os.remove(path)
 diff --git a/scripts/xhs/creator.py b/scripts/xhs/creator.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..edf1330438fca1a412bce6c58ab100f9c867e933
+index 0000000..edf1330
 --- /dev/null
 +++ b/scripts/xhs/creator.py
 @@ -0,0 +1,234 @@
@@ -1910,7 +1976,7 @@ index 0000000000000000000000000000000000000000..edf1330438fca1a412bce6c58ab100f9
 +    """Compatibility alias: the current platform exposes its overview on home."""
 +    return get_home_snapshot(page)
 diff --git a/scripts/xhs/human.py b/scripts/xhs/human.py
-index c3f04224088046d80835d850169340b66c1e2823..3a6b52d62f0d35c989b49d2a7654439cd0ba19cd 100644
+index c3f0422..3a6b52d 100644
 --- a/scripts/xhs/human.py
 +++ b/scripts/xhs/human.py
 @@ -1,5 +1,6 @@
@@ -2016,7 +2082,7 @@ index c3f04224088046d80835d850169340b66c1e2823..3a6b52d62f0d35c989b49d2a7654439c
      if speed == "slow":
 diff --git a/scripts/xhs/image_previews.js b/scripts/xhs/image_previews.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..497f4b2086505f8ba5e99f290cdc86a428284a87
+index 0000000..497f4b2
 --- /dev/null
 +++ b/scripts/xhs/image_previews.js
 @@ -0,0 +1,20 @@
@@ -2041,7 +2107,7 @@ index 0000000000000000000000000000000000000000..497f4b2086505f8ba5e99f290cdc86a4
 +  });
 +})()
 diff --git a/scripts/xhs/publish.py b/scripts/xhs/publish.py
-index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa8162f1b1 100644
+index 3863d67..e271095 100644
 --- a/scripts/xhs/publish.py
 +++ b/scripts/xhs/publish.py
 @@ -4,17 +4,19 @@ from __future__ import annotations
@@ -2065,7 +2131,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
      FILE_INPUT,
      IMAGE_PREVIEW,
      ORIGINAL_SWITCH,
-@@ -37,6 +39,36 @@ from .urls import PUBLISH_URL
+@@ -37,6 +39,34 @@ from .urls import PUBLISH_URL
  logger = logging.getLogger(__name__)
  
  
@@ -2079,17 +2145,15 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +
 +
 +def _human_type(page: Page, text: str, selector: str = "", label: str = "") -> None:
-+    """逐字输入（自然间隔、偶发按错再退格）；扩展没有该能力时退回一次性写入。"""
++    """按原文逐字输入。正式发布字段禁止模拟错字和退格。"""
 +    if not text:
 +        return
 +    pace = _pace()
 +    delay = pace.get("typing_delay_ms")
 +    delay = int(delay) if isinstance(delay, (int, float)) and delay > 0 else random.randint(70, 140)
-+    typo = pace.get("typo_rate")
-+    typo = float(typo) if isinstance(typo, (int, float)) else 0.03
 +    if hasattr(page, "human_type"):
 +        try:
-+            page.human_type(text, selector=selector, delay_ms=delay, typo_rate=typo, label=label)
++            page.human_type(text, selector=selector, delay_ms=delay, typo_rate=0.0, label=label)
 +            return
 +        except Exception as exc:
 +            logger.warning("逐字输入不可用，退回一次性写入: %s", exc)
@@ -2102,7 +2166,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  def publish_image_content(page: Page, content: PublishImageContent) -> None:
      """发布图文内容（填写表单 + 点击发布）。
  
-@@ -54,7 +86,7 @@ def publish_image_content(page: Page, content: PublishImageContent) -> None:
+@@ -54,7 +84,7 @@ def publish_image_content(page: Page, content: PublishImageContent) -> None:
      click_publish_button(page)
  
  
@@ -2111,7 +2175,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
      """填写图文发布表单，不点击发布按钮。
  
      Args:
-@@ -70,15 +102,23 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
+@@ -70,15 +100,23 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
      if not content.image_paths:
          raise PublishError("图片不能为空")
  
@@ -2137,7 +2201,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  
      # 标签截取
      tags = content.tags[:10] if len(content.tags) > 10 else content.tags
-@@ -86,13 +126,18 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
+@@ -86,13 +124,18 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
          logger.warning("标签数量超过10，截取前10个")
  
      logger.info(
@@ -2157,7 +2221,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
      )
  
      # 填写表单（不点击发布）
-@@ -104,39 +149,129 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
+@@ -104,39 +147,208 @@ def fill_publish_form(page: Page, content: PublishImageContent) -> None:
          content.schedule_time,
          content.is_original,
          content.visibility,
@@ -2167,36 +2231,102 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +        content.shooting_date,
 +        content.shooting_location,
 +        pacer,
-     )
++    )
 +    pacer.finish()
 +    return image_refs
 +
- 
++
++# 只读检查。官方按钮在 closed shadow 内，页面能核实的是宿主及命中范围。
++# 实际提交仍由扩展核实唯一按钮、排期和禁用状态，脚本不派发备用点击。
++_PUBLISH_SURFACE = r"""(() => {
++    const visible = el => {
++        if (!el || !el.getClientRects().length) return false;
++        const r = el.getBoundingClientRect();
++        if (!r.width || !r.height) return false;
++        for (let p = el; p; p = p.parentElement) {
++            const s = getComputedStyle(p);
++            if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
++        }
++        return true;
++    };
++    const shown = selector => Array.from(document.querySelectorAll(selector)).filter(visible);
++    const controls = shown(__DROPDOWN__);
++    const control = controls.length === 1 ? controls[0] : null;
++    const permission = control?.innerText.trim() || '';
++    const options = shown(__OPTIONS__).filter(e => /公开可见|仅自己可见|仅互关好友可见/.test(e.innerText));
++    const menu = !!control?.closest('[aria-expanded="true"]') || options.length > 0;
++    const exiting = shown('.d-popover.d-dropdown.fade-in-leave-active');
++    const permission_exit = exiting.length === 1 && options.some(e => e.innerText.trim() === permission) &&
++        options.every(e => exiting[0].contains(e));
++    const publish_document = document.visibilityState === 'hidden' &&
++        location.origin === 'https://creator.xiaohongshu.com' && location.pathname === '/publish/publish'
++        ? performance.timeOrigin : null;
++    const hosts = shown('xhs-publish-btn');
++    const host = hosts.length === 1 ? hosts[0] : null;
++    let button = hosts.length ? '多个发布控件' : '未找到发布按钮';
++    if (host) {
++        const r = host.getBoundingClientRect();
++        const hit = f => host.contains(document.elementFromPoint(r.x + r.width * f, r.y + r.height / 2));
++        if (host.matches('[disabled],[aria-disabled="true"],[aria-busy="true"]') ||
++            getComputedStyle(host).pointerEvents === 'none') button = '发布控件不可用';
++        else if (r.width < 40 || r.height < 18 || ![.25,.5,.75].every(hit)) button = '发布控件被遮挡或在视口外';
++        else button = '可见';
++    }
++    const alerts = shown('[role="alert"],.d-toast,.semi-toast,.d-message,.toast')
++        .map(e => e.innerText.trim()).filter(Boolean).join('\n');
++    const prompt = shown('[role="dialog"],.d-modal,.d-dialog,.d-form-item-error,.error-tip')
++        .map(e => e.innerText.trim()).join('\n');
++    const notice = alerts + '\n' + prompt;
++    const successTitles = shown('.success-content .success-title');
++    const issue = /安全验证|扫码验证|验证码|人机验证|滑块/.test(notice) ? '安全验证' :
++        /未登录|重新登录|请先登录|登录失效|登录已过期|扫码登录/.test(notice) ? '登录失效' :
++        /频繁|限制发布|限制操作|操作受限/.test(notice) ? '限制发布' :
++        /发布失败|提交失败|发布出错|无法发布|网络异常|请稍后重试/.test(notice) ? '平台提示提交失败' :
++        prompt ? '平台提示需核对' : alerts ? '有平台提示' : '';
++    return {permission, menu, permission_exit, publish_document, button, issue, hidden: document.hidden,
++            success_title: successTitles.length === 1 && successTitles[0].innerText.trim() === '发布成功',
++            success: /发布成功|提交成功|笔记已发布|审核中/.test(alerts)};
++})()""".replace("__DROPDOWN__", json.dumps(VISIBILITY_DROPDOWN)).replace("__OPTIONS__", json.dumps(VISIBILITY_OPTIONS))
++
++
 +def _publish_page_state(page: Page, initial_url: str) -> dict:
-+    """读取发布后的页面状态，避免把事件发出误判为平台已接收。"""
 +    state = page.evaluate(
-+        f"""
-+        (() => {{
-+            const url = location.href;
-+            const alerts = Array.from(document.querySelectorAll(
-+                '[role="alert"], .d-toast, .semi-toast, .d-message, .toast'
-+            )).map((el) => (el.innerText || el.textContent || '').trim()).filter(Boolean);
-+            const publishedUrl = (() => {{
-+                try {{ return new URL(url).searchParams.get('published') === 'true'; }}
-+                catch (_) {{ return false; }}
-+            }})();
-+            const successText = /(发布成功|提交成功|笔记已发布|审核中)/.test(alerts.join('\\n'));
-+            return {{
-+                url,
-+                confirmed: (url !== {json.dumps(initial_url)} && publishedUrl) || successText,
-+                alerts,
-+                title: document.querySelector('div.d-input input')?.value || '',
-+                publishHost: Boolean(document.querySelector('xhs-publish-btn')),
-+            }};
-+        }})()
-+        """
++        f"""(() => {{
++            const state = {_PUBLISH_SURFACE};
++            const before = new URL({json.dumps(initial_url)});
++            const current = new URL(location.href);
++            const changed = current.href !== before.href;
++            // A background success page can freeze before its countdown returns to the editor.
++            // It confirms receipt only after this click, never the final publication status.
++            const creator = 'https://creator.xiaohongshu.com';
++            const sameCreator = before.origin === creator && current.origin === creator;
++            const successPage = current.pathname === '/publish/success';
++            const confirmed = successPage
++                ? changed && sameCreator && before.pathname === '/publish/publish' &&
++                  state.success_title && !state.issue && !state.menu
++                : (changed && sameCreator && current.searchParams.get('published') === 'true') || state.success;
++            return {{...state, changed, confirmed}};
++        }})()"""
 +    )
-+    return state if isinstance(state, dict) else {"url": "", "confirmed": False, "alerts": []}
++    if not isinstance(state, dict):
++        raise PublishError("无法读取官方页面状态")
++    return state
++
++
++def _check_publish_surface(page: Page, expected: str) -> None:
++    state = page.evaluate(_PUBLISH_SURFACE)
++    if not isinstance(state, dict):
++        raise PublishError("无法确认发布控件，未点击")
++    if state.get("issue") == "安全验证":
++        raise _captcha_error({})
++    if state.get("issue") or state.get("success"):
++        raise PublishError((state.get("issue") or "已有成功提示") + "，请核对后处理，未点击")
++    if expected and state.get("permission") != expected:
++        raise PublishError("可见范围与原任务不一致，未点击")
++    if state.get("menu") is not False:
++        raise PublishError("可见范围菜单未确认收起，未点击")
++    if state.get("button") != "可见":
++        raise PublishError((state.get("button") or "无法确认发布控件") + "，未点击")
 +
 +
 +_CAPTCHA_JS = r"""(() => {
@@ -2221,11 +2351,8 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +    }
 +    return {visible: false, text: '', selector: ''};
 +})()"""
- 
--def click_publish_button(page: Page) -> None:
--    """点击发布按钮。
- 
--    用文本内容精确匹配，避免点到旁边的"发布笔记"下拉按钮。
++
++
 +def _captcha_state(page: Page) -> dict:
 +    """检测当前是否停留在平台的安全验证层（扫码验证弹窗）。"""
 +    state = page.evaluate(_CAPTCHA_JS)
@@ -2237,12 +2364,15 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +    return PublishError(
 +        "小红书要求安全验证（" + text + "），请用小红书 App 扫码通过验证；"
 +        "本次没有提交成功，请勿重复点击"
-+    )
-+
-+
+     )
+ 
+ 
+-def click_publish_button(page: Page) -> None:
+-    """点击发布按钮。
 +def click_publish_button(page: Page) -> dict:
 +    """触发平台真实发布事件，并等待平台确认。
-+
+ 
+-    用文本内容精确匹配，避免点到旁边的"发布笔记"下拉按钮。
 +    使用已核实的官方发布控件，平台要求人工处理时停止。
  
      Raises:
@@ -2262,56 +2392,71 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 -                    btn.click();
 -                    return true;
 -                }
+-            }
+-            return false;
+-        })()
+-        """
+-    )
+-    if not clicked:
+-        raise PublishError("未找到发布按钮")
+-    time.sleep(3)
+-    logger.info("发布完成")
++    started = time.monotonic()
++    def mark(phase):
++        logger.info("XHS_TIMING %s %d", phase, (time.monotonic() - started) * 1000)
++
++    mark("start")
 +    guard = _captcha_state(page)
 +    if guard.get("visible"):
-+        # 实机确认：平台会先弹“扫码验证”，此时派发 publish 事件没有任何反应。
-+        # 必须先让用户本人扫码；这里直接停发，避免把验证拦截误判成“已提交、状态不明”。
 +        raise _captcha_error(guard)
-+
 +    initial_url = str(page.evaluate("location.href") or "")
 +    if "XHS_EXPECTED_PUBLISH_TAB" in os.environ:
 +        if "XHS_EXPECTED_SCHEDULE" not in os.environ:
 +            raise PublishError("缺少原定时核对记录，请重新填写")
 +        _require_schedule(page, os.environ["XHS_EXPECTED_SCHEDULE"])
-+    # 只操作可用的官方发布控件，无法确定时交给本人处理。
-+    dispatched = page.click_publish_button() if hasattr(page, "click_publish_button") else {}
++        _check_publish_surface(page, os.environ.get("XHS_EXPECTED_VISIBILITY", ""))
++    mark("dispatch")
++    unknown = "已触发发布但未收到平台确认，状态不明"
++    try:
++        dispatched = page.click_publish_button() if hasattr(page, "click_publish_button") else {}
++    except Exception as exc:
++        raise PublishError("发布命令连接中断，无法确认点击或提交结果，请人工核对") from exc
 +    if not isinstance(dispatched, dict) or not dispatched.get("clicked"):
-+        raise PublishError((dispatched or {}).get("reason") or "未找到发布按钮")
++        reason = dispatched.get("reason") if isinstance(dispatched, dict) else ""
++        raise PublishError(reason or "未找到发布按钮")
++    mark("clicked")
 +
 +    deadline = time.monotonic() + 35.0
 +    last_state: dict = {}
 +    while time.monotonic() < deadline:
 +        time.sleep(random.uniform(0.45, 0.9))
-+        last_state = _publish_page_state(page, initial_url)
-+        if last_state.get("confirmed"):
-+            logger.info("平台已确认发布: %s", last_state.get("url", ""))
-+            return {
-+                "confirmed": True,
-+                "method": dispatched.get("method"),
-+                "url": last_state.get("url", ""),
-+                "alerts": last_state.get("alerts", []),
-             }
--            return false;
--        })()
--        """
-+        # 点击后才弹出的扫码验证层：官方并未收到这次提交，必须立即停发并交给本人扫码。
-+        captcha = _captcha_state(page)
-+        if captcha.get("visible"):
-+            logger.warning("点击发布后出现安全验证层，已停止重试")
++        try:
++            state = _publish_page_state(page, initial_url)
++            captcha = _captcha_state(page)
++        except Exception as exc:
++            raise PublishError(unknown + "，点击后页面核对中断") from exc
++        if not last_state:
++            mark("readback")
++        last_state = state
++        issue = state.get("issue")
++        if captcha.get("visible") or issue == "安全验证":
 +            raise _captcha_error(captcha)
-+
-+    detail = "; ".join(last_state.get("alerts") or [])
-+    raise PublishError(
-+        f"已触发发布但未收到平台确认，状态不明{(': ' + detail) if detail else ''}"
-     )
--    if not clicked:
--        raise PublishError("未找到发布按钮")
--    time.sleep(3)
--    logger.info("发布完成")
++        if issue in ("限制发布", "登录失效", "平台提示提交失败"):
++            raise PublishError(unknown + "，" + issue)
++        if state.get("confirmed"):
++            mark("confirmed")
++            return {"confirmed": True, "method": dispatched.get("method")}
++    mark("timeout")
++    detail = "地址已变化" if last_state.get("changed") else "地址未变化"
++    detail += "，页面在后台" if last_state.get("hidden") else "，页面在前台"
++    detail += "，菜单未关闭" if last_state.get("menu") else "，菜单已关闭"
++    detail += "，" + (last_state.get("button") or "控件状态未知")
++    detail += "，" + (last_state.get("issue") or "无平台提示")
++    raise PublishError(unknown + "（" + detail + "）")
  
  
  def save_as_draft(page: Page) -> None:
-@@ -156,7 +291,7 @@ def save_as_draft(page: Page) -> None:
+@@ -156,7 +368,7 @@ def save_as_draft(page: Page) -> None:
          """
      )
      if clicked:
@@ -2320,7 +2465,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
          logger.info("已点击「暂存离开」，内容已保存到草稿箱")
      else:
          logger.warning("未找到「暂存离开」按钮")
-@@ -168,71 +303,115 @@ def save_as_draft(page: Page) -> None:
+@@ -168,71 +380,115 @@ def save_as_draft(page: Page) -> None:
  
  def _navigate_to_publish_page(page: Page) -> None:
      """导航到发布页面。"""
@@ -2479,7 +2624,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  
      # 调试：输出页面信息
      debug_info = page.evaluate("""
-@@ -263,36 +442,95 @@ def _remove_pop_cover(page: Page) -> None:
+@@ -263,36 +519,95 @@ def _remove_pop_cover(page: Page) -> None:
  # ========== 图片上传 ==========
  
  
@@ -2585,7 +2730,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  
  
  # ========== 表单提交 ==========
-@@ -334,8 +572,16 @@ def _fill_publish_form(
+@@ -334,8 +649,16 @@ def _fill_publish_form(
      schedule_time: str | None,
      is_original: bool,
      visibility: str,
@@ -2602,7 +2747,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
      # 从正文末尾提取 hashtag 并合并到 tags
      content, tags = _extract_hashtags_from_content(content, tags)
  
-@@ -346,44 +592,350 @@ def _fill_publish_form(
+@@ -346,44 +669,350 @@ def _fill_publish_form(
      if title_len > 20:
          raise TitleTooLongError(str(title_len), "20")
  
@@ -2691,8 +2836,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
          except Exception as e:
 -            logger.warning("设置原创声明失败: %s", e)
 +            logger.warning("设置内容来源声明失败: %s", e)
- 
--    logger.info("表单填写完成，等待确认发布")
++
 +    logger.info("表单填写完成，耗时 %.1fs，等待确认发布", time.monotonic()-started)
 +
 +
@@ -2949,7 +3093,8 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +            pass
 +        return
 +    time.sleep(1.0)
-+
+ 
+-    logger.info("表单填写完成，等待确认发布")
 +    applied = page.evaluate(
 +        """
 +        (() => {
@@ -2966,7 +3111,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  
  
  def _find_content_element(page: Page) -> str:
-@@ -444,7 +996,7 @@ def _check_content_max_length(page: Page) -> None:
+@@ -444,7 +1073,7 @@ def _check_content_max_length(page: Page) -> None:
  
  def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
      """输入标签。"""
@@ -2975,7 +3120,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  
      # 先记录当前段落数（insertParagraph 之前），之后用于精确定位正文最后一段
      # 注意：必须在 insertParagraph 之前记录，否则 para_count_before 会包含新增的 tags 行
-@@ -470,7 +1022,7 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
+@@ -470,7 +1099,7 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
          }})()
          """
      )
@@ -2984,54 +3129,78 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  
      for tag in tags:
          tag = tag.lstrip("#")
-@@ -498,65 +1050,463 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
+@@ -498,65 +1127,487 @@ def _input_tags(page: Page, content_selector: str, tags: list[str]) -> None:
          }})()
          """
      )
 -    time.sleep(0.3)
 +    sleep_random(200, 450)
++
++
++def _topic_action(page: Page, content_selector: str, tag: str, *, read_only: bool = False):
++    """后台页直接选中唯一匹配的官方联想行；回读只统计编辑器里的原生节点。"""
++    return page.evaluate(
++        r"""((selector, wanted, readOnly) => {
++            const editor = document.querySelector(selector);
++            if (!editor) throw new Error('话题输入框已消失');
++            const native = '.tiptap-topic,.ql-topic,[data-topic-id]';
++            const names = () => Array.from(editor.querySelectorAll(native))
++                .filter(e => !e.parentElement?.closest(native))
++                .map(e => (e.innerText || e.textContent || '').trim().replace(/[\u200b\ufeff]/g, '')
++                    .replace(/^#\s*/, '').replace(/\s*\[话题\]#?$/, '').trim());
++            if (readOnly) return names();
++
++            const rows = Array.from(document.querySelectorAll('#creator-editor-topic-container .item'))
++                .filter(e => e.getBoundingClientRect().width > 0 && getComputedStyle(e).visibility !== 'hidden')
++                .filter(e => (e.innerText || '').split(/\n/).some(t => t.trim().replace(/^#/, '') === wanted));
++            if (rows.length !== 1) return null;
++            const row = rows[0];
++            const r = row.getBoundingClientRect();
++            const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2);
++            if (!document.hidden) return {x, y};
++
++            // 后台页逐次等待鼠标移动可能很慢。只对刚匹配的行派发事件，
++            // 不按旧坐标重试，也不直接构造话题节点。
++            const before = names();
++            for (const type of ['mousedown', 'mouseup', 'click']) {
++                if (!row.isConnected) break;
++                row.dispatchEvent(new MouseEvent(type, {bubbles:true, cancelable:true, view:window,
++                    clientX:x, clientY:y, button:0, buttons:type === 'mousedown' ? 1 : 0}));
++            }
++            return {before};
++        })""" + f"({json.dumps(content_selector)}, {json.dumps(tag)}, {json.dumps(read_only)})"
++    )
  
  
  def _input_single_tag(page: Page, content_selector: str, tag: str) -> None:
 -    """输入单个标签。"""
 -    # 输入 #
 -    page.type_text("#", delay_ms=0)
-+    """One bridge input per topic; choose an exact suggestion, never a random first row."""
++    """逐字输入，选择官方精确联想；后台选择后必须读到新增的原生话题。"""
 +    started = time.monotonic()
-+    # 逐字输入话题（扩展侧计时，不依赖页面定时器），再真鼠标点精确联想行。
 +    _human_type(page, "#" + tag, content_selector, label="tag:" + tag)
-+    deadline = time.monotonic() + 5.0
++    typed = time.monotonic()
++    deadline = typed + 5.0
 +    while time.monotonic() < deadline:
-+        point = page.evaluate(
-+            r"""(() => {
-+                const wanted = WANTED;
-+                const visible = e => e.getBoundingClientRect().width > 0 && getComputedStyle(e).visibility !== 'hidden';
-+                const rows = Array.from(document.querySelectorAll('#creator-editor-topic-container .item')).filter(visible);
-+                const row = rows.find(e => {
-+                    const lines = (e.innerText || '').split(/\n/).map(t => t.trim().replace(/^#/, ''));
-+                    return lines.includes(wanted);
-+                });
-+                if (!row) return null;
-+                const r = row.getBoundingClientRect();
-+                return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
-+            })()""".replace("WANTED", json.dumps(tag))
-+        )
-+        if isinstance(point, dict) and point.get('x') is not None:
-+            page.human_click(point['x'], point['y'])
-+            logger.info("话题 %s 已精确选择，耗时 %.1fs", tag, time.monotonic() - started)
-+            return
-+        time.sleep(0.2)
-+    # 没有精确联想时保留原话题文本：空格同样用主世界 insertText 补，不能再用逐字输入。
-+    page.evaluate(
-+        f"""(() => {{
-+            const editor = document.querySelector({json.dumps(content_selector)});
-+            if (!editor) return false;
-+            editor.focus();
-+            document.execCommand("insertText", false, " ");
-+            return true;
-+        }})()"""
-+    )
-+    logger.warning("话题 %s 没有精确联想，保留原话题文本，耗时 %.1fs", tag, time.monotonic() - started)
++        result = _topic_action(page, content_selector, tag)
++        if isinstance(result, dict) and isinstance(result.get("before"), list):
++            expected = result["before"] + [tag]
++            read_deadline = time.monotonic() + 5.0
++            while time.monotonic() < read_deadline:
++                if _topic_action(page, content_selector, tag, read_only=True) == expected:
++                    break
++                time.sleep(0.2)
++            else:
++                raise PublishError(f"话题 #{tag} 未绑定到对应的原生话题节点，已停止填写")
++        elif isinstance(result, dict) and result.get("x") is not None:
++            page.human_click(result["x"], result["y"])
++        else:
++            time.sleep(0.2)
++            continue
++        logger.info("话题 %s 已精确选择，输入 %.1fs，联想与选择 %.1fs", tag,
++                    typed - started, time.monotonic() - typed)
++        return
++    raise PublishError(f"话题 #{tag} 未找到唯一精确联想，已停止填写")
 +
 +
 +# ========== 官方话题模板 ==========
@@ -3306,12 +3475,12 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +    if minute(_schedule_read_value(page)) != minute(expected):
 +        raise PublishError("小红书定时排期回读不一致，已停止提交")
 +
- 
--    # 解析 ISO8601 时间
++
 +def _schedule_panel_visible(page: Page) -> bool:
 +    return bool(page.evaluate(r"""!!document.querySelector('.d-datepicker-body')"""))
 +
-+
+ 
+-    # 解析 ISO8601 时间
 +def _open_schedule_panel(page: Page) -> None:
 +    """打开官方日期面板；普通点击无效时再用真实鼠标点击兜底。"""
 +    for _ in range(12):
@@ -3379,7 +3548,10 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +        time.sleep(0.4)
 +    raise PublishError(f"小红书定时面板无法翻到 {year} 年 {month} 月")
 +
-+
+ 
+-    # 点击定时发布开关
+-    page.click_element(SCHEDULE_SWITCH)
+-    time.sleep(0.8)
 +def _click_schedule_day(page: Page, day: int) -> None:
 +    clicked = page.evaluate(
 +        f"""(() => {{
@@ -3397,7 +3569,11 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +    if not clicked:
 +        raise PublishError(f"小红书定时面板没有可选的 {day} 日，已停止设置排期")
 +    time.sleep(0.6)
-+
+ 
+-    # 设置日期时间
+-    datetime_str = dt.strftime("%Y-%m-%d %H:%M")
+-    page.select_all_text(DATETIME_INPUT)
+-    page.input_text(DATETIME_INPUT, datetime_str)
 +
 +def _click_schedule_time(page: Page, column: int, value: int, label: str) -> None:
 +    clicked = page.evaluate(
@@ -3414,8 +3590,9 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +    )
 +    if not clicked:
 +        raise PublishError(f"小红书定时面板没有找到{label} {value:02d}，已停止，不会替用户改时间")
-+    time.sleep(0.5)
-+
+     time.sleep(0.5)
+ 
+-    logger.info("已设置定时发布: %s", datetime_str)
 +
 +def _schedule_time_ready(page: Page) -> bool:
 +    """官方时间列是否还开着。
@@ -3428,15 +3605,8 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +            """(() => document.querySelectorAll('.d-timepicker-timebar').length >= 2)()"""
 +        )
 +    )
- 
--    # 点击定时发布开关
--    page.click_element(SCHEDULE_SWITCH)
--    time.sleep(0.8)
- 
--    # 设置日期时间
--    datetime_str = dt.strftime("%Y-%m-%d %H:%M")
--    page.select_all_text(DATETIME_INPUT)
--    page.input_text(DATETIME_INPUT, datetime_str)
++
++
 +def _close_schedule_panel(page: Page) -> None:
 +    if not _schedule_panel_visible(page):
 +        return
@@ -3446,12 +3616,11 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +            if (title) title.click();
 +        })()"""
 +    )
-     time.sleep(0.5)
++    time.sleep(0.5)
 +    if _schedule_panel_visible(page):
 +        page.press_key("Escape")
 +        time.sleep(0.4)
- 
--    logger.info("已设置定时发布: %s", datetime_str)
++
 +
 +def _set_schedule_publish(page: Page, schedule_time: str) -> None:
 +    """通过官方日期面板点选日期/小时/分钟，并回读平台真正生效的排期。"""
@@ -3486,7 +3655,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  
  
  # ========== 可见范围 ==========
-@@ -564,11 +1514,10 @@ def _set_schedule_publish(page: Page, schedule_time: str) -> None:
+@@ -564,47 +1615,295 @@ def _set_schedule_publish(page: Page, schedule_time: str) -> None:
  
  def _set_visibility(page: Page, visibility: str) -> None:
      """设置可见范围。"""
@@ -3500,20 +3669,74 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
      if visibility not in supported:
          raise PublishError(
              f"不支持的可见范围: {visibility}，支持: 公开可见、仅自己可见、仅互关好友可见"
-@@ -576,7 +1525,7 @@ def _set_visibility(page: Page, visibility: str) -> None:
+         )
  
-     # 点击下拉框
-     page.click_element(VISIBILITY_DROPDOWN)
+-    # 点击下拉框
+-    page.click_element(VISIBILITY_DROPDOWN)
 -    time.sleep(0.5)
-+    sleep_random(350, 700)
++    state = page.evaluate(_PUBLISH_SURFACE)
++    if not isinstance(state, dict):
++        raise PublishError("无法读取可见范围")
++    if state.get("permission") != visibility:
++        if not state.get("menu"):
++            page.click_element(VISIBILITY_DROPDOWN)
++            sleep_random(350, 700)
++        clicked = page.evaluate(
++            f"""(() => {{
++                const opts = Array.from(document.querySelectorAll({json.dumps(VISIBILITY_OPTIONS)}))
++                    .filter(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
++                        && e.innerText.trim() === {json.dumps(visibility)});
++                if (opts.length !== 1) return false;
++                opts[0].click();
++                return true;
++            }})()"""
++        )
++        if not clicked:
++            raise PublishError(f"未找到唯一可见范围选项: {visibility}")
  
-     # 查找并点击目标选项
-     clicked = page.evaluate(
-@@ -598,13 +1547,225 @@ def _set_visibility(page: Page, visibility: str) -> None:
-         raise PublishError(f"未找到可见范围选项: {visibility}")
- 
-     logger.info("已设置可见范围: %s", visibility)
--    time.sleep(0.2)
+-    # 查找并点击目标选项
+-    clicked = page.evaluate(
++    # 后台页可能停在权限菜单退场帧。只请求一次实际渲染，仍须从原文档读到菜单已关闭。
++    rendered_document = None
++    for attempt in range(10):
++        time.sleep(0.2)
++        state = page.evaluate(_PUBLISH_SURFACE)
++        if not isinstance(state, dict):
++            raise PublishError("无法读取可见范围")
++        if rendered_document is not None:
++            if state.get("issue") == "安全验证" or _captcha_state(page).get("visible"):
++                raise _captcha_error({})
++            if (state.get("publish_document") != rendered_document or state.get("hidden") is not True
++                    or state.get("permission") != visibility or state.get("button") != "可见"
++                    or state.get("issue") != "" or state.get("success") is not False):
++                raise PublishError((state.get("issue") or "原页面、权限或发布控件发生变化") + "，已停止操作")
++        if state.get("permission") == visibility and state.get("menu") is False:
++            break
++        if attempt == 2 and state.get("menu") is True:
++            guard = _captcha_state(page)
++            if guard.get("visible") or state.get("issue") == "安全验证":
++                raise _captcha_error(guard)
++            if state.get("issue") or state.get("success"):
++                raise PublishError((state.get("issue") or "已有成功提示") + "，已停止操作")
++            if state.get("permission_exit") is True:
++                document_id = state.get("publish_document")
++                if (state.get("hidden") is True and type(document_id) in (int, float) and document_id > 0
++                        and state.get("permission") == visibility and state.get("button") == "可见"
++                        and state.get("issue") == "" and state.get("success") is False):
++                    try:
++                        # Bridge 只访问已绑定的原后台工作页，截图数据不保存、不记录、不用于判断。
++                        rendered = bool(page.screenshot_element(".d-dropdown"))
++                    except Exception:
++                        raise PublishError("原后台页面渲染失败，已停止操作") from None
++                    if not rendered:
++                        raise PublishError("原后台页面未生成渲染帧，已停止操作")
++                    rendered_document = document_id
++            else:
++                page.press_key("Escape")
++    else:
++        raise PublishError("可见范围菜单未确认收起" if state.get("menu") else "可见范围回读不一致")
++
++    logger.info("已设置可见范围: %s", visibility)
 +    sleep_random(120, 260)
 +
 +
@@ -3620,8 +3843,13 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +        sleep_random(350, 700)
 +
 +    result = page.evaluate(
-+        f"""
-+        (() => {{
+         f"""
+         (() => {{
+-            const opts = document.querySelectorAll({json.dumps(VISIBILITY_OPTIONS)});
+-            for (const opt of opts) {{
+-                if (opt.textContent.includes({json.dumps(visibility)})) {{
+-                    opt.click();
+-                    return true;
 +            const shootingDate = {json.dumps(shooting_date)};
 +            const shootingLocation = {json.dumps(shooting_location)};
 +            const visible = (el) => {{
@@ -3679,8 +3907,9 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +                    realClick(control);
 +                    if (control.tagName === 'INPUT') locationSet = setNativeValue(control, shootingLocation);
 +                    else locationSet = true;
-+                }}
-+            }}
+                 }}
+             }}
+-            return false;
 +            if (!locationSet && shootingLocation) {{
 +                const candidates = Array.from(dialog.querySelectorAll('input')).filter(visible);
 +                const locationInput = candidates.find(input => (input.placeholder || '').includes('地点')) || candidates[0];
@@ -3692,12 +3921,16 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
 +                .find(el => (el.innerText || el.textContent || '').trim() === '确认');
 +            if (confirm && !confirm.disabled && !confirm.classList.contains('disabled')) realClick(confirm);
 +            return {{ found: true, dateSet, locationSet, confirmed: Boolean(confirm) }};
-+        }})()
-+        """
-+    )
+         }})()
+         """
+     )
 +    return result
-+
-+
+ 
+-    if not clicked:
+-        raise PublishError(f"未找到可见范围选项: {visibility}")
+ 
+-    logger.info("已设置可见范围: %s", visibility)
+-    time.sleep(0.2)
 +def _click_visible_text_best_effort(page: Page, text: str) -> bool:
 +    result = page.evaluate(
 +        f"""
@@ -3737,7 +3970,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
      """设置原创声明。"""
      # 查找原创声明卡片并点击开关
      result = page.evaluate(
-@@ -616,7 +1777,10 @@ def _set_original(page: Page) -> None:
+@@ -616,7 +1915,10 @@ def _set_original(page: Page) -> None:
                  const sw = card.querySelector({json.dumps(ORIGINAL_SWITCH)});
                  if (!sw) continue;
                  const input = sw.querySelector('input[type="checkbox"]');
@@ -3749,7 +3982,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
                  sw.click();
                  return 'clicked';
              }}
-@@ -625,22 +1789,22 @@ def _set_original(page: Page) -> None:
+@@ -625,22 +1927,22 @@ def _set_original(page: Page) -> None:
          """
      )
  
@@ -3779,7 +4012,7 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  
      # 勾选 checkbox
      page.evaluate(
-@@ -656,7 +1820,7 @@ def _confirm_original_declaration(page: Page) -> None:
+@@ -656,7 +1958,7 @@ def _confirm_original_declaration(page: Page) -> None:
          })()
          """
      )
@@ -3788,14 +4021,14 @@ index 3863d67989191760a4a78c2fa4a151fe1d3596a1..707759058709453782b2f0a9015f8daa
  
      # 点击声明原创按钮
      result = page.evaluate(
-@@ -687,4 +1851,4 @@ def _confirm_original_declaration(page: Page) -> None:
+@@ -687,4 +1989,4 @@ def _confirm_original_declaration(page: Page) -> None:
          raise PublishError("声明原创按钮仍处于禁用状态")
  
      logger.info("已成功点击声明原创按钮")
 -    time.sleep(0.3)
 +    sleep_random(200, 450)
 diff --git a/scripts/xhs/publish_video.py b/scripts/xhs/publish_video.py
-index 35277d06dde041284802ad0d0c3b86a8b881382b..e640f2fb84cdc431fced6b20893f5e6d874a81b0 100644
+index 35277d0..e640f2f 100644
 --- a/scripts/xhs/publish_video.py
 +++ b/scripts/xhs/publish_video.py
 @@ -3,8 +3,10 @@
@@ -4022,7 +4255,7 @@ index 35277d06dde041284802ad0d0c3b86a8b881382b..e640f2fb84cdc431fced6b20893f5e6d
 +        page.press_key("Escape")
 +    time.sleep(0.6)
 diff --git a/scripts/xhs/selectors.py b/scripts/xhs/selectors.py
-index 66cbc0c8b321117189db6f09a3c8cf3b31ccd199..b098544a6a268b6294ec4ae71ce659aa13880b5f 100644
+index 66cbc0c..b098544 100644
 --- a/scripts/xhs/selectors.py
 +++ b/scripts/xhs/selectors.py
 @@ -47,7 +47,7 @@ CREATOR_TAB = "div.creator-tab"
@@ -4035,7 +4268,7 @@ index 66cbc0c8b321117189db6f09a3c8cf3b31ccd199..b098544a6a268b6294ec4ae71ce659aa
  PUBLISH_BUTTON = ".publish-page-publish-btn button.bg-red"
  
 diff --git a/scripts/xhs/types.py b/scripts/xhs/types.py
-index d14fbd55173c528ccda3cbded666881a5b9ce903..67484a4c4b5790d4a72f8434209fcbfc3daec1f6 100644
+index d14fbd5..67484a4 100644
 --- a/scripts/xhs/types.py
 +++ b/scripts/xhs/types.py
 @@ -421,6 +421,11 @@ class PublishImageContent:
@@ -4052,7 +4285,7 @@ index d14fbd55173c528ccda3cbded666881a5b9ce903..67484a4c4b5790d4a72f8434209fcbfc
  @dataclass
 diff --git a/scripts/xhs/video_preview.js b/scripts/xhs/video_preview.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..17257090c5e28829d96b391a8c0a841e65f97abc
+index 0000000..1725709
 --- /dev/null
 +++ b/scripts/xhs/video_preview.js
 @@ -0,0 +1,11 @@

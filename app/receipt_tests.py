@@ -4,7 +4,7 @@ from io import BytesIO
 import json
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import automation_engine
 import distribution_service
@@ -31,7 +31,6 @@ class OfficialCards(unittest.TestCase):
         self.task = {**fixture.payload, 'visibility':'public'}
         self.snapshot = fixture.snapshot
         self.page = self.enterContext(patch('platform_publishing.Page')).return_value
-        self.enterContext(patch.object(self.pub, '_work_tab', side_effect=AssertionError('只读模拟管理页面')))
         self.enterContext(patch('platform_publishing.time.sleep'))
         self.enterContext(patch('platform_publishing.rpc', side_effect=AssertionError('禁止真实调用')))
         self.clock = self.enterContext(patch('platform_publishing.time.time', return_value=DUE + 1))
@@ -54,7 +53,21 @@ class OfficialCards(unittest.TestCase):
         extra = {'native_status':1} if platform == 'channels' else {}
         self.page.dom.return_value = [{'title':payload['title'], 'description':payload['content'], 'text':status,
                                       'status_text':status, 'id':'sim', 'created_at':ATTEMPT+1, **extra, **fields}]
-        return self.pub.read_result(platform, payload, ATTEMPT)
+        # 本机修订版到达预约分钟或原列表无匹配时，只从独立作品管理页回查。
+        manager = Mock(spec_set=['snapshot', 'dom', 'call', 'click'])
+        manager.snapshot.return_value = dict(self.page.snapshot.return_value)
+        manager.dom.return_value = [dict(row) for row in self.page.dom.return_value]
+        with patch.object(self.pub, '_work_tab', return_value=(manager, None, 5)) as work:
+            result = self.pub.read_result(platform, payload, ATTEMPT)
+        if work.called or (scheduled and not task and self.clock.return_value >= DUE):
+            work.assert_called_once_with(platform, 'client', path, 'manage', allow_user_tab=False)
+            manager.snapshot.assert_called_with(fresh_identity=True)
+            manager.dom.assert_called_with('management')
+        self.page.call.assert_not_called()
+        self.page.click.assert_not_called()
+        manager.call.assert_not_called()
+        manager.click.assert_not_called()
+        return result
 
     def test_xhs_private_instead_of_public(self):
         self.assertEqual(self.xhs('仅自己可见\n已发布', private=True)['status'], 'unconfirmed')

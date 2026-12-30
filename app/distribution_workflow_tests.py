@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import distribution_tests
+import publish_guard
 from platform_publishing import TZ
 
 
@@ -83,7 +84,10 @@ class DistributionWorkflowTests(unittest.TestCase):
 
     def test_disconnected_profile_never_follows_new_binding(self):
         self.plans.save('profile', self.fixed())
-        self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
+        with self.assertRaises(publish_guard.ConsentMissing):
+            self.plans.enabled('profile', True)
+        self.assertFalse(self.plans.get('profile')['config']['enabled'])
+        self.plans.enabled('profile', True, confirmed=True)
         self.publisher.binding.return_value = {'account_id': 'other', 'account': '另一个账号'}
         self.plans.tick()
         status = self.plans.get('profile')
@@ -91,11 +95,11 @@ class DistributionWorkflowTests(unittest.TestCase):
         self.assertIn('账号已变化', status['error'])
         self.assertEqual(self.service.snapshot('profile')['batches'], [])
         with self.assertRaisesRegex(ValueError, '账号已变化'):
-            self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
+            self.plans.enabled('profile', True, confirmed=True)
 
     def test_error_stops_todays_and_tomorrows_slots(self):
         self.plans.save('profile', self.fixed(times=['09:00', '15:00']))
-        self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
+        self.plans.enabled('profile', True, confirmed=True)
         at = datetime.now(TZ).replace(hour=10, minute=0)
         with patch.object(self.plans, 'build', side_effect=ValueError('示例错误')) as build:
             self.plans.tick(at)
@@ -104,12 +108,13 @@ class DistributionWorkflowTests(unittest.TestCase):
 
     def test_pause_between_generation_and_reservation_prevents_release(self):
         self.plans.save('profile', self.fixed(times=['09:00', '15:00']))
-        self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
+        self.plans.enabled('profile', True, confirmed=True)
         def pause(*args):
             self.plans.enabled('profile', False)
             return {'title': '标题', 'content': '正文'}
-        with patch.object(self.plans, '_copy', side_effect=pause):
+        with patch.object(self.plans, '_copy', side_effect=pause) as generate:
             self.plans.tick((datetime.now(TZ) + timedelta(days=1)).replace(hour=10, minute=0))
+        generate.assert_called_once()
         self.assertFalse(self.plans.get('profile')['config']['enabled'])
         self.assertEqual(self.service.snapshot('profile')['batches'], [])
 
@@ -162,7 +167,7 @@ class DistributionWorkflowTests(unittest.TestCase):
         self.add_media('02/视频.mp4')
         self.add_media('03/视频.mov')
         self.plans.save('profile', self.fixed(targets=['douyin', 'channels'], times=['15:00','19:00']))
-        self.plans.enabled('profile', True, True)  # 02A：启用全自动计划需本人明确确认
+        self.plans.enabled('profile', True, confirmed=True)
         self.plans.tick((datetime.now(TZ) + timedelta(days=1)).replace(hour=10, minute=0))
         batches = self.service.snapshot('profile')['batches']
         self.assertEqual(len(batches), 2)

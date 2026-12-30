@@ -197,14 +197,14 @@ class MultiPlan(HostedTemplate):
                  patch.object(server, 'json_response') as result:
                 server.Handler._post(request)
             return result.call_args.args[1]['plan']
-        first = post('save', config=self.hosted(), name='新计划', plan_id='', version=0)
+        first = post('save', config=self.hosted(daily_count=3, times=['11:00','18:00','21:00']), name='新计划', plan_id='', version=0)
         with self.assertRaisesRegex(ValueError, '版本缺失'):
             post('enable', enabled=True)
         first = post('enable', enabled=True, **identity(first))
         self.make('behind', '14:00')
         self.make('final', '17:00')
-        with self.assertRaisesRegex(ValueError, '最多 3 组'):
-            self.make('retouched', '10:00', name='第四组')
+        with self.assertRaisesRegex(ValueError, '最多 5 组'):
+            self.make('retouched', '10:00', name='第六组')
         with self.assertRaisesRegex(ValueError, '同名'):
             self.make(name='新计划')
         first = post('enable', enabled=False, **identity(first))

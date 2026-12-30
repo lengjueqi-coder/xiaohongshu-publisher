@@ -272,6 +272,50 @@ def render_post(
     }
 
 
+def render_video(source: Path, params: dict[str, Any], out_dir: Path, source_sha: str) -> dict[str, Any]:
+    """只为明确选择了独立效果的托管成片生成一份共享 MP4。封面独立保留。"""
+    if not hosted_active(params) or not HAS_PIL:
+        raise RenderError("未设置有效水印或 Logo，或缺少图片组件，已阻止提交成片")
+    if params.get("logo_enabled"):
+        _require_logo(params)
+    try:
+        import imageio_ffmpeg
+        ff = [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror"]
+        # 读取一帧的显示尺寸，按 FFmpeg 实际应用的旋转方向计算 Logo 位置。
+        first = subprocess.run(ff + ["-i", str(source), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                               check=True, capture_output=True, timeout=45)
+        with Image.open(io.BytesIO(first.stdout)) as frame:
+            overlay = Image.new("RGBA", frame.size)
+        _apply_overlays(overlay, params, logo_by_width=True)
+        if not overlay.getbbox():
+            raise RenderError("水印和 Logo 图层为空，请重新选择")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "post.mp4"
+        # 用相同的图层、编解码参数和线程数，预览与正式制作分别计算成品摘要。
+        layer = io.BytesIO()
+        overlay.save(layer, format="PNG")
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=out_dir) as scratch:
+            temp = Path(scratch) / "post.mp4"
+            subprocess.run(ff + ["-i", str(source), "-f", "image2pipe", "-vcodec", "png", "-i", "pipe:0",
+                                 "-filter_complex", "[0:v:0][1:v:0]overlay=0:0:repeatlast=1,pad=ceil(iw/2)*2:ceil(ih/2)*2[v]",
+                                 "-map", "[v]", "-map", "0:a:0?", "-map_metadata", "-1", "-c:v", "libx264",
+                                 "-threads:v", "3", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(temp)],
+                           input=layer.getvalue(), capture_output=True, check=True, timeout=1800)
+            if not temp.stat().st_size or sha256_file(source) != source_sha:
+                raise RenderError("成片渲染期间原件变化或成品为空，已停止制作")
+            temp.replace(target)
+    except (ImportError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        detail = (exc.stderr or b"").decode(errors="replace")[-400:] if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        raise RenderError("成片水印 / Logo 加工失败，已阻止提交，没有改用原片。" + detail) from exc
+    sha = sha256_file(target)
+    return {"version": 1, "mode": "video", "digest": sha, "collage": False,
+            "params": {key: params.get(key) for key in RENDER_PARAM_KEYS},
+            "originals": [{"name": source.name, "sha256": source_sha}],
+            "outputs": [{"name": target.name, "sha256": sha, "role": "video", "source": 0}]}
+
+
 def hosted_freeze(payload: dict[str, Any], out_dir: Path, fx: dict[str, Any] | None = None) -> dict[str, Any]:
     """把 payload 里的图片按给定参数加工，返回可直接并入草稿的字段（与 freeze_payload 的图片字段同形）。"""
     params = {**DEFAULT_PARAMS, **(fx or {})}
@@ -342,7 +386,10 @@ def _paste_at(base: Image.Image, overlay: Image.Image, position: str, margin_px:
         x, y = bw - ow - margin_px, bh - oh - margin_px
     else:  # center
         x, y = (bw - ow) // 2, (bh - oh) // 2
-    base.paste(overlay, (x, y), overlay)
+    if base.mode == "RGBA":
+        base.alpha_composite(overlay.convert("RGBA"), (x, y))
+    else:
+        base.paste(overlay, (x, y), overlay)
 
 
 def _apply_watermark_alpha(overlay: Image.Image, opacity: int) -> Image.Image:
@@ -431,7 +478,10 @@ def draw_text_grid_watermark(base: Image.Image, text: str, scale_pct: float, opa
                 # Source-over preserves white RGB; masked paste on transparent
                 # black premultiplied the color and applied alpha a second time.
                 layer.alpha_composite(text_img, (int(x - rw / 2), int(y - rh / 2)))
-    base.paste(layer, (0, 0), layer)
+    if base.mode == "RGBA":
+        base.alpha_composite(layer)
+    else:
+        base.paste(layer, (0, 0), layer)
 
 
 def _apply_overlays(base: Image.Image, params: dict[str, Any], logo_by_width: bool = False) -> Image.Image:

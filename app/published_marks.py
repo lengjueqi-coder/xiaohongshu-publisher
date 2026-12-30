@@ -160,7 +160,7 @@ def _expected(files):
 
 
 def _linked_history(db, batch, tables):
-    """只排除本批已接收回执唯一指向的同账号历史，不能凭同路径、同标题推断。"""
+    """只认指定批次已接收回执唯一指向的同账号历史，不能凭同路径、同标题推断。"""
     if 'platform_xhs_receipts' not in tables:
         return None
     accepted = {'accepted', 'submitted', 'scheduled', 'reviewing', 'published'}
@@ -189,6 +189,32 @@ def _linked_history(db, batch, tables):
     return None
 
 
+def _separate_group(data, aliases):
+    """同客户目录里的另一组必须有明确原件清单，且改名不会移动其任何原件或封面。"""
+    try:
+        client = Path(data["folder"])
+        source = Path(data["source_folder"])
+        # 成片可能直接放在客户目录，照片分别放在其下的精修、花絮照目录。
+        if (not all(client in leaf.parents for leaf in aliases) or not source.is_relative_to(client)
+                or any(source.is_relative_to(leaf) for leaf in aliases)):
+            return False
+        files, hashes = data["files"], data["hashes"]
+        if (not isinstance(files, list) or not files or not isinstance(hashes, list)
+                or len(files) != len(hashes) or len(set(files)) != len(files)):
+            return False
+        media = {"video": VIDEOS, "image": IMAGES}[data["kind"]]
+        if data["kind"] == "video" and len(files) != 1:
+            return False
+        entries = [(Path(name), sha, media) for name, sha in zip(files, hashes)]
+        if data.get("cover"):
+            entries.append((Path(data["cover"]), data["cover_hash"], IMAGES))
+        return all(path.parent == source and path.suffix.casefold() in extensions
+                   and path.resolve() == path and re.fullmatch(r"[a-f0-9]{64}", sha)
+                   for path, sha, extensions in entries)
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+        return False
+
+
 def _blocked(app, batch, folder):
     """这个目录是否正被别的未结束任务占用。"""
     aliases = {folder.resolve()}
@@ -208,12 +234,24 @@ def _blocked(app, batch, folder):
         if db.execute("""SELECT 1 FROM distribution_steps WHERE batch_id=?
                          AND state IN ('unknown','submitting')""", (batch,)).fetchone():
             return "本批还有未核实的提交"
+        independent = {}
         for other, encoded in db.execute("SELECT batch, source FROM media_sources"):
             try:
                 data = json.loads(encoded or "{}")
-            except ValueError:
+                source = data.get("source_folder") or data.get("folder")
+                if not overlaps(source) and not overlaps(data.get("folder")):
+                    continue
+            except (AttributeError, TypeError, ValueError, OSError, RuntimeError):
                 return "有任务的原始目录记录损坏，需核实"
-            if not overlaps(data.get("source_folder") or data.get("folder")):
+            if other != batch and _separate_group(data, aliases):
+                if db.execute("""SELECT 1 FROM distribution_steps WHERE batch_id=?
+                                  AND state IN ('submitting','unknown')""", (other,)).fetchone():
+                    return "同一目录有待核实的分发记录"
+                # 托管历史以客户目录为路径。只豁免能精确关联到独立素材的那条历史。
+                if 'publish_history' in tables:
+                    key = _linked_history(db, other, tables)
+                    if key is not None:
+                        independent[key] = data["folder"]
                 continue
             if other != batch and db.execute("SELECT 1 FROM distribution_batches WHERE id=? AND state IN ('queued','running')", (other,)).fetchone():
                 return "同一目录还有未结束的任务"
@@ -224,10 +262,21 @@ def _blocked(app, batch, folder):
         # 仅填表不等于提交。实际提交、审核、预约和结果未知的原始路径不能移动。
         if 'publish_history' in tables:
             linked = _linked_history(db, batch, tables)
+            has_images = any(r[1] == 'image_paths' for r in db.execute("PRAGMA table_info(publish_history)"))
             for key, path in db.execute("""SELECT rowid,folder_path FROM publish_history
                     WHERE status IN ('accepted','submitted','scheduled','reviewing','unknown','submitting')"""):
-                if key != linked and overlaps(path):
-                    return "同一目录还有未结束的发布记录"
+                if key == linked or not overlaps(path):
+                    continue
+                if independent.get(key) == path and has_images:
+                    raw = db.execute("SELECT image_paths FROM publish_history WHERE rowid=?", (key,)).fetchone()
+                    try:
+                        images = json.loads(raw[0])
+                        if isinstance(images, list) and all(isinstance(p, str) and Path(p).is_absolute()
+                                                            and not overlaps(p) for p in images):
+                            continue
+                    except (TypeError, ValueError, OSError, RuntimeError):
+                        pass
+                return "同一目录还有未结束的发布记录"
         if 'publish_jobs' in tables:
             for raw, in db.execute("""SELECT payload FROM publish_jobs
                     WHERE status IN ('queued','reviewed_page','submitting','unknown','paused','draft')"""):

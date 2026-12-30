@@ -357,47 +357,94 @@ def read_latest_note(skill_dir, *, client):
     return None
 
 
+_MANAGEMENT_VIEW = r"""(action => {
+  if (location.origin !== 'https://creator.xiaohongshu.com' || location.pathname !== '/new/note-manager')
+    return null;
+  const visible = e => {
+    const rect = e.getBoundingClientRect();
+    if (!rect.width || !rect.height) return false;
+    for (let n=e; n; n=n.parentElement) {
+      const s=getComputedStyle(n);
+      if (s.display==='none' || s.visibility!=='visible' || Number(s.opacity)===0 ||
+          n.getAttribute('aria-hidden')==='true') return false;
+    }
+    return true;
+  };
+  const shown = (root, selector) => Array.from(root.querySelectorAll(selector)).filter(visible);
+  const tabs = shown(document, '.tab-item');
+  const active = tabs.filter(e=>e.classList.contains('tab-item--active'));
+  const published = tabs.filter(e=>e.innerText.trim()==='已发布');
+  if (active.length!==1 || published.length!==1) return null;
+  if (action==='published' ? active[0]!==published[0] : !/^全部(?:\s*\d+)?$/.test(active[0].innerText.trim()))
+    return null;
+
+  const cards = shown(document, '.note-card');
+  const pane = cards[0]?.closest('.d-tabs-pane');
+  const area = pane?.closest('.notes-container');
+  if (!area || cards.some(e=>e.closest('.d-tabs-pane')!==pane) ||
+      shown(area, '.loading,.d-loading-mask,.d-loading-spinner,[aria-busy="true"]').length) return null;
+
+  const rows=cards.map(e=>{
+    const text=(e.innerText||'').trim();
+    const title=(e.querySelector('.note-card__title')?.innerText||'').trim();
+    const description=(e.querySelector('.note-card__desc,.note-card__description')?.innerText||'').trim();
+    const labels=shown(e,'.note-card__status,.note-card__permission,.note-card__visibility,.permission_msg')
+      .map(n=>n.innerText.trim()).filter(Boolean);
+    let noteId='';
+    try {
+      const raw=JSON.parse(e.getAttribute('data-impression')||'{}');
+      noteId=String(raw?.noteTarget?.value?.noteId||raw?.noteId||'');
+    } catch (_) {}
+    return {
+      text, title, description, status_text:labels.join('\n'), status_source:'label',
+      time:(e.querySelector('.note-card__time')?.innerText||'').trim(),
+      note_id:noteId, published_context:action==='published',
+      url:e.querySelector('a[href*="/explore/"],a[href*="/discovery/item/"]')?.href||''
+    };
+  });
+  // 后台页面初始化期间可能混入两批卡片。重复作品号使整次采样失效。
+  const ids=rows.map(row=>row.note_id).filter(Boolean);
+  if (new Set(ids).size!==ids.length || rows.some(row=>!row.text)) return null;
+  if (action==='switch') {
+    published[0].click();
+    return true;
+  }
+  return rows;
+})"""
+
+
+def _stable_management_cards(page, view):
+    expression = _MANAGEMENT_VIEW + '(' + json.dumps(view) + ')'
+    previous = None
+    consecutive = 0
+    for _ in range(18):
+        cards = page.evaluate(expression)
+        if cards and isinstance(cards, list):
+            consecutive = consecutive + 1 if cards == previous else 1
+            if consecutive >= 3:
+                return cards
+        else:
+            consecutive = 0
+        previous = cards
+        time.sleep(.5)
+    label = '已发布' if view == 'published' else '全部'
+    raise ValueError(f'笔记管理“{label}”栏目或作品列表未稳定，暂时无法核实发布结果')
+
+
 def read_management(skill_dir, published_only=False, *, client):
-    if not client:raise ValueError("工作室未连接，请先核对账号")
+    if not client:
+        raise ValueError("工作室未连接，请先核对账号")
     page = page_for(skill_dir, "management", client=client)
     page.navigate("https://creator.xiaohongshu.com/new/note-manager")
     page.wait_for_load(timeout=30)
-    if published_only:
-        for _ in range(20):
-            selected=page.evaluate("""(() => {const e=[...document.querySelectorAll('.tab-item')].find(e=>e.innerText.trim()==='已发布');if(!e)return false;e.click();return true;})()""")
-            if selected:break
-            time.sleep(.25)
-        if not selected:raise ValueError('找不到官方“已发布”筛选，未推断发布结果')
-        time.sleep(1)
-    for _ in range(8):
-        cards = page.evaluate(r"""(() => {
-          const cards=Array.from(document.querySelectorAll('.note-card'));
-          const rows=cards.map(e=>{
-            const text=(e.innerText||'').trim();
-            const title=(e.querySelector('.note-card__title')?.innerText||'').trim();
-            const description=(e.querySelector('.note-card__desc,.note-card__description')?.innerText||'').trim();
-            const labels=[...e.querySelectorAll('.note-card__status,.note-card__permission,.note-card__visibility')]
-              .filter(n=>n.getClientRects().length).map(n=>n.innerText.trim()).filter(Boolean);
-            let noteId='';
-            try {
-              const raw=JSON.parse(e.getAttribute('data-impression')||'{}');
-              noteId=String(raw?.noteTarget?.value?.noteId||raw?.noteId||'');
-            } catch (_) {}
-            return {
-              text,
-              title, description, status_text:labels.join('\n'), status_source:'label',
-              time:(e.querySelector('.note-card__time')?.innerText||'').trim(),
-              note_id:noteId,
-              published_context:document.querySelector('.tab-item--active')?.innerText.trim()==='已发布',
-              url:e.querySelector('a[href*="/explore/"],a[href*="/discovery/item/"]')?.href||''
-            };
-          });
-          return rows;
-        })()""")
-        if cards:
-            return cards
-        time.sleep(1)
-    raise ValueError("笔记管理页面未读取到结果，可能需要重新登录或页面已改版")
+    # 栏目先于内容出现。等默认列表稳定后才切换，避免初始化请求覆盖筛选。
+    cards = _stable_management_cards(page, 'all')
+    if not published_only:
+        return cards
+    if page.evaluate(_MANAGEMENT_VIEW + '("switch")') is not True:
+        raise ValueError('未能从官方“全部”栏目切换到“已发布”，暂时无法核实发布结果')
+    time.sleep(.5)
+    return _stable_management_cards(page, 'published')
 
 
 def match_receipt(cards, payload, *, now=None):

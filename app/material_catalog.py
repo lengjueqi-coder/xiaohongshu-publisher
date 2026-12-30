@@ -370,11 +370,15 @@ def _raise_io(exc):
     raise exc
 
 
-def _final(path, lineage):
+def _final(path, lineage, *, behind_cut=False):
     """Only an explicit final cut qualifies: its own name says 成片, or it sits in a 成片 folder
     with no unfinished step (未剪/粗剪/草稿/样片) in between."""
     stem = path.stem.casefold()
-    if "花絮" in stem or _NOT_FINAL.search(stem) or any(_NOT_FINAL.search(part) for part in lineage):
+    if _NOT_FINAL.search(stem) or any(_NOT_FINAL.search(part) for part in lineage):
+        return False
+    if behind_cut:
+        return "花絮" not in stem or "成片" in stem
+    if "花絮" in stem:
         return False
     if "成片" in stem:
         return True
@@ -406,12 +410,15 @@ def is_video_cover(path):
     return bool(covers or ambiguous)
 
 
-def scan(root_path, targets=("xhs",), *, order="sequential", keyword="", kind="all",
-         include_published=False, purpose=None, hosted=False):
+def scan(root_path, targets=("xhs",), *, order="sequential", keyword="", keyword_exact=False, kind="all",
+         include_published=False, purpose=None, hosted=False, _only_unit=None):
     """Discover a curated set, optional behind-the-scenes set and individual clips.
 
     A labelled retouched set must still outrank unlabelled direct JPGs. Filtering
     it before selecting a source would silently reintroduce the unedited files.
+
+    Exact keywords match a whole directory name from the selected root down.
+    Legacy substring searches stay scoped to the client and its subfolders.
 
     `purpose` selects the hosted material instead: retouched (精修图) and
     behind-the-scenes (花絮照) photos stay separate groups, and only an explicit
@@ -431,7 +438,10 @@ def scan(root_path, targets=("xhs",), *, order="sequential", keyword="", kind="a
     root = raw.resolve()
     if _exclude(root.name) or any(_AUXILIARY.search(part) for part in root.parts):
         return []
-    search = str(keyword or "").strip().casefold()
+    keyword = str(keyword or "").strip()
+    search = keyword.casefold()
+    # 复查沿原路径逐级检查排除标记和软链接，只遍历本组所在的分支。
+    route = iter(_only_unit.relative_to(root).parts if _only_unit is not None else ())
     settled = hosted or purpose is not None
     choices = defaultdict(list)
     result = []
@@ -445,6 +455,10 @@ def scan(root_path, targets=("xhs",), *, order="sequential", keyword="", kind="a
             filenames = [*filenames, *packages]
             dirs[:] = [d for d in dirs if d not in packages]
         dirs[:] = sorted((d for d in dirs if not _exclude(d) and not (folder / d).is_symlink()), key=natural_key)
+        child = next(route, None)
+        if child is not None:
+            dirs[:] = [child] if child in dirs else []
+            continue
         if not filenames:
             continue
         lineage = [parse_marker(p)[0].casefold() for p in (root.name, *folder.relative_to(root).parts)]
@@ -455,10 +469,13 @@ def scan(root_path, targets=("xhs",), *, order="sequential", keyword="", kind="a
             after = lineage[len(lineage) - lineage[::-1].index("capture"):]
             if not any("精修" in part or part in {"output", "retouched"} for part in after):
                 continue
-        unit = _unit(root, folder)
-        labels = [parse_marker(p)[0].casefold() for p in (unit.name, *folder.relative_to(unit).parts)]
-        if search and not any(search in part for part in labels):
+        if search and keyword_exact and search not in lineage:
             continue
+        unit = _unit(root, folder)
+        if search and not keyword_exact:
+            labels = lineage[len(unit.relative_to(root).parts):]
+            if not any(search in part for part in labels):
+                continue
         behind = any("花絮" in part for part in lineage)
         if purpose is None and kind == "image" and behind and "花絮" not in search:
             continue
@@ -466,7 +483,13 @@ def scan(root_path, targets=("xhs",), *, order="sequential", keyword="", kind="a
         # Hosted mode never guesses: a raw clip or a date-named video without a final-cut
         # marker stays out until someone labels it explicitly. Only those final cuts take a
         # cover, so a behind-the-scenes photo sharing its name with a raw clip stays a photo.
-        finals = videos if purpose is None else [v for v in videos if not behind and _final(v, lineage)]
+        # Only an explicit exact folder choice opts a final-cut task into 花絮成片.
+        # A generic scan must still keep raw behind-the-scenes footage out of the queue.
+        behind_cut = (purpose == "final" and keyword_exact and "花絮" in search and "成片" in search
+                      and lineage[-1] == search)
+        finals = videos if purpose is None else [
+            v for v in videos if (not behind or behind_cut) and _final(v, lineage, behind_cut=behind_cut)
+        ]
         photos, covers, ambiguous = _split_covers(images, videos, finals)
         if kind != "image" and purpose not in ("retouched", "behind"):
             for video in finals:
@@ -480,7 +503,7 @@ def scan(root_path, targets=("xhs",), *, order="sequential", keyword="", kind="a
                     result.append(item)
         if kind == "video" or not (photos or (settled and pending)):
             continue
-        if labels[-1] in {"capture", "视频", "video", "videos"}:
+        if lineage[-1] in {"capture", "视频", "video", "videos"}:
             continue
         if purpose == "final" or (purpose == "retouched" and behind) or (purpose == "behind" and not behind):
             continue
@@ -496,6 +519,11 @@ def scan(root_path, targets=("xhs",), *, order="sequential", keyword="", kind="a
                     purpose=selected if purpose else "")
         if row["targets"] or include_published:
             result.append(row)
+    if settled or search:
+        for row in result:
+            row['scan_root'] = str(root)
+            if search:
+                row.update(keyword=keyword, keyword_exact=keyword_exact)
     role_order = {"photo": 0, "video": 1, "behind_image": 2, "behind_video": 3}
     result.sort(key=lambda item: (natural_path_key(item["relative_path"]), role_order[item["role"]],
                                   natural_key(item["name"])))
@@ -503,11 +531,16 @@ def scan(root_path, targets=("xhs",), *, order="sequential", keyword="", kind="a
         result.sort(key=lambda item: item["latest_mtime"], reverse=True)
     return result
 
+
 def group_complete(group):
     """制作期间若新增精修、同组照片、封面或待传文件，不按旧清单入队。"""
     expected = group.get('all_files') or group['files']
-    rows = scan(group['folder'], kind=group['kind'], purpose=group.get('purpose') or None,
-                hosted=True, include_published=True)
-    return any(row['source_folder']==group['source_folder'] and row['files']==expected
-               and row['cover']==group.get('cover','') and not row.get('cover_conflict')
+    root = group.get('scan_root') or group.get('hosted_root') or group['folder']
+    unit = Path(group['folder']) if root != group['folder'] else None
+    rows = scan(root, kind=group['kind'], purpose=group.get('purpose') or None,
+                keyword=group.get('keyword', ''), keyword_exact=group.get('keyword_exact', False),
+                hosted=True, include_published=True, _only_unit=unit)
+    return any(row['source_folder'] == group['source_folder'] and row['files'] == expected
+               and row['cover'] == group.get('cover', '') and not row.get('cover_conflict')
+               and not set(row['published']).intersection(group.get('targets', ()))
                for row in rows)

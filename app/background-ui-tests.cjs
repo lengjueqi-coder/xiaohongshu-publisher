@@ -24,7 +24,8 @@ async function settings(initial={},failure=false) {
       assert.equal(url,'/api/automation/runtime');
       calls.push({...body});
       if(failure)throw Error('5818 端口归属不明');
-      Object.assign(runtime,body,{loaded:body.login_start});
+      Object.assign(runtime,body,{loaded:body.login_start,running:body.login_start,
+                                  supervisor_pid:body.login_start?765:null,warning:""});
       return {...data,runtime};
     }};
   vm.runInNewContext(source,ctx);
@@ -44,7 +45,7 @@ test('06 后台登录启动需明确确认，关闭仅保存本软件选择',asy
   let operation=save();confirm('no');await operation;
   assert.equal(calls.length,0);
   operation=save();confirm('yes');await operation;
-  assert.match($('autoRuntimeStatus').textContent,/已生效/);
+  assert.match($('autoRuntimeStatus').textContent,/监督进程 765 正在运行/);
   $('auto_login_start').checked=false;
   await save();
   assert.deepEqual(calls.map(c=>[c.profile_dir,c.login_start,c.prevent_sleep]),[['Default',true,false],['Default',false,false]]);
@@ -67,4 +68,27 @@ test('06 同名其他安装禁止更改，未加载的本机登录项不显示�
   assert.match(locked.$('autoRuntimeStatus').textContent,/其他安装/);
   const own=await settings({login_start:true,loaded:false});
   assert.match(own.$('autoRuntimeStatus').textContent,/尚未加载/);
+});
+
+test('后台监督进程未运行时显示原因且允许停用已确认归属的登录项',async()=>{
+  const {$,save,calls}=await settings({login_start:true,loaded:true,running:false,supervisor_pid:null,warning:'登录项已注册，上次退出码 78'});
+  assert.match($('autoRuntimeStatus').textContent,/78/);
+  assert.doesNotMatch($('autoRuntimeStatus').textContent,/正在运行|已生效/);
+  assert.equal($('autoSaveRuntime').disabled,false);
+  assert.equal($('auto_login_start').disabled,false);
+  $('auto_login_start').checked=false;
+  await save();
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].login_start,false);
+});
+test('区分服务进程和正在运行的监督进程',async()=>{
+  const {$}=await settings({login_start:true,loaded:true,running:true,supervisor_pid:765});
+  assert.match($('autoRuntimeStatus').textContent,/12345.*监督进程 765 正在运行/);
+});
+test('旧接口未报告运行状态或缺少监督进程号时给出未核实提示',async()=>{
+  for(const extra of [{}, {running:true,supervisor_pid:null}]){
+    const {$}=await settings({login_start:true,loaded:true,...extra});
+    assert.match($('autoRuntimeStatus').textContent,/待核实/);
+    assert.doesNotMatch($('autoRuntimeStatus').textContent,/正在运行|登录启动已生效/);
+  }
 });
